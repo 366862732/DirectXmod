@@ -101,6 +101,64 @@ class LodVoxelMesherTest {
         return (buffer.getInt(12) >>> 24) & 0xFF;
     }
 
+    /**
+     * 给区块源接一个固定的邻居边界颜色，模拟 Voxy 的 acquireNeighborData：
+     * 边界外是空气时边界面必须保留，是实心时才剔除。
+     */
+    private static LodVoxelMesher.VoxelSource bordered(LodVoxelMesher.VoxelSource inner,
+                                                       int borderRgb) {
+        return new LodVoxelMesher.VoxelSource() {
+            @Override
+            public int minY() {
+                return inner.minY();
+            }
+
+            @Override
+            public int height() {
+                return inner.height();
+            }
+
+            @Override
+            public int topY() {
+                return inner.topY();
+            }
+
+            @Override
+            public int color(int x, int y, int z) {
+                return inner.color(x, y, z);
+            }
+
+            @Override
+            public String blockName(int x, int y, int z) {
+                return inner.blockName(x, y, z);
+            }
+
+            @Override
+            public int borderColor(int x, int y, int z) {
+                return borderRgb;
+            }
+
+            @Override
+            public String borderName(int x, int y, int z) {
+                return borderRgb < 0 ? null : "minecraft:stone";
+            }
+        };
+    }
+
+    @Test
+    void boundaryWallIsKeptWhenNeighborIsAir() {
+        // 贴着区块 x=0 边界的孤立方块：邻居是空气时，朝外的西面必须画出来。
+        // 旧实现「水平越界=实心」会把它整片剔掉，城市里贴区块边界的墙就只剩楼板。
+        LodRegionCache.VoxelChunk chunk = new Builder().put(0, 64, 5, 0x808080).build();
+        LodVoxelMesher.Mesh air = LodVoxelMesher.mesh(
+            bordered(chunk, -1), 16, 0, 0, 0, 0, 0, null);
+        assertEquals(6, air.faces(), "邻居是空气时，边界墙必须保留");
+
+        LodVoxelMesher.Mesh solid = LodVoxelMesher.mesh(
+            bordered(chunk, 0x808080), 16, 0, 0, 0, 0, 0, null);
+        assertEquals(5, solid.faces(), "邻居是实心时，边界面应被剔除");
+    }
+
     @Test
     void singleBlockEmitsSixFaces() {
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(

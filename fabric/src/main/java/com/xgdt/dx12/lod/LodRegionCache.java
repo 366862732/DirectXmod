@@ -47,6 +47,8 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -294,6 +296,28 @@ public final class LodRegionCache {
         });
 
     /**
+     * 最近解码过的体素区块。建网时要读四邻区块做边界剔除，同一块会被相邻的
+     * 多个网格反复用到；203KB/块的完整数据只留最近 192 块（约 38MB），
+     * 避免每次都从存储里重新解码。世界切换 / 定点失效时会清掉对应项。
+     */
+    private final Map<Long, VoxelChunk> decodedVoxels = Collections.synchronizedMap(
+        new LinkedHashMap<Long, VoxelChunk>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, VoxelChunk> eldest) {
+                return size() > 512;
+            }
+        });
+
+    /**
+     * 当前客户端已加载区块的实时体素快照（只覆盖原版视距内的内圈）。
+     *
+     * <p>存档 region 文件对“刚放/刚拆的方块”是滞后的，内圈 LOD 如果只读存档，
+     * 就会在玩家正在编辑的地方留下整块空洞。这里由渲染线程按区块从
+     * {@link LevelChunk} 直接抽 16×16×height 的方块，建网线程优先用它。
+     */
+    private final Map<Long, VoxelChunk> liveVoxels = new ConcurrentHashMap<>();
+
+    /**
      * 已确认没有高度数据的区块（region 文件不存在 / 区块未生成）→ 登记时刻（纳秒）。
      *
      * <p>以前是永久拉黑：进世界第一秒里 region 还没落盘、或服务端正往该 region 追加区块，
@@ -387,6 +411,8 @@ public final class LodRegionCache {
         this.height = level.getHeight();
         this.bits = Mth.ceillog2(level.getHeight() + 1);
         this.columns.clear();
+        this.decodedVoxels.clear();
+        this.liveVoxels.clear();
         this.missing.clear();
         this.pending.clear();
         this.queue.clear();
@@ -788,6 +814,8 @@ public final class LodRegionCache {
         this.regionDir = null;
         this.dimension = null;
         this.columns.clear();
+        this.decodedVoxels.clear();
+        this.liveVoxels.clear();
         this.missing.clear();
         this.pending.clear();
         this.queue.clear();
@@ -1080,6 +1108,10 @@ public final class LodRegionCache {
             return null;
         }
         long key = ChunkPos.pack(chunkX, chunkZ);
+        VoxelChunk cachedVoxel = this.decodedVoxels.get(key);
+        if (cachedVoxel != null) {
+            return cachedVoxel;
+        }
         Path regionFile = regionFile(dir, chunkX, chunkZ);
         long regionKey = ChunkPos.pack(chunkX >> 5, chunkZ >> 5);
         long[] stat = regionStat(regionFile, regionKey);
@@ -1090,6 +1122,7 @@ public final class LodRegionCache {
                 VoxelChunk cached = LodChunkCodec.decode(payload);
                 if (cached != null) {
                     this.statVoxelStoreHit.incrementAndGet();
+                    this.decodedVoxels.put(key, cached);
                     return cached;
                 }
             }
@@ -1107,6 +1140,7 @@ public final class LodRegionCache {
                     cache.write(key, payload, stat[0], stat[1]);
                 }
             }
+            this.decodedVoxels.put(key, chunk);
             return chunk;
         } catch (Throwable t) {
             return null;
@@ -1121,6 +1155,7 @@ public final class LodRegionCache {
         long key = ChunkPos.pack(chunkX, chunkZ);
         this.columns.remove(key);
         this.missing.remove(key);
+        this.decodedVoxels.remove(key);
         if (this.store != null) {
             this.store.remove(key);
         }
@@ -1143,13 +1178,107 @@ public final class LodRegionCache {
         for (int z = 0; z < size; z++) {
             for (int x = 0; x < size; x++) {
                 VoxelChunk chunk = readVoxel(baseChunkX + x, baseChunkZ + z);
-                chunks[z * size + x] = chunk;
-                if (chunk != null) {
-                    topY = Math.max(topY, chunk.topY());
+                if (chunk == null) {
+                    // 只要有一块读不到，就不能把这块超块当成「完整的空/实心」缓存下来：
+                    // 以前会把缺块当空气网格化，超块内直接缺一块地形，看起来就是
+                    // 远处突然一个大洞。返回 null 让调用方把这一环判为未完成，
+                    // 由高度场/下一环兜底，等区块落盘后再重试。
+                    return null;
                 }
+                chunks[z * size + x] = chunk;
+                topY = Math.max(topY, chunk.topY());
             }
         }
         return new VoxelRegion(this.minY, this.height, topY, size, chunks);
+    }
+
+    /** 内圈实时体素（没有则返回 {@code null}）。 */
+    public VoxelChunk liveVoxel(int chunkX, int chunkZ) {
+        return this.liveVoxels.get(ChunkPos.pack(chunkX, chunkZ));
+    }
+
+    /** 发布一块实时体素快照，并让对应的网格重建。 */
+    public void putLive(int chunkX, int chunkZ, VoxelChunk chunk) {
+        if (chunk == null) {
+            return;
+        }
+        this.liveVoxels.put(ChunkPos.pack(chunkX, chunkZ), chunk);
+        LodVoxelCache.getInstance().invalidateMesh(chunkX, chunkZ);
+    }
+
+    /** 建网优先用实时快照，没有才读存档。 */
+    public VoxelChunk readVoxelOrLive(int chunkX, int chunkZ) {
+        VoxelChunk live = liveVoxel(chunkX, chunkZ);
+        return live != null ? live : readVoxel(chunkX, chunkZ);
+    }
+
+    /**
+     * 从当前客户端已加载的 {@link LevelChunk} 抽一块 16×16×height 的体素。
+     *
+     * <p>这是“内圈实时方块”的来源：玩家刚放的方块、刚拆的方块在 region 文件里
+     * 还是旧的，但这里读的是内存里的 {@link LevelChunk}，所以内圈 LOD 会立刻
+     * 跟着变，不会留下整块空洞。必须在渲染线程调用（{@link LevelChunk} 非线程安全）。
+     */
+    public VoxelChunk buildLiveVoxel(LevelChunk chunk) {
+        int minY = this.minY;
+        int height = this.height;
+        short[] blocks = new short[16 * 16 * height];
+        int[] palette = new int[256];
+        String[] paletteNames = new String[256];
+        palette[0] = -1;
+        paletteNames[0] = null;
+        int paletteSize = 1;
+        Map<String, Integer> nameToIndex = new HashMap<>();
+        int topY = minY;
+        LevelChunkSection[] sections = chunk.getSections();
+        int minSectionY = chunk.getMinY() >> 4;
+        for (int si = 0; si < sections.length; si++) {
+            LevelChunkSection section = sections[si];
+            if (section == null || section.hasOnlyAir()) {
+                continue;
+            }
+            int baseY = (minSectionY + si) * 16;
+            int localBase = baseY - minY;
+            if (localBase < 0 || localBase + 16 > height) {
+                continue;
+            }
+            for (int i = 0; i < 4096; i++) {
+                int x = i & 15;
+                int z = (i >> 4) & 15;
+                int y = i >> 8;
+                BlockState state = section.getBlockState(x, y, z);
+                if (state.isAir()) {
+                    continue;
+                }
+                String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+                int color = blockColor(name);
+                if (color == -1 || !isSolidBlock(name)) {
+                    continue;
+                }
+                Integer id = nameToIndex.get(name);
+                if (id == null) {
+                    if (paletteSize == palette.length) {
+                        int capacity = paletteSize * 2;
+                        palette = Arrays.copyOf(palette, capacity);
+                        paletteNames = Arrays.copyOf(paletteNames, capacity);
+                    }
+                    id = paletteSize;
+                    palette[paletteSize] = color;
+                    paletteNames[paletteSize] = name;
+                    nameToIndex.put(name, paletteSize);
+                    paletteSize++;
+                }
+                blocks[((localBase + y) * 16 + z) * 16 + x] = (short) (int) id;
+                int absoluteY = baseY + y;
+                if (absoluteY > topY) {
+                    topY = absoluteY;
+                }
+            }
+        }
+        return new VoxelChunk(minY, height, topY,
+            Arrays.copyOf(palette, paletteSize),
+            Arrays.copyOf(paletteNames, paletteSize),
+            blocks);
     }
 
     /**
@@ -1320,6 +1449,19 @@ public final class LodRegionCache {
                 int absoluteY = minY + base + y;
                 if (absoluteY > topY) {
                     topY = absoluteY;
+                }
+            }
+        }
+        if (topY <= minY) {
+            // 方块全空，但区块自己带着非零高度图 → 说明 section 解码失败
+            // （格式/存储位宽不认识），绝不能把它当“空气块”缓存下来，
+            // 否则城市里会留下一个 16×16 的实心区块被掏空的大洞。
+            Optional<long[]> heightmap = surfaceHeightmap(tag);
+            if (heightmap.isPresent()) {
+                for (long bits : heightmap.get()) {
+                    if (bits != 0L) {
+                        return null;
+                    }
                 }
             }
         }
@@ -1574,6 +1716,12 @@ public final class LodRegionCache {
                 solid = false;
             } else if (name.endsWith("leaves") || isLogName(name) || name.endsWith(":water")
                 || name.endsWith("glass") || name.endsWith("glass_pane")) {
+                solid = true;
+            } else if (name.endsWith("_slab") || name.endsWith("_stairs")
+                || name.endsWith("_fence") || name.endsWith("_wall")) {
+                // 体素 LOD 没有 block model，台阶/半砖/栅栏/墙先按整格处理。
+                // 至少它们不会消失成空洞或一条平墙；精确形状需要 Voxy 那种
+                // ModelFactory + 软件光栅化，后续再补。
                 solid = true;
             } else {
                 Block block = BuiltInRegistries.BLOCK.getValue(Identifier.parse(name));

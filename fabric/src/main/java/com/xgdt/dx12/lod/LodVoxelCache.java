@@ -1,6 +1,7 @@
 package com.xgdt.dx12.lod;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -26,12 +27,14 @@ public final class LodVoxelCache {
      * 已建好网格的区块上限。体素铺到 1024 方块约需 16641 块（近处大、远处小，
      * 平均每块几十 KB）；日志里 20000 仍会频繁淘汰/重建（完成数涨到 33000），
      * 36000 覆盖「当前位置 + 移动前的旧位置」，避免一边建一边丢导致每帧重拷贝。
+     * 现在内圈也参与建网，且同一个区块会因 LOD 档位变化出现多个 shift 变体，
+     * 提高到 60000，避免运行中把仍在显示的网格淘汰后反复重建。
      */
-    private static final int MAX_MESHES = 36000;
+    private static final int MAX_MESHES = 60000;
     /** 确认读不到数据的区块上限，避免反复重读同一个未生成的区块。 */
     private static final int MAX_MISSING = 32768;
-    /** 后台建网线程数。 */
-    private static final int WORKERS = 3;
+    /** 后台建网线程数。CPU 有 20 线程，3 条太慢：远景一圈圈长出来要几十秒。 */
+    private static final int WORKERS = 6;
     /** 待建队列上限。 */
     private static final int QUEUE_LIMIT = 16384;
     /** 顶点坐标锚点对齐粒度（方块）。 */
@@ -46,8 +49,12 @@ public final class LodVoxelCache {
     private record RegionKey(int x, int z, int shift, int size) {
     }
 
-    /** 远景超级块网格上限；2048 半径约 4×4 区块超块 4225 个。 */
-    private static final int MAX_REGION_MESHES = 8192;
+    /**
+     * 远景超级块网格上限。2048 半径约 4225 个 4×4 区块超块；现在远景按距离
+     * 有 shift 2/3/4 三种档位，同一个超块移动中会留下不同档位的缓存，
+     * 8192 会被打满并开始淘汰正在显示的远景 → 远处反复重建/闪洞。提高到 16384。
+     */
+    private static final int MAX_REGION_MESHES = 16384;
 
     private final Map<Key, LodVoxelMesher.Mesh> ready = Collections.synchronizedMap(
         new LinkedHashMap<Key, LodVoxelMesher.Mesh>(1024, 0.75f, true) {
@@ -215,8 +222,21 @@ public final class LodVoxelCache {
             }
             LodRegionCache.VoxelRegion region = regionCache.readVoxelRegion(
                 key.x(), key.z(), key.size());
-            LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(region, key.size() * 16,
-                key.x() * key.size(), key.z() * key.size(), ax, az, key.shift(), regionCache, true);
+            if (region == null) {
+                // 超块里至少有一块缺数据：不要缓存一个缺块的空网格，否则那一块
+                // 会永久显示成大洞。标记 missing，等 retryMissing 再重试；这期间
+                // 这一环不完整，由高度场兜底。
+                if (gen == this.generation.get()) {
+                    this.missingRegions.add(key);
+                }
+                this.completed.incrementAndGet();
+                return;
+            }
+            int width = key.size() * 16;
+            LodVoxelMesher.VoxelSource source = withBorder(region, regionCache,
+                key.x() * width, key.z() * width, width);
+            LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(source, width,
+                key.x() * key.size(), key.z() * key.size(), ax, az, key.shift(), regionCache, true, true);
             if (gen == this.generation.get() && ax == this.anchorX && az == this.anchorZ) {
                 this.readyRegions.put(key, mesh);
             }
@@ -276,7 +296,7 @@ public final class LodVoxelCache {
             if (!regionCache.isSpriteUvReady()) {
                 return;
             }
-            LodRegionCache.VoxelChunk chunk = regionCache.readVoxel(key.x(), key.z());
+            LodRegionCache.VoxelChunk chunk = regionCache.readVoxelOrLive(key.x(), key.z());
             LodVoxelMesher.Mesh mesh;
             if (chunk == null) {
                 // 区块不存在或读盘失败：先记成空，避免反复重读同一个未生成的区块
@@ -286,8 +306,13 @@ public final class LodVoxelCache {
                 }
             } else {
                 // 顶点写成「世界坐标 − 锚点」：着色器里再用 CameraPos 做相机相对变换。
-                // 传入 regionCache 让 mesher 查图集 UV 矩形。
-                mesh = LodVoxelMesher.mesh(chunk, key.x(), key.z(), ax, az, key.shift(), regionCache);
+                // 传入 regionCache 让 mesher 查图集 UV 矩形；withBorder 再把四邻区块
+                // 的真实方块数据读进来，区块边界上的面才能按邻居实际内容剔除。
+                LodVoxelMesher.VoxelSource source = withBorder(chunk, regionCache,
+                    key.x() * 16, key.z() * 16, 16);
+                boolean live = regionCache.liveVoxel(key.x(), key.z()) != null;
+                mesh = LodVoxelMesher.mesh(source, 16, key.x(), key.z(), ax, az,
+                    key.shift(), regionCache, false, !live);
                 if (gen == this.generation.get() && ax == this.anchorX && az == this.anchorZ) {
                     this.ready.put(key, mesh);
                 }
@@ -297,6 +322,111 @@ public final class LodVoxelCache {
             this.missing.add(key);
         } finally {
             this.pending.remove(key);
+        }
+    }
+
+    /**
+     * 给一个区块/超块源包上「邻居边界采样」。
+     *
+     * <p>Voxy 的 mesher 在 <b>边界 32³ section 的外侧</b>会 acquire 相邻 section 的
+     * 原始数据（{@code RenderDataFactory.acquireNeighborData}），只在邻居确实被实心
+     * 方块遮住时才剔除边界面。这里做同样的事：把四条边的相邻区块读进来，交给
+     * mesher 的 {@code borderColor/borderName}。读不到时返回 UNKNOWN，mesher 会
+     * 保守当实心（不刷墙），真正露出的洞由高度场兜底。
+     */
+    private static LodVoxelMesher.VoxelSource withBorder(LodVoxelMesher.VoxelSource inner,
+                                                         LodRegionCache cache,
+                                                         int baseWorldX, int baseWorldZ,
+                                                         int widthBlocks) {
+        int minChunkX = baseWorldX >> 4;
+        int maxChunkX = (baseWorldX + widthBlocks - 1) >> 4;
+        int minChunkZ = baseWorldZ >> 4;
+        int maxChunkZ = (baseWorldZ + widthBlocks - 1) >> 4;
+        Map<Long, LodRegionCache.VoxelChunk> border = new HashMap<>();
+        for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+            loadBorder(border, cache, minChunkX - 1, cz);
+            loadBorder(border, cache, maxChunkX + 1, cz);
+        }
+        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+            loadBorder(border, cache, cx, minChunkZ - 1);
+            loadBorder(border, cache, cx, maxChunkZ + 1);
+        }
+        return new BorderedSource(inner, baseWorldX, baseWorldZ, border);
+    }
+
+    private static void loadBorder(Map<Long, LodRegionCache.VoxelChunk> map,
+                                   LodRegionCache cache, int chunkX, int chunkZ) {
+        long key = chunkKey(chunkX, chunkZ);
+        if (map.containsKey(key)) {
+            return;
+        }
+        map.put(key, cache.readVoxelOrLive(chunkX, chunkZ));
+    }
+
+    private static long chunkKey(int chunkX, int chunkZ) {
+        return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    }
+
+    /** 委托本区块的 {@link LodVoxelMesher.VoxelSource}，越界 x/z 查相邻区块。 */
+    private static final class BorderedSource implements LodVoxelMesher.VoxelSource {
+        private final LodVoxelMesher.VoxelSource inner;
+        private final int baseX;
+        private final int baseZ;
+        private final Map<Long, LodRegionCache.VoxelChunk> border;
+
+        BorderedSource(LodVoxelMesher.VoxelSource inner, int baseX, int baseZ,
+                       Map<Long, LodRegionCache.VoxelChunk> border) {
+            this.inner = inner;
+            this.baseX = baseX;
+            this.baseZ = baseZ;
+            this.border = border;
+        }
+
+        @Override
+        public int minY() {
+            return this.inner.minY();
+        }
+
+        @Override
+        public int height() {
+            return this.inner.height();
+        }
+
+        @Override
+        public int topY() {
+            return this.inner.topY();
+        }
+
+        @Override
+        public int color(int x, int y, int z) {
+            return this.inner.color(x, y, z);
+        }
+
+        @Override
+        public String blockName(int x, int y, int z) {
+            return this.inner.blockName(x, y, z);
+        }
+
+        @Override
+        public int borderColor(int x, int y, int z) {
+            int wx = this.baseX + x;
+            int wz = this.baseZ + z;
+            LodRegionCache.VoxelChunk chunk = this.border.get(chunkKey(wx >> 4, wz >> 4));
+            if (chunk == null) {
+                return LodVoxelMesher.UNKNOWN_COLOR;
+            }
+            return chunk.color(wx & 15, y, wz & 15);
+        }
+
+        @Override
+        public String borderName(int x, int y, int z) {
+            int wx = this.baseX + x;
+            int wz = this.baseZ + z;
+            LodRegionCache.VoxelChunk chunk = this.border.get(chunkKey(wx >> 4, wz >> 4));
+            if (chunk == null) {
+                return null;
+            }
+            return chunk.blockName(wx & 15, y, wz & 15);
         }
     }
 
@@ -317,6 +447,20 @@ public final class LodVoxelCache {
             this.missing.removeIf(k -> k.x() == chunkX && k.z() == chunkZ);
         }
         this.missingRegions.removeIf(k -> k.x() == superX && k.z() == superZ);
+        this.completed.incrementAndGet();
+    }
+
+    /**
+     * 只丢这一个区块的所有体素网格（所有 shift），不碰存档/远景超块。
+     * 内圈实时方块更新时用，避免把整片远景也失效。
+     */
+    public void invalidateMesh(int chunkX, int chunkZ) {
+        synchronized (this.ready) {
+            this.ready.keySet().removeIf(k -> k.x() == chunkX && k.z() == chunkZ);
+        }
+        synchronized (this.missing) {
+            this.missing.removeIf(k -> k.x() == chunkX && k.z() == chunkZ);
+        }
         this.completed.incrementAndGet();
     }
 

@@ -110,7 +110,9 @@ public final class Dx12LodRenderer {
      * 留到 8 个槽位，给后续新增的 uniform 写入留余量。
      */
     private static final int UNIFORM_SLOT = 256;
-    private static final int UNIFORM_RING = 8;
+    // 每帧写 2 条（高度场 + 体素），再乘上 DLSS 帧生成/异步渲染可能的 4~6 帧在飞：
+    // 16 个槽位 = 8 帧余量，避免 CPU 覆盖 GPU 还没读的矩阵。
+    private static final int UNIFORM_RING = 16;
     /**
      * 实际写入字节数：float4x4 + CameraPos + FogParams + FogColor + LightTint + Params
      * + PbrParams（PBR 高光参数）。
@@ -119,6 +121,13 @@ public final class Dx12LodRenderer {
 
     /** 几何环：与命令列表的帧在飞数一致，避免覆写 GPU 仍在读取的顶点缓冲。 */
     private static final int GEOMETRY_SLOTS = 3;
+
+    /**
+     * 高度场总开关。现在体素超块已经铺满到 geomRadius（2048），高度场只在
+     * 缺失区块时兜底；但它在斜视角/街景里会被当成一整片“天花板”飞到头顶，
+     * 按用户要求彻底关闭（最外圈不再用高度场，交给雾和体素边界）。
+     */
+    private static final boolean HEIGHTFIELD_ENABLED = false;
 
     /** 最远 LOD 半径（方块）。同时是 lod_distance 滑块的最大值对应的半径。 */
     private static final int MAX_RADIUS_BLOCKS = 16384;
@@ -480,11 +489,11 @@ public final class Dx12LodRenderer {
         + "        BlockTex.GetDimensions(atlasW, atlasH);\n"
         + "        float lenX = max(length(duvdx) * (float)atlasW, 1.0);\n"
         + "        float lenY = max(length(duvdy) * (float)atlasW, 1.0);\n"
-        + "        // Voxy 的 sampler 把 MAX_LOD 限制在原版图集的 mip 数（当前配置基本等于\n"
-        + "        // 只采 mip0），靠它自己的 TAA 压锯齿；我们没有 TAA，用 mip 压闪烁，\n"
-        + "        // 但整体偏一档，避免远处直接糊成平均色。\n"
-        + "        lod = clamp(log2(max(lenX, lenY)) - 1.0, 0.0, 3.0);\n"
-        + "        tex = BlockTex.SampleLevel(BlockSampler, atlasUv, lod);\n"
+        + "        // Voxy 的 quads.frag 用 textureGrad 让硬件按屏幕足迹选 mip。\n"
+        + "        // 以前手动 SampleLevel 再减 1 档（故意偏清晰），远处地面/楼面在斜\n"
+        + "        // 视角下会严重闪烁、出摩尔纹；这里去掉 bias，改用 SampleGrad。\n"
+        + "        lod = clamp(log2(max(lenX, lenY)), 0.0, 4.0);\n"
+        + "        tex = BlockTex.SampleGrad(BlockSampler, atlasUv, duvdx, duvdy);\n"
         + "    }\n"
         + "    // 调试探针（config/gl4dx12.properties 里加 lod_debug=1）：\n"
         + "    //   品红 = 该面没有 sprite 矩形（真的没贴图）；\n"
@@ -572,7 +581,12 @@ public final class Dx12LodRenderer {
         + "    }\n"
         + "    else if (water > 0.01)\n"
         + "    {\n"
+        + "        // 水面：从上方看半透明（能看到水底），从水下看接近不透明（总反射 +\n"
+        + "        // 体积吸收），否则水下抬头会直接看到天空。\n"
+        + "        float waterWorldY = input.world.y + CameraPos.y;\n"
+        + "        bool below = CameraPos.y < waterWorldY - 0.01;\n"
         + "        rgb *= tex.a;\n"
+        + "        outAlpha = below ? 0.94 : 0.55;\n"
         + "    }\n"
         + "    else if (hasTex)\n"
         + "    {\n"
@@ -615,17 +629,19 @@ public final class Dx12LodRenderer {
         + "    int SeaLevel;\n"
         + "    int SnowLine;\n"
         + "    uint Mode;         // 0 = 展开 quad, 1 = 收尾写 args, 2 = 清计数\n"
-        + "    float InnerRadius; // 原版视距圈半径（方块）\n"
-        + "    int CamRelX;       // 相机相对网格中心的方块偏移\n"
-        + "    int CamRelZ;\n"
+        + "    // 原版实际提交的方块方阵（相对网格中心）。用精确矩形而不是半径：半径取小\n"
+        + "    // 了，方阵四角会被高度场盖住（近处切进去的斜面）；取大了又会留缝。\n"
+        + "    int VanillaMinX;\n"
+        + "    int VanillaMaxX;\n"
+        + "    int VanillaMinZ;\n"
+        + "    int VanillaMaxZ;\n"
         + "    // 体素 LOD 实际覆盖的矩形（相对网格中心）。区块是 16 方块对齐的，覆盖区\n"
         + "    // 通常不以相机为中心，用单个半径只能取最保守的并集，会在某些方向多叠十几格。\n"
-        + "    // 这里直接给矩形，整格都落在矩形里才跳过；跨边界的格子照画，接缝最多重叠一格。\n"
+        + "    // 坐标轴已对齐这些边界，所以格子要么完全在矩形里，要么完全在外面。\n"
         + "    int VoxelMinX;\n"
         + "    int VoxelMaxX;\n"
         + "    int VoxelMinZ;\n"
         + "    int VoxelMaxZ;\n"
-        + "    uint DrawInner;    // 1 = 高空补画原版内圈（原版区块被垂直裁剪）\n"
         + "};\n"
         + "struct Corner\n"
         + "{\n"
@@ -794,21 +810,17 @@ public final class Dx12LodRenderer {
         + "    int x1 = Axis[i + 1];\n"
         + "    int z0 = Axis[j];\n"
         + "    int z1 = Axis[j + 1];\n"
-        + "    // 内圈（原版视距圈 / 体素 LOD 的方形覆盖区）里已经画过了，跳过。\n"
-        + "    // 用「方形 + 最远角」：完全落在方形内的格子才跳过，跨在边界上的格子照画，\n"
-        + "    // 于是接缝最多重叠一格（1 方块），不会因为用圆形/最近点判定而空出一整圈。\n"
-        + "    int fx = max(abs(CamRelX - x0), abs(CamRelX - x1));\n"
-        + "    int fz = max(abs(CamRelZ - z0), abs(CamRelZ - z1));\n"
-        + "    bool insideVanilla = max(fx, fz) < (int)InnerRadius;\n"
-        + "    bool insideVoxel = max(x0, x1) >= VoxelMinX && min(x0, x1) <= VoxelMaxX\n"
-        + "        && max(z0, z1) >= VoxelMinZ && min(z0, z1) <= VoxelMaxZ;\n"
-        + "    // 低空：原版内圈和体素矩形都跳过。高空（DrawInner=1）：原版区块可能被\n"
-        + "    // 垂直裁剪，内圈必须由高度场补；体素矩形外仍由体素自己画。\n"
-        + "    // 注意：不能把体素矩形也交给高度场 —— 高度场是 4~26 方块一格的平滑面，\n"
-        + "    // 在高架路/建筑边缘会从路面直接斜拉几十格到地面，近处看起来就是巨大的\n"
-        + "    // 「布帘」。有体素的地方必须让体素画，高度场只在体素外圈兜底。\n"
-        + "    if (DrawInner == 0 && insideVanilla) { return; }\n"
-        + "    if (insideVoxel && (DrawInner == 0 || !insideVanilla)) { return; }\n"
+        + "    // 高度场只是“兜底背景”（深度≈0，永远被真实几何盖住）。把它整体压到\n"
+        + "    // 海平面附近、颜色统一成低饱和地表色：否则城市楼顶的红/紫色会被粗格\n"
+        + "    // 插值成横跨屏幕的巨幅彩色布帘（体素还没铺到的加载阶段尤其明显）。\n"
+        + "    // 真实地形完全由体素/原版负责，背景不需要保留天际线。\n"
+        + "    int cap = SeaLevel + 8;\n"
+        + "    h00 = min(h00, cap); h10 = min(h10, cap);\n"
+        + "    h01 = min(h01, cap); h11 = min(h11, cap);\n"
+        + "    // 高度场整张铺满，不再按原版/体素矩形剔除。它是深度≈0 的背景：\n"
+        + "    // 任何真实几何（原版/体素）都赢，只有真的缺失的像素（洞、区块被裁剪、\n"
+        + "    // 体素还没建好）才会露出它。之前的矩形剔除在某个区块缺失时会留下\n"
+        + "    // 一个 16/64 方块的天空洞 —— 这正是截图里那些小洞的来源。\n"
         + "    // 抢 4 个顶点槽位（顶面四角）；越界就把这一格丢掉（远处优先，保证缓冲不会写爆）。\n"
         + "    uint slot;\n"
         + "    InterlockedAdd(Counter[0], 4, slot);\n"
@@ -823,6 +835,7 @@ public final class Dx12LodRenderer {
         + "    int r10 = Corners[j * N + i + 1].rgb;\n"
         + "    int r01 = Corners[(j + 1) * N + i].rgb;\n"
         + "    int r11 = Corners[(j + 1) * N + i + 1].rgb;\n"
+        + "    r00 = r10 = r01 = r11 = 0x6E7B63;\n"
         + "    // 格宽 6 方块以内完全不混（近景保持逐方块配色）；24 方块以上四角完全同色，\n"
         + "    // 大格只剩一块干净的地表色，不再有放射状条纹。水体/未知角点不参与均值，\n"
         + "    // 否则一条海岸线会把整格的水蓝涂到岸上。\n"
@@ -902,9 +915,13 @@ public final class Dx12LodRenderer {
     // 硬上限只剩不到 30 万顶点余量，偶尔会 BufferOverflow 并整帧跳过 LOD（看到虚空）。
     // P58：显存（DEFAULT 堆）路径在实机上出现整片蓝色/闪烁，先回到验证过的
     // CPU 映射 UPLOAD 方案，稳定优先；显存方案等上传 fence 做扎实后再开。
-    private static final int VOXEL_MAX_VERTICES = 16_000_000;
-    /** 有新区块建好时，最多每隔这么多帧重拼一次顶点缓冲（相机跨区块时不受此限）。 */
-    private static final int VOXEL_REBUILD_INTERVAL = 32;
+    private static final int VOXEL_MAX_VERTICES = 20_000_000;
+    /**
+     * 有新区块建好时，最多每隔这么多帧重拼一次顶点缓冲（相机跨区块时不受此限）。
+     * 32 帧在 60FPS 下接近半秒，远景补细节是一跳一跳的；8 帧让补网几乎连续，
+     * 增量上传只写新网格，成本远低于整份拷贝。
+     */
+    private static final int VOXEL_REBUILD_INTERVAL = 8;
     /**
      * 体素环中心吸附的区块数（4 区块 = 64 方块）。相机在同一格内走动时环集合和
      * 高度场剔除矩形都不变，避免每跨 16 方块就重新采样整张远景。
@@ -934,10 +951,8 @@ public final class Dx12LodRenderer {
         new GpuBufferSlice.MappedView[VOXEL_VERTEX_SLOTS];
     private final ByteBuffer[] voxelVertexData = new ByteBuffer[VOXEL_VERTEX_SLOTS];
     private final int[] voxelVertexCapacity = new int[VOXEL_VERTEX_SLOTS];
-    /** 当前正在绘制的顶点槽位。 */
+    /** 当前正在绘制的顶点槽位；整份重排时轮换，避免覆盖 GPU 在飞的旧数据。 */
     private int voxelVertexSlot;
-    /** 上一次是否包含体素内圈（drawInner 的迟滞状态）。 */
-    private boolean voxelInnerDrawnActive;
     /** 共享静态索引（内容不变，不需要按帧轮换）。 */
     private Dx12GpuBuffer voxelIndexBuffer;
     private GpuBufferSlice.MappedView voxelIndexView;
@@ -950,10 +965,12 @@ public final class Dx12LodRenderer {
     private int voxelOpaqueFaces;
 
     /**
-     * 体素/超级块间接绘制参数缓冲（三帧轮换）。每个可见块写一条 DrawIndexed 参数，
-     * 用 baseVertex 指向它在共享顶点缓冲里的位置；每帧只提交视锥内的块。
+     * 体素/超级块间接绘制参数缓冲。每帧要写「不透明 + 玻璃」两条，
+     * 而 GPU 通常还有 2~3 帧在飞：槽位必须 &gt; 2×在飞帧数，否则会覆盖
+     * GPU 还没读的参数，表现为整栋楼被斜切/错位（baseVertex 读到别的网格）。
+     * 12 个槽位 = 6 帧余量。
      */
-    private static final int VOXEL_ARGS_SLOTS = 3;
+    private static final int VOXEL_ARGS_SLOTS = 12;
     private Dx12GpuBuffer voxelArgsBuffer;
     private GpuBufferSlice.MappedView voxelArgsView;
     private ByteBuffer voxelArgsData;
@@ -1006,6 +1023,10 @@ public final class Dx12LodRenderer {
     private int voxelBuiltChunkX = Integer.MIN_VALUE;
     private int voxelBuiltChunkZ = Integer.MIN_VALUE;
     private int voxelFrames;
+    /** 内圈实时体素快照的重建时间（纳秒），按区块 key。 */
+    private final Map<Long, Long> liveInnerBuildNanos = new HashMap<>();
+    /** 内圈实时快照的轮询游标，保证每帧最多建一块但不会总饿死同一块。 */
+    private int liveInnerCursor;
     /** 体素连续铺满的半径（方块）；0 表示没有可用的体素几何。高度场从它外缘接上。 */
     private float voxelCoverRadius;
     /**
@@ -1242,49 +1263,36 @@ public final class Dx12LodRenderer {
         int snapCenterZ = Math.floorDiv(cameraBlockZ, snap) * snap;
 
         int renderDistance = Math.max(2, minecraft.options.renderDistance().get());
-        // 原版实际画到的方块半径就是 renderDistance 个区块（不是 -1）。以前按
-        // (renderDistance-1)*16 算，高度场从 64 方块就开始画，而原版地形一直铺到
-        // 80 方块：两张表面在 64~80 之间重叠，高度场是插值出来的斜平面，原版是
-        // 方块台阶，于是近处地形上会出现一层「切进去」的 LOD 面 —— 这就是穿模。
-        float vanillaInner = renderDistance * 16.0f;
+        // 原版实际提交的是以「相机所在区块」为中心的 (2*rd+1) 方块块阵，不是以相机
+        // 坐标为中心的圆/方。以前用 renderDistance*16 当半径（相机居中），方阵四角
+        // 比它远 16 格：高度场在四个角直接画进原版方阵内部，插值出来的粗面把真方块
+        // 盖住 —— 这就是近处那道「切进去」的斜面（穿模）。这里用精确的区块对齐矩形。
+        int cameraChunkX = Math.floorDiv(cameraBlockX, 16);
+        int cameraChunkZ = Math.floorDiv(cameraBlockZ, 16);
+        int vanillaMinX = (cameraChunkX - renderDistance) * 16;
+        int vanillaMaxX = (cameraChunkX + renderDistance + 1) * 16;
+        int vanillaMinZ = (cameraChunkZ - renderDistance) * 16;
+        int vanillaMaxZ = (cameraChunkZ + renderDistance + 1) * 16;
+        // 深度接缝仍按最远边取半径：LOD 与原版共用同一套深度映射。
+        float vanillaInner = (renderDistance + 1) * 16.0f;
+        // 先刷新内圈实时体素（玩家刚改的方块），再重建/选择体素网格。
+        refreshLiveInnerChunks(level, cameraChunkX, cameraChunkZ, renderDistance);
         // 体素 LOD 占住原版视距外最近的一圈，高度场从它外缘开始。
         int voxelRadius = Math.min(VOXEL_RADIUS_BLOCKS, radiusBlocks);
         if (voxelRadius <= vanillaInner) {
             // LOD 整个落在原版视距圈里，体素没有存在的意义
             voxelRadius = 0;
         }
-        // 高空补洞：原版区块的可见图只按「相机 section 上下各 viewDistance 个 section」
-        // 做完整更新，视距 2 时只有 ±32 方块；再高一点脚下地表就不进可见图了。
-        // 以前要等到地表上方 64 方块才让体素补内圈，中间 32~64 这段原版已经裁掉、
-        // 体素又没补 —— 飞到特定高度就会看到脚下整块方形天空。现在只要离开地面
-        // 8 格就让体素/高度场接管内圈（原版仍画在上面的地方由深度盖住）。
-        int surfaceY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
-            cameraBlockX, cameraBlockZ);
-        // 用相机附近（±16）的最低地表判断“离地高度”：城市里站在楼顶时自身列
-        // 地表就是楼顶，直接比较会误判成贴地；而脚下几十格深的街道才是原版会
-        // 垂直裁剪的部分。取四邻最低点后，贴地时不会多画内圈 LOD（避免和真区块
-        // 重叠），真正在高处时又能及时补内圈。
-        int minSurface = surfaceY;
-        minSurface = Math.min(minSurface, level.getHeight(
-            Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, cameraBlockX + 16, cameraBlockZ));
-        minSurface = Math.min(minSurface, level.getHeight(
-            Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, cameraBlockX - 16, cameraBlockZ));
-        minSurface = Math.min(minSurface, level.getHeight(
-            Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, cameraBlockX, cameraBlockZ + 16));
-        minSurface = Math.min(minSurface, level.getHeight(
-            Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, cameraBlockX, cameraBlockZ - 16));
-        // 加一点迟滞：跨越阈值时不要在“补内圈/不补”之间逐帧切换（那会让整个
-        // 内圈网格反复出现/消失，看起来就是内侧边缘疯狂闪烁）。
-        boolean drawInner = camera.pos.y - minSurface
-            > (this.voxelInnerDrawnActive ? 4.0 : 12.0);
-        this.voxelInnerDrawnActive = drawInner;
+        // 体素内圈永远不补：原版区块在任何高度都由原版自己画（SectionOcclusionGraph
+        // 的垂直遍历已放宽到整个世界高度）。以前按「离地高度」开关内圈，在丘陵/城市
+        // 里几乎一直是开的，体素和真区块大面积重叠、深度只差几个百分点，逐帧互相
+        // 覆盖 —— 就是「真区块还在、LOD 还留着」的闪烁和穿模。
         updateVoxelMesh(ctx, cameraBlockX, cameraBlockZ, voxelRadius, renderDistance,
-            geomRadius, drawInner, level.getMinY(), level.getMaxY());
+            geomRadius, level.getMinY(), level.getMaxY());
         logVoxelDiagnostic(voxelRadius);
-        // 高度场只在原版方阵之外兜底，不再画进方阵内部：它的角点取的是楼顶/树冠
-        // 高度，在建筑群边缘会从楼顶直接斜拉到街面，近处就是一道几十格高的
-        // 「布帘」。方阵内部改由体素内圈（drawInner）用真方块补，原版能画的地方
-        // 由原版深度盖住，遮挡关系干净。
+        // 高度场只在原版方阵之外兜底：它的角点取的是楼顶/树冠高度，在建筑群边缘
+        // 会从楼顶直接斜拉到街面，近处就是一道几十格高的「布帘」。方阵内部完全
+        // 交给原版真区块（任何高度都由原版画），体素从视距圈外接管。
         boolean heightInnerDraw = false;
         // 高度场中心：有体素几何时跟着体素几何的中心走。体素覆盖只增不减，
         // 所以相机在覆盖矩形内走动时中心不动，远景不会因为跨 64 方块而重采样；
@@ -1337,7 +1345,7 @@ public final class Dx12LodRenderer {
         boolean holesRemain = this.builtVisibleHoles > 0;
         boolean retryHoles = holesRemain && cache.pendingCount() == 0
             && now - this.lastHeightRetryNanos > HEIGHTFIELD_RETRY_NS;
-        boolean rebuild = this.geometry == null
+        boolean rebuild = HEIGHTFIELD_ENABLED && (this.geometry == null
             || base != this.builtBase
             || radiusBlocks != this.builtRadius
             || vanillaInner != this.builtVanillaInner
@@ -1357,7 +1365,7 @@ public final class Dx12LodRenderer {
             || (cooldownReady && cache.pendingCount() > 0)
             // 上一次建网一个角点都没采到（刚进世界、区块还没就绪）：不重试就永远空着
             || (cooldownReady && this.builtTotal > 0 && this.builtKnown == 0)
-            || (cooldownReady && retryHoles);
+            || (cooldownReady && retryHoles));
         // 总体节流：某些字段（例如 voxel 矩形随体素重建刷新）可能每帧都变，
         // 高度场没必要 110 次/秒重建一次。远景高度场 10 次/秒足够，且能避免
         // 每帧重建导致的边缘闪烁/GPU 缓冲 churn。
@@ -1369,7 +1377,7 @@ public final class Dx12LodRenderer {
             long buildStart = System.nanoTime();
             this.heightfieldBuilds++;
             rebuildGeometry(ctx, level, centerX, centerZ, geomRadius, base,
-                fineStart, heightInner, heightInnerDraw,
+                fineStart, vanillaMinX, vanillaMaxX, vanillaMinZ, vanillaMaxZ,
                 voxelMinX, voxelMaxX, voxelMinZ, voxelMaxZ,
                 cameraBlockX, cameraBlockZ);
             this.lastBuildCostNanos = System.nanoTime() - buildStart;
@@ -1379,7 +1387,7 @@ public final class Dx12LodRenderer {
             this.builtRadius = radiusBlocks;
             this.builtVanillaInner = vanillaInner;
             this.builtHeightInner = heightInner;
-            this.builtDrawInner = drawInner;
+            this.builtDrawInner = false;
             this.builtFineStart = fineStart;
             this.builtCellX = centerX;
             this.builtCellZ = centerZ;
@@ -1424,20 +1432,33 @@ public final class Dx12LodRenderer {
         Dx12ShaderPackRenderer.applyCameraBob(projection, camera, renderState)
             .mul(camera.viewRotationMatrix)
             .get(viewProj);
-        // 高度场整体比体素略“远”一点：两者在接缝/兜底圈会重叠，高度场插值面
-        // 有时高于体素真实表面，会导致同一像素在高度场/体素之间来回闪烁。
+        // 高度场只当「兜底背景」，不再试图和真实地形抢深度。
+        //
+        // 矩阵是列主序：下标 11 = m23（clip.z 的 w 系数，JOML 透视给 -1），
+        // 下标 15 = m33（clip.w 的常数项）。本投影 m22=0、m32=depthScale，
+        // depth = |m23| / (depthScale * d)，反向 Z 下深度越大越靠前。
+        // 这里把 |m23| 压到近乎 0，于是高度场的深度≈0：
+        //   · 原版方块/体素（depth>0）永远赢，绝不会被粗格面盖住（不再穿模）；
+        //   · 只有深度缓冲里仍然没有真实几何的像素（洞、未加载区块）才露出高度场。
+        // 之前是 *0.90（只在距离上退 10%），高度场仍可能从楼顶斜拉下来，在城市
+        // 边缘形成一整片「布帘」；压到 0 后它只出现在真正的空洞里。
+        //
         // 不能对同一个 projection 再调一次 applyCameraBob —— 它会原地叠加视角
         // 摇晃，第二次调用等于双倍 bob，整个高度场会歪到画面一侧。这里直接复制
-        // 已经算好的 viewProj，只把深度平移量 m32（列主序下标 11）压 3%。
+        // 已经算好的 viewProj，只改深度。
         float[] heightViewProj = viewProj.clone();
-        heightViewProj[11] *= 0.90f;
+        heightViewProj[11] *= 0.002f;
+        heightViewProj[15] = 0.0f;
 
         // 雾不再在 720 方块处吞掉远景（那是之前「看不到远处」的根因），但也不能
         // 完全关闭：几何只铺到 2048，再往外是天空/虚空，硬切边会随相机移动闪成
         // 一条蓝带。这里只让最后 25% 淡出到天空色，近景/中景仍保持原色。
         float fogFar = Math.max(geomRadius, LOD_FOG_FAR_BLOCKS);
-        float fogStart = fogFar * 0.75f;
-        float fogEnd = fogFar * 1.05f;
+        // 只在最外缘做很窄的一段淡出（95% → 100%），而不是以前 75% → 105% 的
+        // 一大片雾带。远景体素是真实方块，没必要提前 500 格就开始灰掉；最外圈
+        // 收边让它在几何半径处刚好淡到天空色，接缝只剩很薄的一条。
+        float fogStart = fogFar * 0.95f;
+        float fogEnd = fogFar;
         int uniformOffset = writeUniforms(heightViewProj, camera, renderState, levelState,
             fogStart, fogEnd, centerX, centerZ, level.getSeaLevel());
         // 图集 mip 副本必须在 render pass 之外上传（writeToTexture 会录制拷贝命令），
@@ -1450,7 +1471,12 @@ public final class Dx12LodRenderer {
             // 高度场先画：高空补内圈时它是体素内圈的兜底，必须先于体素绘制。
             // 同一位置的体素面深度相同，后画的体素用 GREATER_EQUAL 覆盖高度场；
             // 反过来先画体素、后画高度场，粗格高度场会把真方块内圈盖掉。
-            if (hasHeightfield) {
+            // 高度场是铺在 SeaLevel+8 附近的一层“地板背景”。相机在它下面时（贴地/
+            // 街道高度）这层会跑到头顶变成一整片绿色天花板 —— 所以只在相机高于它
+            // 时才画：高空俯视时它是缺失区块的地板，贴地时完全隐藏，由原版/体素负责。
+            boolean heightfieldVisible = HEIGHTFIELD_ENABLED && hasHeightfield
+                && camera.pos.y > level.getSeaLevel() + 9.0;
+            if (heightfieldVisible) {
                 Dx12Native.dx12SetPipeline(ctx, pipeline, true);
                 Dx12Native.dx12SetVertexBuffer(ctx, 0, slot.vertexBuffer.handle(), 0L, VERTEX_STRIDE);
                 pushUniform(ctx, uniformOffset);
@@ -1486,7 +1512,11 @@ public final class Dx12LodRenderer {
             if ((!this.voxelOpaqueDraws.isEmpty() || !this.voxelGlassDraws.isEmpty())
                 && voxelBuffer != null && this.voxelIndexBuffer != null) {
                 LodVoxelCache voxelCache = LodVoxelCache.getInstance();
-                voxelUniform = writeUniforms(viewProj, camera, renderState, levelState,
+                // 体素整体退后 4 格：它和原版方阵重叠，必须让原版稳定赢；1.5 格
+                // 在楼梯/斜坡这种高差附近仍会 z-fighting，边界会出现一条锯齿缝。
+                float[] voxelViewProj = viewProj.clone();
+                voxelViewProj[15] = -depthScale * 4.0f;
+                voxelUniform = writeUniforms(voxelViewProj, camera, renderState, levelState,
                     fogStart, fogEnd, voxelCache.anchorX(), voxelCache.anchorZ(), level.getSeaLevel());
                 long voxelPipeline = voxelPipelineFor(color.getFormat().ordinal());
                 if (voxelPipeline != 0L) {
@@ -1540,6 +1570,51 @@ public final class Dx12LodRenderer {
     // ------------------------------------------------------------------
 
     /**
+     * 把原版视距内（(2rd+1)² 块）的体素从当前客户端 {@link LevelChunk} 抽成实时快照。
+     *
+     * <p>存档 region 文件对刚放/刚拆的方块是滞后的；内圈如果只读存档，玩家正在
+     * 编辑的地方就会出现整块空洞。这里每帧最多建一块（避免卡帧），轮询扫描保证
+     * 不会总饿死同一块；只有“还没有快照”或“区块未保存且超过 0.5s”才重建。
+     * 必须在渲染线程调用，{@link LevelChunk} 不是线程安全的。
+     */
+    private void refreshLiveInnerChunks(ClientLevel level, int cameraChunkX, int cameraChunkZ,
+                                        int renderDistance) {
+        int side = renderDistance * 2 + 1;
+        int total = side * side;
+        LodRegionCache cache = LodRegionCache.getInstance();
+        long now = System.nanoTime();
+        for (int n = 0; n < total; n++) {
+            int index = (this.liveInnerCursor + n) % total;
+            int dx = index % side - renderDistance;
+            int dz = index / side - renderDistance;
+            int chunkX = cameraChunkX + dx;
+            int chunkZ = cameraChunkZ + dz;
+            LevelChunk chunk = level.getChunkSource()
+                .getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
+            if (chunk == null) {
+                continue;
+            }
+            long key = ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+            boolean hasLive = cache.liveVoxel(chunkX, chunkZ) != null;
+            Long last = this.liveInnerBuildNanos.get(key);
+            boolean stale = last == null || now - last > 500_000_000L;
+            // 只有相机自己所在的区块需要跟着“正在编辑”实时刷新；周围区块只在
+            // 还没有快照时建一次。否则玩家在创造模式里一直有未保存区块，会每帧
+            // 都重建一块实时体素（1~2ms），帧数会被白白吃掉。
+            boolean cameraChunk = dx == 0 && dz == 0;
+            if (hasLive && !(cameraChunk && chunk.isUnsaved() && stale)) {
+                continue;
+            }
+            cache.putLive(chunkX, chunkZ, cache.buildLiveVoxel(chunk));
+            this.liveInnerBuildNanos.put(key, now);
+            this.liveInnerCursor = (index + 1) % total;
+            return; // 每帧最多建一块
+        }
+        // 没有需要重建的块：推进游标，下一帧从下一块开始扫描
+        this.liveInnerCursor = (this.liveInnerCursor + 1) % total;
+    }
+
+    /**
      * 重拼体素 LOD 的顶点缓冲。
      *
      * <p>区块网格在后台线程上建好并缓存，这里只做「按距离由近到远拼接」。还没建好的
@@ -1550,7 +1625,7 @@ public final class Dx12LodRenderer {
      * {@link #VOXEL_REBUILD_INTERVAL} 帧节流，避免每帧复制几十 MB。
      */
     private void updateVoxelMesh(long ctx, int cameraBlockX, int cameraBlockZ, int voxelRadius,
-                                 int renderDistance, int geomRadius, boolean drawInner,
+                                 int renderDistance, int geomRadius,
                                  int minBuildY, int maxBuildY) {
         this.voxelFrames++;
         LodVoxelCache cache = LodVoxelCache.getInstance();
@@ -1587,7 +1662,11 @@ public final class Dx12LodRenderer {
             * VOXEL_CENTER_SNAP_CHUNKS;
         boolean moved = camChunkX != this.voxelBuiltChunkX || camChunkZ != this.voxelBuiltChunkZ;
         boolean stale = completed != this.voxelBuiltCompleted || voxelRadius != this.voxelBuiltRadius;
-        if (!moved && !stale) {
+        // 请求窗口还没铺到目标半径时必须继续推进：否则「已画环+8」这一窗建完后，
+        // stale/moved 都为 false 会直接 return，覆盖永远停在第一窗（~128 方块）。
+        boolean wantsMore = this.voxelDrawnOuterRing < Math.max(1, voxelRadius >> 4)
+            || this.voxelDrawnFarOuterRing < Math.max(0, (geomRadius + 63) >> 6);
+        if (!moved && !stale && !wantsMore) {
             return;
         }
         // 相机跨区块必须立刻重拼，否则前方会露出一条 16 方块宽的天空缝；
@@ -1633,7 +1712,13 @@ public final class Dx12LodRenderer {
         boolean drawing = true;
         // 按 Chebyshev 距离一圈一圈铺：近处的区块先占顶点预算，超限时丢的是远处。
         // 只铺到 chunkRadius - 1，保证体素覆盖半径约为 voxelRadius。
-        for (int d = 0; d < chunkRadius; d++) {
+        //
+        // 请求窗口：只排到「已画完整环 + 8」为止，而不是一次把 48 环全塞进队列。
+        // 一次塞几千块会让后台队列被远景占满，近处细节排到最后才建 —— 这正是
+        // 「变精细延迟太大」的主因。窗口随着完整环增长自然推进，近处先立起来。
+        int requestRing = Math.min(chunkRadius,
+            Math.max(4, this.voxelDrawnOuterRing + 8));
+        for (int d = 0; d < requestRing; d++) {
             int ringCount = count;
             int ringFaces = totalFaces;
             boolean ringComplete = true;
@@ -1643,21 +1728,15 @@ public final class Dx12LodRenderer {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
                         continue;
                     }
-                    // 整块都落在原版实际渲染的区块方阵内：原版已经画过这块地形，
-                    // 重复画只是浪费；而且这一圈区块通常还活着、没写进 region 文件，
-                    // 读不到数据会卡住「连续完整环」的判定，让体素永远长不出来。
-                    // 原版覆盖的是以相机所在区块为中心的 renderDistance 区块方阵，
-                    // 不是以吸附中心为圆心的方块半径 —— 相机在 4 区块吸附格里偏移
-                    // 最多 48 方块，按半径跳会漏掉一侧、又重画另一侧。
+                    // 原版视距圈内也照建体素网格，作为「原版区块被垂直裁剪」时的
+                    // 兜底。体素深度统一退后 1.5 格，原版存在时永远原版赢；原版在
+                    // 高空/俯视时整片消失时，这里就是真实方块地形，而不是虚空。
+                    // 内圈区块常常还没写进 region 文件，读不到时不能卡住整环：
+                    // 只跳过这一块，让原版/高度场背景兜底。
                     int worldChunkX = camChunkX + dx;
                     int worldChunkZ = camChunkZ + dz;
                     boolean innerChunk = Math.max(Math.abs(worldChunkX - cameraChunkX),
                         Math.abs(worldChunkZ - cameraChunkZ)) <= renderDistance;
-                    // 低空时原版内圈已经画过，跳过；高空（drawInner）时原版区块被
-                    // 垂直裁剪，内圈改由体素 LOD 用 region 文件里的真方块补上。
-                    if (innerChunk && !drawInner) {
-                        continue;
-                    }
                     // 按 lod_quality 选择远景精度：
                     //   quality=0：1 方块到 288、2 到 448、4 到 576、8 到 720（旧行为）
                     //   quality=1：1 方块到 448、2 到 576、4 到 720
@@ -1669,9 +1748,9 @@ public final class Dx12LodRenderer {
                     // 体素就再也长不回去了。
                     LodVoxelMesher.Mesh mesh = cache.get(camChunkX + dx, camChunkZ + dz, shift);
                     if (mesh == null || mesh == LodVoxelMesher.Mesh.UNAVAILABLE) {
-                        // 高空补内圈时，原版内圈区块读不到数据不算这一环失败：
-                        // 高度场内圈会兜底。外圈仍要求完整，避免露半圈天空。
-                        if (!drawInner || !innerChunk) {
+                        // 外圈读不到就从这一环起停止绘制，让高度场从上一环外缘接上；
+                        // 内圈读不到不算失败，原版/高度场背景补。
+                        if (!innerChunk) {
                             ringComplete = false;
                         }
                         continue;
@@ -1717,15 +1796,19 @@ public final class Dx12LodRenderer {
         int nearSuperRadius = Math.min(superRadius, (voxelRadius + 63) >> 6);
         boolean farDrawing = true;
         int farOuterRing = 0;
-        for (int d = nearSuperRadius; d < superRadius; d++) {
+        // 远景同样用请求窗口：只排到「已画远环 + 4」；否则 2000+ 个超块会
+        // 把近处区块的建网任务压在后面。
+        int requestFar = Math.min(superRadius,
+            Math.max(nearSuperRadius + 4, this.voxelDrawnFarOuterRing + 4));
+        for (int d = nearSuperRadius; d < requestFar; d++) {
             int ringCount = count;
             int ringFaces = totalFaces;
             boolean ringComplete = true;
             boolean budgetHit = false;
-            // 远景超块用 4 方块一格：8 方块格仍然把山峰/建筑压成大三角尖，
-            // 4 方块格配合超块内贪心合并后，面数仍远低于逐区块拼接；
-            // 超预算时后面的环自然回退到高度场，不会撑爆顶点缓冲。
-            int shift = 2;
+            // 远景超块按距离降采样：768..1664 用 4 方块一格，1664..2048 用 8 方块。
+            // 之前外圈降到 16 方块，远景建筑会糊成一整块；8 方块已经能保住楼体轮廓，
+            // 面数由 20M 顶点预算兜住。
+            int shift = d >= 26 ? 3 : 2;
             for (int dz = -d; dz <= d; dz++) {
                 for (int dx = -d; dx <= d; dx++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
@@ -1785,7 +1868,10 @@ public final class Dx12LodRenderer {
             // 建好”的小覆盖 → 前方 LOD 整片消失。
             double dx = cameraBlockX - this.voxelDrawnCenterX;
             double dz = cameraBlockZ - this.voxelDrawnCenterZ;
-            double keep = this.voxelCoverRadius * 0.75;
+            // 旧几何一直保留到相机真的走到旧覆盖边缘附近（留 96 格），而不是
+            // 75% 半径就丢。以前在半径 1792 的覆盖里走到 1344 格就把整片旧
+            // 远景丢掉、换成还没建好的新中心 —— 这是飞行时最明显的一次大闪烁。
+            double keep = Math.max(0.0, this.voxelCoverRadius - 96.0);
             if (dx * dx + dz * dz <= keep * keep) {
                 return;
             }
@@ -1847,6 +1933,10 @@ public final class Dx12LodRenderer {
         }
         this.voxelUploadScratch.clear();
         if (this.voxelPersistentUsed + newVerts > VOXEL_MAX_VERTICES) {
+            // 整份重排：所有顶点都要重写。切到下一个顶点槽位再写，绝不能覆盖
+            // GPU 可能还在读的当前槽位 —— 同一块 UPLOAD 缓冲边写边读会撕裂，
+            // 表现就是整片地形闪烁。三个槽位轮换，等写回旧槽位时至少隔了两次重排。
+            this.voxelVertexSlot = (this.voxelVertexSlot + 1) % VOXEL_VERTEX_SLOTS;
             this.voxelMeshOffsets.clear();
             this.voxelFreeRanges.clear();
             this.voxelPersistentUsed = 0;
@@ -1941,8 +2031,8 @@ public final class Dx12LodRenderer {
      */
     private static boolean cornerNeeded(int[] axis, int i, int j, int n,
                                         int centerX, int centerZ,
-                                        int cameraBlockX, int cameraBlockZ,
-                                        float vanillaInner, boolean drawInner,
+                                        int vanillaMinX, int vanillaMaxX,
+                                        int vanillaMinZ, int vanillaMaxZ,
                                         int voxelMinX, int voxelMaxX,
                                         int voxelMinZ, int voxelMaxZ) {
         for (int cj = j - 1; cj <= j; cj++) {
@@ -1957,18 +2047,13 @@ public final class Dx12LodRenderer {
                 int x1 = axis[ci + 1];
                 int z0 = axis[cj];
                 int z1 = axis[cj + 1];
-                int dx = Math.max(Math.abs(centerX + x0 - cameraBlockX),
-                    Math.abs(centerX + x1 - cameraBlockX));
-                int dz = Math.max(Math.abs(centerZ + z0 - cameraBlockZ),
-                    Math.abs(centerZ + z1 - cameraBlockZ));
-                boolean insideVanilla = Math.max(dx, dz) < vanillaInner;
-                boolean insideVoxel = x1 >= voxelMinX && x0 <= voxelMaxX
-                    && z1 >= voxelMinZ && z0 <= voxelMaxZ;
-                // 与 compute 着色器一致：高度场只在「低空原版内圈」和体素矩形内跳过。
-                boolean drawn = drawInner
-                    ? !insideVoxel || insideVanilla
-                    : !insideVanilla && !insideVoxel;
-                if (drawn) {
+                boolean insideVanilla = x0 >= vanillaMinX && x1 <= vanillaMaxX
+                    && z0 >= vanillaMinZ && z1 <= vanillaMaxZ;
+                boolean insideVoxel = x0 >= voxelMinX && x1 <= voxelMaxX
+                    && z0 >= voxelMinZ && z1 <= voxelMaxZ;
+                // 和 compute/CPU 建网一致：原版方阵内部也画（背景），
+                // 体素覆盖区里、原版方阵外的格子才跳过。
+                if (!insideVoxel || insideVanilla) {
                     return true;
                 }
             }
@@ -2205,7 +2290,11 @@ public final class Dx12LodRenderer {
     private int allocVoxelVertices(int count) {
         for (int i = 0; i < this.voxelFreeRanges.size(); i++) {
             int[] range = this.voxelFreeRanges.get(i);
-            if (range[2] + VOXEL_VERTEX_SLOTS <= this.voxelFrameCounter && range[1] >= count) {
+            // 空闲区间至少隔 2×槽位数次重建再复用：相机动得快的那些帧里
+            // 重建可能每帧都发生，3 帧（6ms@500FPS）不足以保证 GPU 已经读完
+            // 上一帧的间接绘制。多等一轮能消掉「移动时整片顶点闪一下」。
+            if (range[2] + VOXEL_VERTEX_SLOTS * 2 <= this.voxelFrameCounter
+                && range[1] >= count) {
                 int offset = range[0];
                 if (range[1] == count) {
                     this.voxelFreeRanges.remove(i);
@@ -2226,17 +2315,19 @@ public final class Dx12LodRenderer {
     }
 
     /**
-     * 把一个网格的 32B 顶点写到常驻缓冲的三个在飞槽位（CPU 映射，P58 回退版）。
+     * 把一个网格的 32B 顶点写到当前在飞的顶点槽位（CPU 映射 UPLOAD）。
+     *
+     * <p>只写当前槽位：增量上传的偏移都是新分配的，不在上一帧的绘制列表里；
+     * 整份重排会先切到另一个槽位（见 {@link #updateVoxelMesh}），所以永远
+     * 不会写到 GPU 正在读的那一份。
      */
     private void uploadVoxelMesh(LodVoxelMesher.Mesh mesh, int offset) {
-        for (int slot = 0; slot < VOXEL_VERTEX_SLOTS; slot++) {
-            ByteBuffer data = this.voxelVertexData[slot];
-            if (data == null) {
-                continue;
-            }
-            data.position(offset * VOXEL_VERTEX_STRIDE);
-            data.put(mesh.vertices());
+        ByteBuffer data = this.voxelVertexData[this.voxelVertexSlot];
+        if (data == null) {
+            return;
         }
+        data.position(offset * VOXEL_VERTEX_STRIDE);
+        data.put(mesh.vertices());
     }
 
     private void closeVoxelArgs() {
@@ -2266,17 +2357,26 @@ public final class Dx12LodRenderer {
      */
     private void rebuildGeometry(long ctx, ClientLevel level, int centerX, int centerZ,
                                  int radiusBlocks, int base, float fineStart,
-                                 float vanillaInner, boolean drawInner,
+                                 int vanillaMinX, int vanillaMaxX,
+                                 int vanillaMinZ, int vanillaMaxZ,
                                  int voxelMinX, int voxelMaxX,
                                  int voxelMinZ, int voxelMaxZ,
                                  int cameraBlockX, int cameraBlockZ) {
         long startNanos = System.nanoTime();
+        // 原版方阵和体素矩形都换成相对网格中心的坐标；坐标轴会插进这些边界，
+        // 保证格子要么完全在里面（跳过），要么完全在外面（高度场画），接缝干净。
+        int vanillaRelMinX = vanillaMinX - centerX;
+        int vanillaRelMaxX = vanillaMaxX - centerX;
+        int vanillaRelMinZ = vanillaMinZ - centerZ;
+        int vanillaRelMaxZ = vanillaMaxZ - centerZ;
         int[] axis = buildAxis(radiusBlocks, base, fineStart);
         // 让坐标轴落在体素覆盖矩形的四条边上。否则最外一圈格子会横跨接缝：
         // 高度场（插值斜平面）和体素（真实方块面）同时画同一段地形，在体素外缘
         // 形成一圈互相穿插的锯齿。体素覆盖越大，这一格越宽（400 方块外一格
         // 十几方块），穿模就越明显。对齐后格子要么完全在矩形内（跳过），要么
         // 完全在外（高度场画），接缝是干净的一条线。
+        axis = alignAxisToVoxelRect(axis, vanillaRelMinX, vanillaRelMaxX,
+            vanillaRelMinZ, vanillaRelMaxZ);
         axis = alignAxisToVoxelRect(axis, voxelMinX, voxelMaxX, voxelMinZ, voxelMaxZ);
         int n = axis.length;
         int vertexCount = n * n;
@@ -2331,17 +2431,8 @@ public final class Dx12LodRenderer {
             for (int i = 0; i < n; i++) {
                 int x = centerX + axis[i];
                 int index = j * n + i;
-                // 原版内圈和体素覆盖矩形内部的格子会被 compute/CPU 直接跳过，
-                // 这些角点永远用不到。644×644 的网格里真正参与绘制的只有体素矩形
-                // 外缘和高度场外圈的一窄条；不采样内部能把重建耗时从 ~50ms 降到几 ms，
-                // 也少向 region 缓存请求上万个用不到的区块。
-                if (!cornerNeeded(axis, i, j, n, centerX, centerZ,
-                    cameraBlockX, cameraBlockZ, vanillaInner, drawInner,
-                    voxelMinX, voxelMaxX, voxelMinZ, voxelMaxZ)) {
-                    heights[index] = UNKNOWN_HEIGHT;
-                    colors[index] = -1;
-                    continue;
-                }
+                // 高度场现在整张铺满（作为深度≈0 的背景），所有角点都要采样；
+                // 不能再按原版/体素矩形跳过，否则矩形里那块一旦缺失就是天空洞。
                 needed++;
                 long sample = sampleCorner(level, x, z);
                 int height = (int) (sample >> 32);
@@ -2372,8 +2463,8 @@ public final class Dx12LodRenderer {
         boolean gpuOk = false;
         if (gpu) {
             String failure = dispatchVertexBuild(ctx, slot, heights, colors, vertexCount, n,
-                seaLevel, snowLine, quadVerts, vanillaInner, drawInner,
-                cameraBlockX - centerX, cameraBlockZ - centerZ,
+                seaLevel, snowLine, quadVerts, vanillaRelMinX, vanillaRelMaxX,
+                vanillaRelMinZ, vanillaRelMaxZ,
                 voxelMinX, voxelMaxX, voxelMinZ, voxelMaxZ);
             if (failure == null) {
                 gpuOk = true;
@@ -2386,6 +2477,15 @@ public final class Dx12LodRenderer {
         }
         if (!gpuOk) {
             smoothHeights(axis, heights, n, vertexCount);
+            // 和 compute 路径一致：高度场只是背景，压到海平面附近并统一成低饱和
+            // 地表色，避免楼顶色块被粗格插值成巨幅彩色布帘。
+            int backdropCap = seaLevel + 8;
+            for (int k = 0; k < heights.length; k++) {
+                if (heights[k] != UNKNOWN_HEIGHT) {
+                    heights[k] = Math.min(heights[k], backdropCap);
+                }
+            }
+            Arrays.fill(colors, 0x6E7B63);
             writeVerticesCpu(axis, heights, colors, n, slot.vertexData, seaLevel, snowLine);
         }
 
@@ -2396,9 +2496,6 @@ public final class Dx12LodRenderer {
         if (!gpuOk) {
             ByteBuffer indices = slot.indexData;
             for (int j = 0; j < n - 1; j++) {
-                int z0 = centerZ + axis[j];
-                int z1 = centerZ + axis[j + 1];
-                int dz = Math.max(Math.abs(z0 - cameraBlockZ), Math.abs(z1 - cameraBlockZ));
                 for (int i = 0; i < n - 1; i++) {
                     int a = j * n + i;
                     int b = a + 1;
@@ -2408,30 +2505,13 @@ public final class Dx12LodRenderer {
                         || heights[c] == UNKNOWN_HEIGHT || heights[d] == UNKNOWN_HEIGHT) {
                         continue;
                     }
-                    int x0 = centerX + axis[i];
-                    int x1 = centerX + axis[i + 1];
-                    int dx = Math.max(Math.abs(x0 - cameraBlockX), Math.abs(x1 - cameraBlockX));
-                    // 与 compute 着色器一致：低空跳过原版内圈；体素矩形内交给体素，
-                    // 只有高空、原版内圈里的格子由高度场补。
-                    boolean insideVanilla = Math.max(dx, dz) < vanillaInner;
                     int rx0 = axis[i];
                     int rx1 = axis[i + 1];
                     int rz0 = axis[j];
                     int rz1 = axis[j + 1];
-                    boolean insideVoxel = rx1 >= voxelMinX && rx0 <= voxelMaxX
-                        && rz1 >= voxelMinZ && rz0 <= voxelMaxZ;
-                    if (drawInner) {
-                        if (insideVoxel && !insideVanilla) {
-                            continue;
-                        }
-                    } else {
-                        if (insideVanilla) {
-                            continue;
-                        }
-                        if (insideVoxel) {
-                            continue;
-                        }
-                    }
+                    // 高度场整张铺满，作为深度≈0 的背景兜底；不再按矩形剔除，
+                    // 否则某个体素区块缺失时会在它所在的位置留下天空洞。
+                    // 坐标轴仍然对齐原版/体素边界，接缝处不会横跨格子。
                     putIndex(indices, indexCount, a);
                     putIndex(indices, indexCount + 1, b);
                     putIndex(indices, indexCount + 2, c);
@@ -2851,8 +2931,9 @@ public final class Dx12LodRenderer {
      */
     private String dispatchVertexBuild(long ctx, Slot slot, int[] heights, int[] colors,
                                        int vertexCount, int n, int seaLevel, int snowLine,
-                                       int maxVerts, float vanillaInner, boolean drawInner,
-                                       int camRelX, int camRelZ,
+                                       int maxVerts,
+                                       int vanillaMinX, int vanillaMaxX,
+                                       int vanillaMinZ, int vanillaMaxZ,
                                        int voxelMinX, int voxelMaxX, int voxelMinZ, int voxelMaxZ) {
         ByteBuffer corners = this.cornerData;
         for (int k = 0; k < vertexCount; k++) {
@@ -2871,7 +2952,6 @@ public final class Dx12LodRenderer {
         // Args 是 DRAW_INDEXED 参数：indexCount / instanceCount / startIndex / baseVertex / startInstance
         int[] uavCounts = {maxVerts, 1, 5};
         int[] uavStrides = {VERTEX_STRIDE, 4, 4};
-        int innerBits = Float.floatToIntBits(vanillaInner);
 
         // Pass 2 = 清计数（1 组）→ Pass 0 = 展开 quad（每格一线程）→ Pass 1 = 写 args（1 组）
         int[][] passes = {
@@ -2881,8 +2961,9 @@ public final class Dx12LodRenderer {
         };
         for (int[] pass : passes) {
             String failure = Dx12Native.dx12DispatchCompute(ctx, this.computePipeline,
-                new int[]{n, maxVerts, seaLevel, snowLine, pass[0], innerBits, camRelX, camRelZ,
-                    voxelMinX, voxelMaxX, voxelMinZ, voxelMaxZ, drawInner ? 1 : 0},
+                new int[]{n, maxVerts, seaLevel, snowLine, pass[0],
+                    vanillaMinX, vanillaMaxX, vanillaMinZ, vanillaMaxZ,
+                    voxelMinX, voxelMaxX, voxelMinZ, voxelMaxZ},
                 new long[]{this.cornerBuffer.handle(), this.axisBuffer.handle()},
                 new int[]{0, 0},
                 new int[]{vertexCount, n},
@@ -2977,10 +3058,11 @@ public final class Dx12LodRenderer {
         int coord = 0;
 
         int nearWidth = Math.max(1, base / 4);
-        // 第一段：细格段起点以内，粗格宽铺过去（这些格子大多被原版地形/体素盖住，
-        // 只占坐标轴）。必须夹到 maxRadius，否则视距很小时会冲过网格边界。
         int fineStartCoord = Math.min(maxRadius, Math.max(0, (int) fineStart));
-        int coarseWidth = Math.max(32, nearWidth * 8);
+        // 第一段：原版方阵内部。以前这些格子被整片剔除、永远画不出来，所以用
+        // 32 方块粗格铺过去省环数；现在它们作为「原版被垂直裁剪时的深背景」要
+        // 真的出图（深度≈0），必须用细格，否则一个 32 方块的斜面会盖住整片街区。
+        int coarseWidth = nearWidth;
         while (coord < fineStartCoord) {
             coord = Math.min(coord + coarseWidth, fineStartCoord);
             if (count == forward.length) {

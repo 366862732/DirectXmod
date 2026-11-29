@@ -5,6 +5,9 @@
   </component>
   <component name="ChangeListManager">
     <list default="true" id="c9c16bad-2504-41fa-a75b-2b082b3bb1eb" name="更改" comment="同步本地的修复与更改">
+      <change beforePath="$PROJECT_DIR$/.idea/compiler.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/compiler.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/gradle.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/gradle.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/misc.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/misc.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
@@ -58,6 +61,65 @@
     <commands />
     <urls />
   </component>
+  <component name="NextEditCompletionFeaturesState">
+    <decayedCancelled>
+      <entry key="MS100" value="1.431997026029761" />
+      <entry key="MS500" value="2.1987791029567445" />
+      <entry key="S2" value="2.980455835400541" />
+      <entry key="S5" value="4.802026187548338" />
+      <entry key="S10" value="7.014851218157111" />
+      <entry key="S30" value="10.803560158421146" />
+      <entry key="S60" value="13.392982951465038" />
+      <entry key="M2" value="15.637627281282445" />
+      <entry key="M5" value="18.119150681307854" />
+      <entry key="M10" value="20.01203347748223" />
+      <entry key="M15" value="21.001710020166023" />
+      <entry key="M30" value="22.29185630064702" />
+      <entry key="H1" value="23.084686262878297" />
+      <entry key="H2" value="23.52573625863558" />
+      <entry key="H4" value="23.758542178138168" />
+      <entry key="D1" value="23.959140810453974" />
+      <entry key="W1" value="23.99414767691724" />
+    </decayedCancelled>
+    <decayedSelected>
+      <entry key="MS100" value="1.2368184990371838E-19" />
+      <entry key="MS500" value="1.653717013531943E-4" />
+      <entry key="S2" value="0.11340058596081923" />
+      <entry key="S5" value="0.41867698688143173" />
+      <entry key="S10" value="0.6530295367569726" />
+      <entry key="S30" value="1.114967325930633" />
+      <entry key="S60" value="1.620435928222124" />
+      <entry key="M2" value="2.132139349160298" />
+      <entry key="M5" value="2.5958725199084833" />
+      <entry key="M10" value="2.7869066378092864" />
+      <entry key="M15" value="2.8553578941416444" />
+      <entry key="M30" value="2.9263551567288366" />
+      <entry key="H1" value="2.9628401206709984" />
+      <entry key="H2" value="2.981334867674776" />
+      <entry key="H4" value="2.9906460312238057" />
+      <entry key="D1" value="2.998438023710478" />
+      <entry key="W1" value="2.999776787397447" />
+    </decayedSelected>
+    <decayedShown>
+      <entry key="MS100" value="1.4122822998077784" />
+      <entry key="MS500" value="2.1927893911032807" />
+      <entry key="S2" value="3.077839377476631" />
+      <entry key="S5" value="5.197553100219034" />
+      <entry key="S10" value="7.644239731428755" />
+      <entry key="S30" value="11.859737060710973" />
+      <entry key="S60" value="14.94695916135084" />
+      <entry key="M2" value="17.718051082788232" />
+      <entry key="M5" value="20.686991864576576" />
+      <entry key="M10" value="22.78282317746083" />
+      <entry key="M15" value="23.845681198934884" />
+      <entry key="M30" value="25.212125827775925" />
+      <entry key="H1" value="26.04436818524841" />
+      <entry key="H2" value="26.50546058309262" />
+      <entry key="H4" value="26.748374720368396" />
+      <entry key="D1" value="26.9574420795224" />
+      <entry key="W1" value="26.99390489878087" />
+    </decayedShown>
+  </component>
   <component name="ProjectColorInfo">{
   &quot;customColor&quot;: &quot;&quot;,
   &quot;associatedIndex&quot;: 5
@@ -99,7 +161,7 @@
     &quot;project.structure.proportion&quot;: &quot;0.0&quot;,
     &quot;project.structure.side.proportion&quot;: &quot;0.2&quot;,
     &quot;python.packages.toolwindow.project.migrated.to.right.top.v2&quot;: &quot;true&quot;,
-    &quot;settings.editor.selected.configurable&quot;: &quot;advanced.settings&quot;,
+    &quot;settings.editor.selected.configurable&quot;: &quot;reference.settingsdialog.project.gradle&quot;,
     &quot;to.speed.mode.migration.done&quot;: &quot;true&quot;,
     &quot;vue.rearranger.settings.migration&quot;: &quot;true&quot;,
     &quot;应用程序.Minecraft Client.executor&quot;: &quot;Debug&quot;
@@ -110,7 +172,7 @@
       <recent name="com.dx12" />
     </key>
   </component>
-  <component name="RunManager" selected="应用程序.Minecraft Server" />
+  <component name="RunManager" selected="应用程序.Minecraft Client" />
   <component name="SharedIndexes">
     <attachedChunks>
       <set>
@@ -169,6 +231,7 @@
   <component name="UnknownFeatures">
     <option featureType="com.intellij.fileTypeFactory" implementationName="*.cpp" />
     <option featureType="com.intellij.fileTypeFactory" implementationName="*.bat" />
+    <option featureType="com.intellij.fileTypeFactory" implementationName="*.h" />
   </component>
   <component name="Vcs.Log.Tabs.Properties">
     <option name="TAB_STATES">

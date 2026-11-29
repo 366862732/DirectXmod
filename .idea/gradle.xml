@@ -5,7 +5,7 @@
     <option name="linkedExternalProjectsSettings">
       <GradleProjectSettings>
         <option name="externalProjectPath" value="$PROJECT_DIR$" />
-        <option name="gradleJvm" value="#GRADLE_JAVA_HOME" />
+        <option name="gradleJvm" value="zulu-26" />
         <option name="modules">
           <set>
             <option value="$PROJECT_DIR$" />

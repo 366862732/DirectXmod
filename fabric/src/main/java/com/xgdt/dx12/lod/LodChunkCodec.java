@@ -31,8 +31,11 @@ public final class LodChunkCodec {
      * 负载版本；格式或「方块分类规则」变化时递增，旧缓存会被当作 miss 重新生成。
      *
      * <p>v3：玻璃/玻璃板加入体素实心集合，旧缓存把它们编码成了空气，必须重解。
+     * <p>v4：早期版本在 section 解码失败时会把整块缓存成「全空气」，城市里
+     *      表现为一个个 16×16 的实心区块被掏空（能透过方块看到后面）。递增
+     *      版本让这些旧 payload 全部失效，重新从 region/NBT 解码。
      */
-    public static final int VERSION = 3;
+    public static final int VERSION = 4;
 
     /** 固定头字节数：version + reserved + minY + height + topY + paletteSize。 */
     private static final int HEADER = 12;

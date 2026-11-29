@@ -51,6 +51,8 @@ public final class LodVoxelMesher {
      * 远景里 16 格以下的洞穴入口已经小于一个像素，多剪掉一层能显著减少面数。
      */
     private static final int PRUNE_DEPTH = 16;
+    /** 邻居区块数据不可用（不是空气）。边界格遇到它时保守当实心，避免刷一圈墙。 */
+    public static final int UNKNOWN_COLOR = Integer.MIN_VALUE;
 
     private LodVoxelMesher() {
     }
@@ -95,6 +97,24 @@ public final class LodVoxelMesher {
         int topY();
         int color(int x, int y, int z);
         String blockName(int x, int y, int z);
+
+        /**
+         * 边界采样：坐标可以落在本区块/超块之外（x/z 为 {@code -size..width+size-1}），
+         * 返回该处方块颜色，{@code -1} = 空气，{@link #UNKNOWN_COLOR} = 邻居数据不可用。
+         *
+         * <p>Voxy 的 {@code RenderDataFactory.acquireNeighborData} 也是这么干的：
+         * 区块边界上的面只有读到邻居的真实方块后才决定剔不剔除。只按「越界=实心」
+         * 会让贴着区块边界的墙整片消失。
+         */
+        default int borderColor(int x, int y, int z) {
+            // 没有邻居信息时按「实心」处理（旧的越界规则），只影响离线测试/兜底；
+            // 生产路径的 BorderedSource 会用 UNKNOWN_COLOR 表示数据不可用（按空气画）。
+            return 0x808080;
+        }
+
+        default String borderName(int x, int y, int z) {
+            return null;
+        }
     }
 
     /**
@@ -120,6 +140,18 @@ public final class LodVoxelMesher {
      */
     public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
                             int centerX, int centerZ, int shift, LodRegionCache cache, boolean far) {
+        return mesh(chunk, regionWidth, baseChunkX, baseChunkZ, centerX, centerZ,
+            shift, cache, far, true);
+    }
+
+    /**
+     * @param prune 是否做地下格剪枝。内圈实时区块必须传 {@code false}：桥/高架
+     *              下面的地面列顶是桥面，会被误判成“被四邻包住的地下格”整片剪掉，
+     *              从桥下看就是一个透到天空的大洞。远景为了面数仍然剪枝。
+     */
+    public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
+                            int centerX, int centerZ, int shift, LodRegionCache cache, boolean far,
+                            boolean prune) {
         int size = 1 << shift;
         int cells = regionWidth >> shift;
         int cellsY = chunk.height() >> shift;
@@ -156,7 +188,14 @@ public final class LodVoxelMesher {
         // 1) 每格只取一次代表方块。key 高 32 位 = 方块名编号，低 32 位 = RGB
         //    （含水体标记）；-1 = 空气。名字编号用来保证「同颜色不同方块」不会被
         //    贪心合并到一起（否则石头和圆石可能共用一张贴图）。
-        long[] grid = new long[cells * cellsY * cells];
+        //
+        //    x/z 两侧各多留一圈「边界格」，边界格从相邻区块/超块的真实数据取。
+        //    这样区块边界上的面只在邻居确实是实心时才剔除；以前水平越界一律当
+        //    实心，城市里贴着区块边界的墙会被整片剔掉，只剩楼板 —— 就是截图里
+        //    「一条条横板 + 天空洞」的来源。Voxy 用 acquireNeighborData 做的也是
+        //    这件事。
+        int gridW = cells + 2;
+        long[] grid = new long[gridW * gridW * cellsY];
         Arrays.fill(grid, -1L);
         // 透明格（玻璃/水）：它们对“邻居面是否要剔除”的判定和非透明格不同。
         // 不透明墙贴着玻璃时必须继续画面（否则透过玻璃会直接看到虚空/天空）；
@@ -164,58 +203,44 @@ public final class LodVoxelMesher {
         boolean[] transparent = new boolean[grid.length];
         Map<String, Integer> nameIds = new HashMap<>();
         List<String> idNames = new ArrayList<>();
+        boolean[] transparentScratch = new boolean[1];
         for (int cy = 0; cy <= topCell; cy++) {
-            int y0 = minY + cy * size;
             for (int cz = 0; cz < cells; cz++) {
-                int z0 = cz * size;
                 for (int cx = 0; cx < cells; cx++) {
-                    int x0 = cx * size;
-                    int rgb = -1;
-                    String name = null;
-                    // 和旧版 sample()/topBlockName() 一致：取这一团里最上面的实心方块。
-                    // 降采样时用最上面那块，地形表面才不会因为取到地下泥土而整片刷成棕色。
-                    outer:
-                    for (int y = y0 + size - 1; y >= y0; y--) {
-                        for (int z = z0; z < z0 + size; z++) {
-                            for (int x = x0; x < x0 + size; x++) {
-                                int c = chunk.color(x, y, z);
-                                if (c != -1) {
-                                    rgb = c;
-                                    name = chunk.blockName(x, y, z);
-                                    break outer;
-                                }
-                            }
-                        }
-                    }
-                    if (rgb < 0) {
+                    long key = sampleCell(chunk, cx, cy, cz, size, minY,
+                        false, nameIds, idNames, transparentScratch);
+                    if (key == -1L) {
                         continue;
                     }
-                    int nameId = 0;
-                    if (name != null) {
-                        Integer id = nameIds.get(name);
-                        if (id == null) {
-                            id = idNames.size() + 1;
-                            nameIds.put(name, id);
-                            idNames.add(name);
-                        }
-                        nameId = id;
-                    }
-                    grid[(cy * cells + cz) * cells + cx] =
-                        ((long) nameId << 32) | (rgb & 0xFFFFFFFFL);
-                    transparent[(cy * cells + cz) * cells + cx] =
-                        isGlassName(name) || LodRegionCache.isWater(rgb);
+                    int idx = cellIndex(cx, cy, cz, gridW);
+                    grid[idx] = key;
+                    transparent[idx] = transparentScratch[0];
                 }
+            }
+            // 四圈边界格；四个角格不会被任何面邻居查询用到，不填。
+            for (int cz = 0; cz < cells; cz++) {
+                fillBorderCell(grid, transparent, chunk, -1, cy, cz, size, minY, gridW,
+                    nameIds, idNames, transparentScratch);
+                fillBorderCell(grid, transparent, chunk, cells, cy, cz, size, minY, gridW,
+                    nameIds, idNames, transparentScratch);
+            }
+            for (int cx = 0; cx < cells; cx++) {
+                fillBorderCell(grid, transparent, chunk, cx, cy, -1, size, minY, gridW,
+                    nameIds, idNames, transparentScratch);
+                fillBorderCell(grid, transparent, chunk, cx, cy, cells, size, minY, gridW,
+                    nameIds, idNames, transparentScratch);
             }
         }
 
         // 2) 标记被四邻列地表包住的地下格。邻居是否实心仍然按「团里有没有实心方块」
         //    判断（和旧版一致），这样剪枝不会把原本被遮住的面重新露出来。
         boolean[] pruned = new boolean[cells * cellsY * cells];
+        if (prune) {
         for (int cy = 0; cy <= topCell; cy++) {
             for (int cz = 0; cz < cells; cz++) {
                 for (int cx = 0; cx < cells; cx++) {
                     int idx = (cy * cells + cz) * cells + cx;
-                    if (grid[idx] == -1L) {
+                    if (grid[cellIndex(cx, cy, cz, gridW)] == -1L) {
                         continue;
                     }
                     // 关键：本列自己的地表层永远不能剪。街道/天井比四周楼顶低很多，
@@ -255,6 +280,7 @@ public final class LodVoxelMesher {
                     }
                 }
             }
+        }
         }
 
         Emitter opaqueOut = new Emitter();
@@ -313,9 +339,10 @@ public final class LodVoxelMesher {
                                 cz = i;
                             }
                         }
-                        int idx = (cy * cells + cz) * cells + cx;
-                        long key = grid[idx];
-                        if (key == -1L || pruned[idx]) {
+                        int localIdx = (cy * cells + cz) * cells + cx;
+                        int gridIdx = cellIndex(cx, cy, cz, gridW);
+                        long key = grid[gridIdx];
+                        if (key == -1L || pruned[localIdx]) {
                             continue;
                         }
                         int nx = cx;
@@ -329,7 +356,7 @@ public final class LodVoxelMesher {
                             case 4 -> nx--;
                             default -> nx++;
                         }
-                        if (cullFace(grid, transparent, idx, nx, ny, nz, cells, cellsY)) {
+                        if (cullFace(grid, transparent, gridIdx, nx, ny, nz, gridW, cellsY)) {
                             continue;
                         }
                         mask[j * w + i] = key;
@@ -385,8 +412,7 @@ public final class LodVoxelMesher {
                                 cz = i;
                             }
                         }
-                        int idx = (cy * cells + cz) * cells + cx;
-                        long cellKey = grid[idx];
+                        long cellKey = grid[cellIndex(cx, cy, cz, gridW)];
                         int rgb = (int) cellKey;
                         int nameId = (int) (cellKey >>> 32);
                         String name = nameId == 0 ? null : idNames.get(nameId - 1);
@@ -402,11 +428,12 @@ public final class LodVoxelMesher {
                         }
                         int color = faceColor(rect, tints, dir, rgb);
                         boolean glass = isGlassName(name);
-                        int alpha = glass ? GLASS_ALPHA
-                            : LodRegionCache.isWater(rgb) ? 0 : 255;
-                        // 不透明面和玻璃面分开攒：渲染端可以先用不透明管线画前段，
-                        // 再开混合管线画后段，玻璃不会写深度挡掉后面的地形。
-                        Emitter out = glass ? glassOut : opaqueOut;
+                        boolean water = LodRegionCache.isWater(rgb);
+                        int alpha = glass ? GLASS_ALPHA : water ? 0 : 255;
+                        // 不透明面和透明面分开攒：渲染端先用不透明管线画前段，
+                        // 再开混合管线画后段。水也必须进透明段 —— 以前 alpha=0 却
+                        // 发到不透明 emitter，结果整片水面是不透明的紫色板。
+                        Emitter out = (glass || water) ? glassOut : opaqueOut;
                         // 几何跨度和 UV 跨度都按 LOD 格算：一格铺一张贴图。
                         // 和 Voxy 的 quad_util.glsl 一致：uv 以「LOD 单位」为单位，
                         // quadSizeAddin = faceSize + quadSize - 1，fragment 里 modf(uv)
@@ -499,19 +526,20 @@ public final class LodVoxelMesher {
     }
 
     /** 邻居格是否实心；越界当空气（与旧版区块边界行为一致）。 */
+    /**
+     * 邻居格是否遮住当前面。
+     *
+     * <p>{@code grid} 在 x/z 两侧各有一圈边界格（见 {@link #cellIndex}），所以
+     * x/z 范围是 {@code -1..cells}，永远不会越界。边界格要么是邻居的真实方块，
+     * 要么是「未知→当实心」的哨兵，不再靠「越界=实心」一刀切。
+     */
     private static boolean cullFace(long[] grid, boolean[] transparent, int curIdx,
-                                    int x, int y, int z, int cells, int cellsY) {
-        // 水平越界按「实心邻居」处理：每个区块/超块网格只持有自己那一块数据，
-        // 边界外当成空气的话，会在每个区块边缘生成一圈竖直的侧面（草方块侧面
-        // 是泥土色）——高空看就是 16 方块一格的「泥土墙网格」。
-        if (x < 0 || z < 0 || x >= cells || z >= cells) {
-            return true;
-        }
+                                    int x, int y, int z, int gridW, int cellsY) {
         // 上下越界仍然是空气：否则最顶层的顶面会被当成「有邻居」裁掉。
         if (y < 0 || y >= cellsY) {
             return false;
         }
-        int nIdx = (y * cells + z) * cells + x;
+        int nIdx = cellIndex(x, y, z, gridW);
         if (grid[nIdx] == -1L) {
             return false;
         }
@@ -521,6 +549,79 @@ public final class LodVoxelMesher {
             return false;
         }
         return true;
+    }
+
+    /** 边界格网格下标；cx/cz 从 -1 开始，内部整体偏移 1。 */
+    private static int cellIndex(int cx, int cy, int cz, int gridW) {
+        return (cy * gridW + (cz + 1)) * gridW + (cx + 1);
+    }
+
+    /**
+     * 采样一个 LOD 格的「代表方块」：这一团 {@code size³} 里最上面的实心方块。
+     * 降采样时用最上面那块，地形表面才不会因为取到地下泥土而整片刷成棕色。
+     *
+     * @param border {@code true} 时 x/z 可以落在本区块/超块之外，走
+     *               {@link VoxelSource#borderColor}
+     * @return {@code nameId<<32 | rgb}，空气返回 {@code -1L}
+     */
+    private static long sampleCell(VoxelSource source, int cx, int cy, int cz, int size,
+                                   int minY, boolean border, Map<String, Integer> nameIds,
+                                   List<String> idNames, boolean[] transparentOut) {
+        int x0 = cx * size;
+        int z0 = cz * size;
+        int y0 = minY + cy * size;
+        boolean unknown = false;
+        for (int y = y0 + size - 1; y >= y0; y--) {
+            for (int z = z0; z < z0 + size; z++) {
+                for (int x = x0; x < x0 + size; x++) {
+                    int rgb = border ? source.borderColor(x, y, z) : source.color(x, y, z);
+                    if (rgb == UNKNOWN_COLOR) {
+                        unknown = true;
+                        continue;
+                    }
+                    if (rgb < 0) {
+                        continue;
+                    }
+                    String name = border
+                        ? source.borderName(x, y, z) : source.blockName(x, y, z);
+                    int nameId = 0;
+                    if (name != null) {
+                        Integer id = nameIds.get(name);
+                        if (id == null) {
+                            id = idNames.size() + 1;
+                            nameIds.put(name, id);
+                            idNames.add(name);
+                        }
+                        nameId = id;
+                    }
+                    transparentOut[0] = isGlassName(name) || LodRegionCache.isWater(rgb);
+                    return ((long) nameId << 32) | (rgb & 0xFFFFFFFFL);
+                }
+            }
+        }
+        if (unknown) {
+            // 邻居数据不可用（区块未落盘 / 未探索）：当空气处理，把边界面画出来。
+            // 当实心会直接剔掉这一面，城市里就是一块块露天的洞；当空气最多只是
+            // 在真正的边缘多画一层背面（从内侧看不见），比露虚空安全。
+            transparentOut[0] = false;
+            return -1L;
+        }
+        return -1L;
+    }
+
+    /** 填一个边界格（x/z 越界，由 {@link VoxelSource#borderColor} 解析邻居）。 */
+    private static void fillBorderCell(long[] grid, boolean[] transparent, VoxelSource source,
+                                       int cx, int cy, int cz, int size, int minY, int gridW,
+                                       Map<String, Integer> nameIds, List<String> idNames,
+                                       boolean[] transparentScratch) {
+        long key = sampleCell(source, cx, cy, cz, size, minY,
+            true, nameIds, idNames, transparentScratch);
+        if (key == -1L) {
+            return;
+        }
+        int idx = cellIndex(cx, cy, cz, gridW);
+        grid[idx] = key;
+        transparent[idx] = transparentScratch[0];
     }
 
     /**
