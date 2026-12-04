@@ -1,5 +1,6 @@
 package com.xgdt.dx12.dx12;
 
+import com.mojang.blaze3d.GpuFormat;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.RenderTarget;
@@ -456,6 +457,8 @@ public final class Dx12LodRenderer {
     private static final String VOXEL_PIXEL_SHADER =
         "Texture2D BlockTex : register(t0);\n"
         + "SamplerState  BlockSampler : register(s0);\n"
+        + "Texture2D<float> CoverageMask : register(t1);\n"
+        + "SamplerState  MaskSampler : register(s1);\n"
         + "struct VSOutput\n"
         + "{\n"
         + "    float4 position : SV_POSITION;\n"
@@ -466,6 +469,15 @@ public final class Dx12LodRenderer {
         + "};\n"
         + "float4 main(VSOutput input) : SV_TARGET\n"
         + "{\n"
+        + "    // P0：原版覆盖遮罩。原版已经画过的像素直接丢弃 LOD，接缝就是原版轮廓。\n"
+        + "    // 遮罩和主渲染目标同分辨率，SV_POSITION.xy 就是像素中心，直接换算成 uv。\n"
+        + "    uint maskW, maskH;\n"
+        + "    CoverageMask.GetDimensions(maskW, maskH);\n"
+        + "    float2 maskUv = input.position.xy / float2(max(maskW, 1), max(maskH, 1));\n"
+        + "    if (CoverageMask.SampleLevel(MaskSampler, maskUv, 0) < 0.5)\n"
+        + "    {\n"
+        + "        discard;\n"
+        + "    }\n"
         + "    float3 rel = input.world;\n"
         + "    float dist = length(rel);\n"
         + "    float fog = saturate((dist - FogParams.x) / max(FogParams.y - FogParams.x, 1.0));\n"
@@ -601,6 +613,42 @@ public final class Dx12LodRenderer {
         + "    // 浅色方块（雪/冰/石英）叠上光照后可能越过 1.0，钳一下避免整片糊成纯白\n"
         + "    rgb = saturate(rgb);\n"
         + "    return float4(lerp(rgb, FogColor.rgb, fog), outAlpha);\n"
+        + "}\n";
+
+    /**
+     * 原版深度覆盖遮罩（Voxy 的 stencil 等价物）。
+     *
+     * <p>体素 LOD 与原版共用同一个深度缓冲，但两者是两套几何：接缝处深度几乎
+     * 相等，{@code GREATER_EQUAL} 会让后画的 LOD 在原版像素上闪烁、盖住原版。
+     * Voxy 先跑一遍 stencil（原版深度存在=0，天空=1），LOD 只在 stencil=1 的
+     * 像素上绘制。本工程主深度是 {@code D32_FLOAT}、没有 stencil，于是改用一张
+     * R8 覆盖遮罩：全屏 pass 采样原版深度，深度 &gt; 0 的像素写 0（原版已画），
+     * 其余写 1（允许 LOD）。体素像素着色器按屏幕坐标采样遮罩，0 就 discard。
+     * 这样接缝是逐像素精确的原版轮廓，不再需要把整片 LOD 后退 4 格。
+     */
+    private static final String COVERAGE_MASK_VS =
+        "struct VSOutput\n"
+        + "{\n"
+        + "    float4 position : SV_POSITION;\n"
+        + "    float2 uv : TEXCOORD0;\n"
+        + "};\n"
+        + "VSOutput main(uint vertexId : SV_VertexID)\n"
+        + "{\n"
+        + "    VSOutput output;\n"
+        + "    float2 corner = float2((vertexId << 1) & 2, vertexId & 2);\n"
+        + "    output.position = float4(corner * 2.0 - 1.0, 0.0, 1.0);\n"
+        + "    output.uv = float2(corner.x, 1.0 - corner.y);\n"
+        + "    return output;\n"
+        + "}\n";
+
+    private static final String COVERAGE_MASK_PS =
+        "Texture2D<float> VanillaDepth : register(t0);\n"
+        + "SamplerState DepthSampler : register(s0);\n"
+        + "float main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET\n"
+        + "{\n"
+        + "    // 反向 Z：天空/未绘制像素深度为 0，任何 >0 都是原版已经画过的几何。\n"
+        + "    float depth = VanillaDepth.SampleLevel(DepthSampler, uv, 0).r;\n"
+        + "    return depth > 0.0 ? 0.0 : 1.0;\n"
         + "}\n";
 
     /**
@@ -1175,6 +1223,13 @@ public final class Dx12LodRenderer {
     private int voxelDrawnOuterRing;
     /** 当前正在显示的远景超块完整环数（每环 64 方块）；缩小时同样保留旧几何。 */
     private int voxelDrawnFarOuterRing;
+    /**
+     * 独立的请求前沿（近圈/远景，单位=环）。完整环因为某一块永久缺失而卡住时，
+     * 请求前沿仍会在后台队列空闲时继续向前推进，避免一块缺失把整片外圈饿死。
+     * 只用于决定 {@code cache.get()} 排到第几环，不再参与「画不画」的判定。
+     */
+    private int voxelRequestRing;
+    private int voxelFarRequestRing;
     /** 当前这份体素几何是按多大的目标半径拼出来的；配置缩小到比它小时要立刻放弃旧几何。 */
     private int voxelDrawnRadius;
     /** 上次拼几何时的缓存代次；换世界/维度/锚点后必须整份重拼。 */
@@ -1303,6 +1358,21 @@ public final class Dx12LodRenderer {
     private boolean voxelAtlasViewLogged;
     /** 图集尚未就绪的错误只记录第一次，避免启动阶段刷屏。 */
     private boolean voxelAtlasErrorLogged;
+
+    /**
+     * P0：原版深度覆盖遮罩（R8_UNORM）。原版已经画过的像素写 0，天空/空洞写 1。
+     * 体素像素着色器采样它，0 就 discard —— 等价于 Voxy 的 stencil，但主深度是
+     * D32_FLOAT 没有 stencil，所以用一张独立颜色目标模拟。
+     */
+    private Dx12GpuTexture coverageMaskTexture;
+    private Dx12GpuTextureView coverageMaskView;
+    private int coverageMaskWidth;
+    private int coverageMaskHeight;
+    /** 遮罩 pass 对应的原版深度纹理；主渲染目标重建后需要重建 SRV。 */
+    private Dx12GpuTexture coverageDepthSource;
+    private Dx12GpuTextureView coverageDepthView;
+    /** 全屏「深度 → 覆盖遮罩」管线（颜色格式固定 R8_UNORM）。 */
+    private long coverageMaskPipeline;
 
     /** 角点输入（int height + int rgb）：UPLOAD 堆，作为 compute 的 t0 只读。 */
     private Dx12GpuBuffer cornerBuffer;
@@ -1571,23 +1641,9 @@ public final class Dx12LodRenderer {
         Dx12ShaderPackRenderer.applyCameraBob(projection, camera, renderState)
             .mul(camera.viewRotationMatrix)
             .get(viewProj);
-        // 高度场只当「兜底背景」，不再试图和真实地形抢深度。
-        //
-        // 矩阵是列主序：下标 11 = m23（clip.z 的 w 系数，JOML 透视给 -1），
-        // 下标 15 = m33（clip.w 的常数项）。本投影 m22=0、m32=depthScale，
-        // depth = |m23| / (depthScale * d)，反向 Z 下深度越大越靠前。
-        // 这里把 |m23| 压到近乎 0，于是高度场的深度≈0：
-        //   · 原版方块/体素（depth>0）永远赢，绝不会被粗格面盖住（不再穿模）；
-        //   · 只有深度缓冲里仍然没有真实几何的像素（洞、未加载区块）才露出高度场。
-        // 之前是 *0.90（只在距离上退 10%），高度场仍可能从楼顶斜拉下来，在城市
-        // 边缘形成一整片「布帘」；压到 0 后它只出现在真正的空洞里。
-        //
-        // 不能对同一个 projection 再调一次 applyCameraBob —— 它会原地叠加视角
-        // 摇晃，第二次调用等于双倍 bob，整个高度场会歪到画面一侧。这里直接复制
-        // 已经算好的 viewProj，只改深度。
-        float[] heightViewProj = viewProj.clone();
-        heightViewProj[11] *= 0.002f;
-        heightViewProj[15] = 0.0f;
+        // 高度场已经彻底关闭（HEIGHTFIELD_ENABLED=false），不再需要把它的深度压到 0。
+        // 接缝改由像素级原版覆盖遮罩处理，见 {@link #renderCoverageMask}。
+        float[] heightViewProj = viewProj;
 
         // 雾不再在 720 方块处吞掉远景（那是之前「看不到远处」的根因），但也不能
         // 完全关闭：几何只铺到 2048，再往外是天空/虚空，硬切边会随相机移动闪成
@@ -1604,13 +1660,20 @@ public final class Dx12LodRenderer {
         // 否则拷贝会落在 pass 里导致 native 报错、整帧 LOD 被跳过。
         long voxelAtlas = ensureVoxelAtlasView(encoder, minecraft);
 
+        // P0：先按原版深度生成逐像素覆盖遮罩（Voxy stencil 的等价物）。
+        // 必须在体素 pass 之前、且在图集上传之后；采样深度和写遮罩都是独立 pass。
+        long coverageMask = ensureCoverageMask(depth, width, height);
+        if (coverageMask == 0L) {
+            // 没有遮罩就无法保证原版赢，宁可本帧不画 LOD，也不要接缝闪烁/穿模。
+            return;
+        }
+        renderCoverageMask(ctx, width, height);
+
         // GPU 可见性剔除：compute 不能录在 render pass 里，所以在 pass 之前先做
         // 「清计数 → 逐区块视锥剔除 + 参数压实」。pass 里只发 ExecuteIndirect。
         LodVoxelCache voxelCache = LodVoxelCache.getInstance();
-        float[] voxelViewProj = viewProj.clone();
-        // 体素整体退后 4 格：它和原版方阵重叠，必须让原版稳定赢；1.5 格
-        // 在楼梯/斜坡这种高差附近仍会 z-fighting，边界会出现一条锯齿缝。
-        voxelViewProj[15] = -depthScale * 4.0f;
+        // 不再把体素整体后退 4 格：深度和原版完全一致，重叠像素由覆盖遮罩丢弃。
+        float[] voxelViewProj = viewProj;
         boolean gpuCull = !this.voxelCullFailed && this.voxelCullEntryCount > 0
             && this.voxelCullPipeline != 0L;
         if (gpuCull) {
@@ -1679,9 +1742,9 @@ public final class Dx12LodRenderer {
                     // dx12PushDescriptors 都会写一条新的 descriptor table，两次调用
                     // 互相覆盖导致 SRV 槽位错乱。pushVoxelTexture 本身已带 CBV。
                     if (voxelAtlas != 0L) {
-                        pushVoxelTexture(ctx, voxelUniform, voxelAtlas);
+                        pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
                     } else {
-                        pushVoxelNoTexture(ctx, voxelUniform);
+                        pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
                     }
                     if (gpuCull) {
                         // 条数由 compute 写进计数缓冲：不透明在 offset 0，玻璃在 offset 4。
@@ -1701,9 +1764,9 @@ public final class Dx12LodRenderer {
                             0L, VOXEL_VERTEX_STRIDE);
                         Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
                         if (voxelAtlas != 0L) {
-                            pushVoxelTexture(ctx, voxelUniform, voxelAtlas);
+                            pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
                         } else {
-                            pushVoxelNoTexture(ctx, voxelUniform);
+                            pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
                         }
                         if (gpuCull) {
                             Dx12Native.dx12DrawIndexedIndirectCount(ctx,
@@ -1818,11 +1881,17 @@ public final class Dx12LodRenderer {
         int camChunkZ = Math.floorDiv(cameraBlockZ >> 4, VOXEL_CENTER_SNAP_CHUNKS)
             * VOXEL_CENTER_SNAP_CHUNKS;
         boolean moved = camChunkX != this.voxelBuiltChunkX || camChunkZ != this.voxelBuiltChunkZ;
+        if (moved) {
+            // 换中心后请求窗口重新从「已画完整环」起步，避免一次性把新中心周围
+            // 所有环都塞进队列；请求前沿本身仍会在后台空闲时继续向前爬。
+            this.voxelRequestRing = 0;
+            this.voxelFarRequestRing = 0;
+        }
         boolean stale = completed != this.voxelBuiltCompleted || voxelRadius != this.voxelBuiltRadius;
-        // 请求窗口还没铺到目标半径时必须继续推进：否则「已画环+8」这一窗建完后，
-        // stale/moved 都为 false 会直接 return，覆盖永远停在第一窗（~128 方块）。
-        boolean wantsMore = this.voxelDrawnOuterRing < Math.max(1, voxelRadius >> 4)
-            || this.voxelDrawnFarOuterRing < Math.max(0, (geomRadius + 63) >> 6);
+        // 请求前沿还没推到目标半径时必须继续推进。注意这里用独立的请求前沿，
+        // 不再用「完整环」：某一块永久缺失时完整环会卡住，但请求仍要继续。
+        boolean wantsMore = this.voxelRequestRing < Math.max(1, voxelRadius >> 4)
+            || this.voxelFarRequestRing < Math.max(0, (geomRadius + 63) >> 6);
         if (!moved && !stale && !wantsMore) {
             return;
         }
@@ -1863,21 +1932,23 @@ public final class Dx12LodRenderer {
         int count = 0;
         int totalFaces = 0;
         this.voxelSelectedGpu.clear();
-        // 已经「完整铺满」的环数。只把连续的完整环画出来：某一环里还有区块没建好，
-        // 就从这一环起停画，高度场从上一环的外缘接上 —— 否则会露出半圈天空。
+        // 从中心起「连续完整环」数，只用于覆盖统计/重试节流；不再用它决定画不画。
         int outerRing = 0;
-        boolean drawing = true;
         // 按 Chebyshev 距离一圈一圈铺：近处的区块先占顶点预算，超限时丢的是远处。
-        // 只铺到 chunkRadius - 1，保证体素覆盖半径约为 voxelRadius。
         //
-        // 请求窗口：只排到「已画完整环 + 8」为止，而不是一次把 48 环全塞进队列。
-        // 一次塞几千块会让后台队列被远景占满，近处细节排到最后才建 —— 这正是
-        // 「变精细延迟太大」的主因。窗口随着完整环增长自然推进，近处先立起来。
+        // 请求窗口：以「已画完整环 + 8」为下限，叠加独立请求前沿；后台队列空闲时
+        // 前沿继续 +8，保证永久缺失的区块不会把外圈请求卡死。一次只排一窗，
+        // 避免几千块把近处细节的建网任务压到后面。
         int requestRing = Math.min(chunkRadius,
-            Math.max(4, this.voxelDrawnOuterRing + 8));
+            Math.max(4, Math.max(this.voxelDrawnOuterRing + 8, this.voxelRequestRing)));
+        if (this.voxelRequestRing < chunkRadius && cache.pendingCount() < 512) {
+            requestRing = Math.min(chunkRadius, requestRing + 8);
+        }
+        this.voxelRequestRing = requestRing;
+        // P1：不再整环回滚。所有已建好的网格都画，缺的块单独跳过；outerRing 只作为
+        // 「从中心起连续完整环数」用于覆盖统计/重试节流，不再决定画不画。
+        boolean ringsComplete = true;
         for (int d = 0; d < requestRing; d++) {
-            int ringCount = count;
-            int ringFaces = totalFaces;
             boolean ringComplete = true;
             boolean budgetHit = false;
             for (int dz = -d; dz <= d; dz++) {
@@ -1912,7 +1983,7 @@ public final class Dx12LodRenderer {
                         }
                         continue;
                     }
-                    if (!drawing || mesh.faces() == 0) {
+                    if (mesh.faces() == 0) {
                         continue;
                     }
                     if (totalFaces + mesh.faces() > maxFaces) {
@@ -1932,15 +2003,12 @@ public final class Dx12LodRenderer {
                         worldChunkX * 16.0 + 16.0, maxBuildY, worldChunkZ * 16.0 + 16.0));
                 }
             }
-            if (drawing) {
-                if (!ringComplete || budgetHit) {
-                    // 本环不完整：整环回滚，只保留前面完整的环
-                    count = ringCount;
-                    totalFaces = ringFaces;
-                    this.voxelSelectedGpu.subList(ringCount, this.voxelSelectedGpu.size()).clear();
-                    drawing = false;
-                } else {
+            if (ringsComplete) {
+                if (ringComplete && !budgetHit) {
                     outerRing = d + 1;
+                } else {
+                    // 只停止「连续完整环」计数，本环和更外圈已经建好的网格照常保留。
+                    ringsComplete = false;
                 }
             }
         }
@@ -1951,15 +2019,19 @@ public final class Dx12LodRenderer {
         int camSuperX = camChunkX >> 2;
         int camSuperZ = camChunkZ >> 2;
         int nearSuperRadius = Math.min(superRadius, (voxelRadius + 63) >> 6);
-        boolean farDrawing = true;
         int farOuterRing = 0;
         // 远景同样用请求窗口：只排到「已画远环 + 4」；否则 2000+ 个超块会
-        // 把近处区块的建网任务压在后面。
+        // 把近处区块的建网任务压在后面。独立请求前沿让缺失超块不能卡死外圈。
         int requestFar = Math.min(superRadius,
-            Math.max(nearSuperRadius + 4, this.voxelDrawnFarOuterRing + 4));
+            Math.max(nearSuperRadius + 4,
+                Math.max(this.voxelDrawnFarOuterRing + 4, this.voxelFarRequestRing)));
+        if (this.voxelFarRequestRing < superRadius && cache.pendingCount() < 512) {
+            requestFar = Math.min(superRadius, requestFar + 4);
+        }
+        this.voxelFarRequestRing = requestFar;
+        // P1：远景同样不再整环回滚，缺的超块单独跳过。
+        boolean farRingsComplete = true;
         for (int d = nearSuperRadius; d < requestFar; d++) {
-            int ringCount = count;
-            int ringFaces = totalFaces;
             boolean ringComplete = true;
             boolean budgetHit = false;
             // 远景超块按距离降采样：768..1664 用 4 方块一格，1664..2048 用 8 方块。
@@ -1977,7 +2049,7 @@ public final class Dx12LodRenderer {
                         ringComplete = false;
                         continue;
                     }
-                    if (!farDrawing || mesh.faces() == 0) {
+                    if (mesh.faces() == 0) {
                         continue;
                     }
                     if (totalFaces + mesh.faces() > maxFaces) {
@@ -1999,40 +2071,17 @@ public final class Dx12LodRenderer {
                         superWorldX + 64.0, maxBuildY, superWorldZ + 64.0));
                 }
             }
-            if (farDrawing) {
-                if (!ringComplete || budgetHit) {
-                    count = ringCount;
-                    totalFaces = ringFaces;
-                    this.voxelSelectedGpu.subList(ringCount, this.voxelSelectedGpu.size()).clear();
-                    farDrawing = false;
-                } else {
+            if (farRingsComplete) {
+                if (ringComplete && !budgetHit) {
                     farOuterRing = d + 1;
+                } else {
+                    // 只停止「连续完整环」计数，本环和更外圈已经建好的超块照常保留。
+                    farRingsComplete = false;
                 }
             }
         }
-        // 覆盖只增不减：相机跨区块时，新进来的那一环往往还没建好，如果这时把
-        // outerRing 缩回 0，远景就会在「有体素 / 没体素」之间反复切换。只要上一份
-        // 几何还盖着相机，就先保留它，等后台补齐后再一次性换过去。
-        boolean haveCover = this.voxelFaceCount > 0 && this.voxelCoverRadius > 0.0f;
-        // 近圈和远景超块都要判：以前只看近处完整环，远景某块一缺失（超块重建/淘汰）
-        // 覆盖半径就会缩一圈，高度场立刻补进来，再从外圈重新长回去 —— 表现就是
-        // 远处一圈地形反复闪现。任何一层缩小时都保留旧几何，直到相机走出旧矩形。
-        if (haveCover && voxelRadius >= this.voxelDrawnRadius
-            && (outerRing < this.voxelDrawnOuterRing
-                || farOuterRing < this.voxelDrawnFarOuterRing)) {
-            // 旧覆盖比新的大：只要相机还在旧覆盖范围内（留 25% 余量），就继续用
-            // 旧几何。以前还要求相机在旧矩形内，向前飞一出矩形就换成“新区域还没
-            // 建好”的小覆盖 → 前方 LOD 整片消失。
-            double dx = cameraBlockX - this.voxelDrawnCenterX;
-            double dz = cameraBlockZ - this.voxelDrawnCenterZ;
-            // 旧几何一直保留到相机真的走到旧覆盖边缘附近（留 96 格），而不是
-            // 75% 半径就丢。以前在半径 1792 的覆盖里走到 1344 格就把整片旧
-            // 远景丢掉、换成还没建好的新中心 —— 这是飞行时最明显的一次大闪烁。
-            double keep = Math.max(0.0, this.voxelCoverRadius - 96.0);
-            if (dx * dx + dz * dz <= keep * keep) {
-                return;
-            }
-        }
+        // P1：删掉「新覆盖比旧覆盖小就继续用旧几何」的整环回滚。现在每一块都独立
+        // 判定，缺失块只影响它自己；保留旧中心反而会让相机前方的新边缘一直不更新。
         this.voxelDrawnOuterRing = outerRing;
         this.voxelDrawnFarOuterRing = farOuterRing;
         this.voxelDrawnRadius = voxelRadius;
@@ -2316,6 +2365,8 @@ public final class Dx12LodRenderer {
         this.voxelCoverRadius = 0.0f;
         this.voxelDrawnOuterRing = 0;
         this.voxelDrawnFarOuterRing = 0;
+        this.voxelRequestRing = 0;
+        this.voxelFarRequestRing = 0;
         this.voxelDrawnRadius = 0;
         this.voxelDrawnCenterX = 0;
         this.voxelDrawnCenterZ = 0;
@@ -3994,8 +4045,8 @@ public final class Dx12LodRenderer {
         for (String semantic : semantics) {
             size += 4 + semantic.length();
         }
-        // entryCount：CBV b0 + SRV t0（type=4, reg=0）
-        size += 4 + 2 + 2;
+        // entryCount：CBV b0 + SRV t0（图集）+ SRV t1（原版覆盖遮罩）
+        size += 4 + 3 * 2;
 
         ByteBuffer desc = ByteBuffer.allocateDirect(size).order(ByteOrder.LITTLE_ENDIAN);
         desc.putInt(vs.length);
@@ -4070,11 +4121,14 @@ public final class Dx12LodRenderer {
         }
 
         // 根参数：CBV b0 + SRV t0（type=4 是 POINT 放大 + LINEAR mip + CLAMP）
-        desc.putInt(2);
+        // + SRV t1（原版覆盖遮罩，同样 type=4 点采样；0/1 不能插值）
+        desc.putInt(3);
         desc.put((byte) 0);
         desc.put((byte) 0);
         desc.put((byte) 4);
         desc.put((byte) 0);
+        desc.put((byte) 4);
+        desc.put((byte) 1);
 
         desc.flip();
         return Dx12Native.dx12CreateGraphicsPipeline(desc);
@@ -4144,36 +4198,175 @@ public final class Dx12LodRenderer {
     }
 
     /**
-     * 推 CBV（uniform）+ SRV（图集纹理）两条根参数。
-     * 这里的 type=3 是描述符类型（SRV），reg=0 与 {@code createVoxelPipeline} 的 t0 一致；
-     * 采样器过滤方式由管线里的 type=4 静态采样器决定。
+     * 取得（必要时重建）原版深度覆盖遮罩及其深度 SRV。
+     *
+     * <p>遮罩分辨率跟主颜色目标一致；主渲染目标 resize 后旧纹理/视图全部重建。
+     * 返回遮罩 SRV 的 native handle，{@code 0} 表示本帧无法做覆盖判定。
      */
-    private void pushVoxelTexture(long ctx, int uniformOffset, long atlasViewHandle) {
+    private long ensureCoverageMask(Dx12GpuTexture depth, int width, int height) {
+        if (this.coverageMaskTexture == null || this.coverageMaskWidth != width
+            || this.coverageMaskHeight != height) {
+            closeCoverageMask();
+            try {
+                this.coverageMaskTexture = new Dx12GpuTexture(
+                    GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING,
+                    "gl4dx12 lod coverage mask", GpuFormat.R8_UNORM, width, height, 1, 1);
+                this.coverageMaskView = new Dx12GpuTextureView(this.coverageMaskTexture, 0, 1);
+                this.coverageMaskWidth = width;
+                this.coverageMaskHeight = height;
+            } catch (Throwable t) {
+                LOGGER.error("[lod] 原版覆盖遮罩创建失败，本帧跳过体素 LOD", t);
+                closeCoverageMask();
+                return 0L;
+            }
+        }
+        if (this.coverageDepthView == null || this.coverageDepthView.isClosed()
+            || this.coverageDepthSource != depth) {
+            if (this.coverageDepthView != null) {
+                try {
+                    this.coverageDepthView.close();
+                } catch (Throwable ignored) {
+                }
+                this.coverageDepthView = null;
+            }
+            try {
+                this.coverageDepthView = new Dx12GpuTextureView(depth, 0, 1);
+                this.coverageDepthSource = depth;
+            } catch (Throwable t) {
+                LOGGER.error("[lod] 原版深度 SRV 创建失败，本帧跳过体素 LOD", t);
+                this.coverageDepthSource = null;
+                return 0L;
+            }
+        }
+        if (this.coverageMaskPipeline == 0L) {
+            this.coverageMaskPipeline = createCoverageMaskPipeline();
+            if (this.coverageMaskPipeline == 0L) {
+                LOGGER.error("[lod] 原版覆盖遮罩管线创建失败，本帧跳过体素 LOD");
+                return 0L;
+            }
+        }
+        return this.coverageMaskView.handle();
+    }
+
+    /** 全屏采样原版深度，写 R8 覆盖遮罩（原版已画=0，允许 LOD=1）。 */
+    private void renderCoverageMask(long ctx, int width, int height) {
+        long mask = this.coverageMaskTexture == null ? 0L : this.coverageMaskTexture.handle();
+        long depthView = this.coverageDepthView == null ? 0L : this.coverageDepthView.handle();
+        if (mask == 0L || depthView == 0L || this.coverageMaskPipeline == 0L) {
+            return;
+        }
+        ensureUniformBuffer();
+        // 默认清成 1（允许 LOD）：全屏三角形没覆盖到的像素宁可让 LOD 画，也不要留黑。
+        Dx12Native.dx12BeginRenderPass(ctx, new long[]{mask}, new int[]{0},
+            new byte[]{1}, new float[]{1.0f, 1.0f, 1.0f, 1.0f}, 0L, 0, (byte) 0, 0.0,
+            0, 0, width, height);
+        try {
+            Dx12Native.dx12SetPipeline(ctx, this.coverageMaskPipeline, true);
+            if (!Dx12Native.dx12PushDescriptors(ctx,
+                new int[]{0, 3},
+                new long[]{this.uniformBuffer.handle(), 0L},
+                new long[]{0L, 0L},
+                new long[]{UNIFORM_DATA_BYTES, 0L},
+                new int[]{0, 0},
+                new long[]{0L, depthView})) {
+                throw new IllegalStateException("原版覆盖遮罩描述符推送失败");
+            }
+            Dx12Native.dx12Draw(ctx, 3, 1, 0, 0);
+        } finally {
+            Dx12Native.dx12EndRenderPass(ctx);
+        }
+    }
+
+    private void closeCoverageMask() {
+        if (this.coverageMaskView != null) {
+            try {
+                this.coverageMaskView.close();
+            } catch (Throwable ignored) {
+            }
+            this.coverageMaskView = null;
+        }
+        if (this.coverageMaskTexture != null) {
+            try {
+                this.coverageMaskTexture.close();
+            } catch (Throwable ignored) {
+            }
+            this.coverageMaskTexture = null;
+        }
+        this.coverageMaskWidth = 0;
+        this.coverageMaskHeight = 0;
+    }
+
+    /** 覆盖遮罩管线：全屏三角形 + CBV b0 + 深度 SRV t0（线性/CLAMP 静态采样器）。 */
+    private static long createCoverageMaskPipeline() {
+        byte[] vs = (UNIFORM_HEADER + COVERAGE_MASK_VS).getBytes(StandardCharsets.UTF_8);
+        byte[] ps = (UNIFORM_HEADER + COVERAGE_MASK_PS).getBytes(StandardCharsets.UTF_8);
+        int size = 4 + vs.length + 4 + ps.length;
+        size += 4 + 12;              // colorCount + 一个颜色目标
+        size += 1;                   // hasDepth
+        size += 4 + 1 + 4;           // topology / cull / polygonMode
+        size += 4;                   // inputElementCount
+        size += 4;                   // semanticCount
+        size += 4 + 2 * 2;           // entryCount + CBV + SRV
+        ByteBuffer desc = ByteBuffer.allocateDirect(size).order(ByteOrder.LITTLE_ENDIAN);
+        desc.putInt(vs.length);
+        desc.put(vs);
+        desc.putInt(ps.length);
+        desc.put(ps);
+        desc.putInt(1);
+        desc.putInt(0);              // R8_UNORM
+        desc.put((byte) 0x0F);
+        desc.put((byte) 0);          // blendEnabled
+        for (int i = 0; i < 6; i++) {
+            desc.put((byte) 0);
+        }
+        desc.put((byte) 0);          // hasDepth = false
+        desc.putInt(4);              // TRIANGLES
+        desc.put((byte) 0);          // cull = false
+        desc.putInt(0);              // PolygonMode.FILL
+        desc.putInt(0);              // inputElementCount
+        desc.putInt(0);              // semanticCount
+        desc.putInt(2);
+        desc.put((byte) 0);          // CBV b0
+        desc.put((byte) 0);
+        desc.put((byte) 3);          // SRV t0 + 线性/CLAMP 静态采样器
+        desc.put((byte) 0);
+        desc.flip();
+        return Dx12Native.dx12CreateGraphicsPipeline(desc);
+    }
+
+    /**
+     * 推 CBV（uniform）+ SRV t0（图集）+ SRV t1（原版覆盖遮罩）三条根参数。
+     * 这里的 type=3 是描述符类型（SRV），reg 与 {@code createVoxelPipeline} 的
+     * t0/t1 一致；采样器过滤方式由管线里的 type=4 静态采样器决定。
+     */
+    private void pushVoxelTexture(long ctx, int uniformOffset, long atlasViewHandle,
+                                  long maskViewHandle) {
         // 参数顺序：types / buffers / offsets / lengths / texelFormats / views。
         // 纹理 view 必须放最后一个数组；放进 buffers 会被 native 当成 buffer 句柄，
         // views 全 0 → "missing view for SRV entry 1"，整帧 LOD 被跳过。
+        // 图集尚未就绪时用遮罩占位，保证 t0 永远有合法 view（着色器只在图集可用时
+        // 才按 uv 采样，占位只影响极短的加载瞬间）。
+        long atlas = atlasViewHandle != 0L ? atlasViewHandle : maskViewHandle;
         if (!Dx12Native.dx12PushDescriptors(ctx,
-            new int[]{0, 3},
-            new long[]{this.uniformBuffer.handle(), 0L},
-            new long[]{uniformOffset, 0L},
-            new long[]{UNIFORM_DATA_BYTES, 0L},
-            new int[]{0, 0},
-            new long[]{0L, atlasViewHandle})) {
+            new int[]{0, 3, 3},
+            new long[]{this.uniformBuffer.handle(), 0L, 0L},
+            new long[]{uniformOffset, 0L, 0L},
+            new long[]{UNIFORM_DATA_BYTES, 0L, 0L},
+            new int[]{0, 0, 0},
+            new long[]{0L, atlas, maskViewHandle})) {
             throw new IllegalStateException("体素 LOD 描述符推送失败");
         }
     }
 
-    /** 图集不可用：只推 CBV，但 native 侧 srvCount=0 不绑表，GPU 读上一帧残留。
-     *  因此改为推一个「空 SRV」占位（type=3, view=null）让 native 写 0 描述符，
-     *  像素着色器采到黑，再 lerp 回顶点色。 */
-    private void pushVoxelNoTexture(long ctx, int uniformOffset) {
+    /** 图集不可用：t0 用遮罩占位，t1 仍是遮罩，保证管线三条根参数齐全。 */
+    private void pushVoxelNoTexture(long ctx, int uniformOffset, long maskViewHandle) {
         if (!Dx12Native.dx12PushDescriptors(ctx,
-            new int[]{0},
-            new long[]{this.uniformBuffer.handle()},
-            new long[]{uniformOffset},
-            new long[]{UNIFORM_DATA_BYTES},
-            new int[]{0},
-            new long[]{0L})) {
+            new int[]{0, 3, 3},
+            new long[]{this.uniformBuffer.handle(), 0L, 0L},
+            new long[]{uniformOffset, 0L, 0L},
+            new long[]{UNIFORM_DATA_BYTES, 0L, 0L},
+            new int[]{0, 0, 0},
+            new long[]{0L, maskViewHandle, maskViewHandle})) {
             throw new IllegalStateException("体素 LOD 描述符推送失败（无纹理）");
         }
     }
