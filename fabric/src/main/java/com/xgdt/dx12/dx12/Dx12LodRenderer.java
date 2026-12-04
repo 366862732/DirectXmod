@@ -2600,19 +2600,24 @@ public final class Dx12LodRenderer {
         for (int i = 0; i < count; i++) {
             MeshGpu gpu = this.voxelDrawnGpu.get(i);
             AABB box = gpu.aabb;
+            // 必须严格匹配 HLSL 的 Entry 布局：
+            //   float4 boxMin; float4 boxMax; uint4 meta;
+            // 每个 float4/uint4 占 16B，所以 boxMin.w / boxMax.w 是填充位，
+            // meta 从 offset 32 开始。之前把 6 个 float 紧排后直接写 meta，
+            // 导致 boxMax 读到 (maxY,maxZ,opaqueOffset)，meta 整体错位，
+            // GPU 剔除会把大片区块误杀、并用错误的 baseVertex 画碎片。
             data.putFloat(offset, (float) box.minX);
             data.putFloat(offset + 4, (float) box.minY);
             data.putFloat(offset + 8, (float) box.minZ);
-            data.putFloat(offset + 12, (float) box.maxX);
-            data.putFloat(offset + 16, (float) box.maxY);
-            data.putFloat(offset + 20, (float) box.maxZ);
-            data.putInt(offset + 24, gpu.opaqueOffset);
-            data.putInt(offset + 28, gpu.opaqueFaces * 6);
-            data.putInt(offset + 32, gpu.glassOffset);
-            data.putInt(offset + 36, gpu.glassFaces * 6);
-            // 40..47 保留（保持 48B 对齐，HLSL 里是 uint4 之后的结构尾）。
-            data.putInt(offset + 40, 0);
-            data.putInt(offset + 44, 0);
+            data.putFloat(offset + 12, 0.0f); // boxMin.w 填充
+            data.putFloat(offset + 16, (float) box.maxX);
+            data.putFloat(offset + 20, (float) box.maxY);
+            data.putFloat(offset + 24, (float) box.maxZ);
+            data.putFloat(offset + 28, 0.0f); // boxMax.w 填充
+            data.putInt(offset + 32, gpu.opaqueOffset);
+            data.putInt(offset + 36, gpu.opaqueFaces * 6);
+            data.putInt(offset + 40, gpu.glassOffset);
+            data.putInt(offset + 44, gpu.glassFaces * 6);
             offset += VOXEL_CULL_ENTRY_STRIDE;
         }
         this.voxelCullEntryCount = count;
