@@ -4147,6 +4147,30 @@ bool drawIndexedIndirect(CommandContext* ctx, Dx12Object* commands, long long of
     return true;
 }
 
+bool drawIndexedIndirectCount(CommandContext* ctx, Dx12Object* commands, long long offset,
+    Dx12Object* countBuffer, long long countOffset, UINT maxCommandCount,
+    std::string& err) {
+    if (!ctx || !ctx->listOpen) { err = "drawIndexedIndirectCount: no open command list"; return false; }
+    if (!ctx->inRenderPass) { err = "drawIndexedIndirectCount: no open render pass"; return false; }
+    if (!commands || commands->kind != Dx12Object::Kind::Buffer) {
+        err = "drawIndexedIndirectCount: invalid commands buffer"; return false;
+    }
+    if (!countBuffer || countBuffer->kind != Dx12Object::Kind::Buffer) {
+        err = "drawIndexedIndirectCount: invalid count buffer"; return false;
+    }
+    if (!gCtx.cmdSigIndexed) {
+        err = "drawIndexedIndirectCount: no indexed command signature"; return false;
+    }
+    // 参数缓冲和计数缓冲都必须是 INDIRECT_ARGUMENT。计数缓冲通常刚被 compute
+    // 以 UAV 写完，这里按跟踪状态切过去（endCommandList 会回切 COMMON）。
+    transitionBufferTo(ctx, commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    transitionBufferTo(ctx, countBuffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    ctx->commandList->ExecuteIndirect(gCtx.cmdSigIndexed.Get(), maxCommandCount,
+        commands->resource.Get(), (UINT64)offset,
+        countBuffer->resource.Get(), (UINT64)countOffset);
+    return true;
+}
+
 bool drawIndirect(CommandContext* ctx, Dx12Object* commands, long long offset,
     UINT drawCount, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndirect: no open command list"; return false; }

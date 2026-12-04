@@ -850,6 +850,15 @@ public final class Dx12Native {
     public static native boolean dx12DrawIndexedIndirect(long ctx, long commands,
         long offset, int drawCount);
 
+    /**
+     * ExecuteIndirect (DrawIndexedInstanced) where the number of commands is read from
+     * {@code countBuffer} on the GPU. Used for GPU-side visibility culling: the compute
+     * pass compacts visible draw args and increments the counter, so the CPU never has
+     * to read the count back.
+     */
+    public static native boolean dx12DrawIndexedIndirectCount(long ctx, long commands,
+        long offset, long countBuffer, long countOffset, int maxCommandCount);
+
     /** ExecuteIndirect (DrawInstanced) with the given command buffer. */
     public static native boolean dx12DrawIndirect(long ctx, long commands,
         long offset, int drawCount);

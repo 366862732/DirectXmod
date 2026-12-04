@@ -159,6 +159,18 @@ JNIEXPORT jboolean JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DrawIndexedInd
     return JNI_TRUE;
 }
 
+JNIEXPORT jboolean JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DrawIndexedIndirectCount(
+    JNIEnv*, jclass, jlong ctx, jlong commands, jlong offset,
+    jlong countBuffer, jlong countOffset, jint maxCommandCount) {
+    std::string err;
+    if (!drawIndexedIndirectCount(toCtx(ctx), toObject(commands), offset,
+            toObject(countBuffer), countOffset, (UINT)maxCommandCount, err)) {
+        logFail("dx12DrawIndexedIndirectCount", err);
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
 JNIEXPORT jboolean JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DrawIndirect(
     JNIEnv*, jclass, jlong ctx, jlong commands, jlong offset, jint drawCount) {
     std::string err;

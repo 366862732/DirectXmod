@@ -604,6 +604,117 @@ public final class Dx12LodRenderer {
         + "}\n";
 
     /**
+     * GPU 可见性剔除 + 绘制参数压实（对应 Voxy 的 {@code MDICSectionRenderer.buildDrawCalls}）。
+     *
+     * <p>以前每帧在渲染线程上遍历几万个区块 AABB、筛视锥、写间接参数；现在把这份
+     * 工作搬到 compute：一个线程处理一个区块，视锥外的直接丢弃，可见的把
+     * {@code DrawIndexed} 参数用 {@code InterlockedAdd} 压进连续槽位，并把条数写进
+     * 计数缓冲。主线程只发一次 {@code ExecuteIndirect}，用 GPU 计数决定实际画多少，
+     * 完全不回读。
+     *
+     * <p>常量布局（24 个 32 位）：
+     * <ul>
+     *   <li>0..15  {@code ViewProj}（和体素绘制完全同一份矩阵）；</li>
+     *   <li>16..18 锚点 x/y/z（顶点是相对锚点的坐标）；</li>
+     *   <li>19     最大命令数（参数缓冲容量）；</li>
+     *   <li>20     区块条目数；</li>
+     *   <li>21     模式：0 = 清计数，1 = 剔除；</li>
+     *   <li>22     最大命令数（同 19，HLSL 里从 uint4 读）；</li>
+     *   <li>23     保留。</li>
+     * </ul>
+     */
+    private static final String VOXEL_CULL_SHADER =
+        "cbuffer CullParams : register(b0)\n"
+        + "{\n"
+        + "    float4x4 ViewProj;\n"
+        + "    float4   CamAnchor;\n"
+        + "    uint4    Counts;\n"
+        + "};\n"
+        + "struct Entry\n"
+        + "{\n"
+        + "    float4 boxMin;\n"
+        + "    float4 boxMax;\n"
+        + "    uint4  meta;\n"
+        + "};\n"
+        + "StructuredBuffer<Entry> Entries : register(t0);\n"
+        + "RWStructuredBuffer<uint> OpaqueArgs : register(u0);\n"
+        + "RWStructuredBuffer<uint> GlassArgs  : register(u1);\n"
+        + "RWStructuredBuffer<uint> Counters   : register(u2);\n"
+        + "[numthreads(64,1,1)]\n"
+        + "void main(uint3 tid : SV_DispatchThreadID)\n"
+        + "{\n"
+        + "    // 模式 0：单线程把两个计数清零。必须单独一次 dispatch，\n"
+        + "    // 同一次 dispatch 里没有全局栅栏，清零和累加会竞态。\n"
+        + "    if (Counts.y == 0)\n"
+        + "    {\n"
+        + "        if (tid.x == 0) { Counters[0] = 0; Counters[1] = 0; }\n"
+        + "        return;\n"
+        + "    }\n"
+        + "    uint i = tid.x;\n"
+        + "    if (i >= Counts.x) return;\n"
+        + "    Entry e = Entries[i];\n"
+        + "    float3 mn = e.boxMin.xyz - CamAnchor.xyz;\n"
+        + "    float3 mx = e.boxMax.xyz - CamAnchor.xyz;\n"
+        + "    // 把 8 个角点都变换到裁剪空间，再取每个分量的 min/max。\n"
+        + "    // 透视投影下 AABB 的像是一个凸多面体，极值一定落在角点上，所以\n"
+        + "    // 这样得到的包围盒是精确的；不要用「中心 ± 线性 extent」那种近似，\n"
+        + "    // 分量相消时会把仍有一部分在屏幕内的区块误剔掉（边缘闪洞）。\n"
+        + "    float4 c0 = mul(ViewProj, float4(mn.x, mn.y, mn.z, 1.0));\n"
+        + "    float4 c1 = mul(ViewProj, float4(mx.x, mn.y, mn.z, 1.0));\n"
+        + "    float4 c2 = mul(ViewProj, float4(mn.x, mx.y, mn.z, 1.0));\n"
+        + "    float4 c3 = mul(ViewProj, float4(mx.x, mx.y, mn.z, 1.0));\n"
+        + "    float4 c4 = mul(ViewProj, float4(mn.x, mn.y, mx.z, 1.0));\n"
+        + "    float4 c5 = mul(ViewProj, float4(mx.x, mn.y, mx.z, 1.0));\n"
+        + "    float4 c6 = mul(ViewProj, float4(mn.x, mx.y, mx.z, 1.0));\n"
+        + "    float4 c7 = mul(ViewProj, float4(mx.x, mx.y, mx.z, 1.0));\n"
+        + "    float4 cmin = min(min(min(c0, c1), min(c2, c3)),\n"
+        + "                      min(min(c4, c5), min(c6, c7)));\n"
+        + "    float4 cmax = max(max(max(c0, c1), max(c2, c3)),\n"
+        + "                      max(max(c4, c5), max(c6, c7)));\n"
+        + "    // 只剔除「整块都在同一侧」的区块；不做近/远平面测试，避免深度\n"
+        + "    // 退让（m33 平移）把近处区块误杀。\n"
+        + "    if (cmax.w <= 0.0) return;\n"
+        + "    if (cmin.x - cmax.w > 0.0) return;   // 全在右平面外\n"
+        + "    if (cmax.x + cmax.w < 0.0) return;   // 全在左平面外\n"
+        + "    if (cmin.y - cmax.w > 0.0) return;   // 全在上平面外\n"
+        + "    if (cmax.y + cmax.w < 0.0) return;   // 全在下平面外\n"
+        + "    uint slot;\n"
+        + "    if (e.meta.y > 0)\n"
+        + "    {\n"
+        + "        InterlockedAdd(Counters[0], 1, slot);\n"
+        + "        if (slot < Counts.z)\n"
+        + "        {\n"
+        + "            uint o = slot * 5;\n"
+        + "            OpaqueArgs[o] = e.meta.y;\n"
+        + "            OpaqueArgs[o + 1] = 1;\n"
+        + "            OpaqueArgs[o + 2] = 0;\n"
+        + "            OpaqueArgs[o + 3] = e.meta.x;\n"
+        + "            OpaqueArgs[o + 4] = 0;\n"
+        + "        }\n"
+        + "    }\n"
+        + "    if (e.meta.w > 0)\n"
+        + "    {\n"
+        + "        InterlockedAdd(Counters[1], 1, slot);\n"
+        + "        if (slot < Counts.z)\n"
+        + "        {\n"
+        + "            uint o = slot * 5;\n"
+        + "            GlassArgs[o] = e.meta.w;\n"
+        + "            GlassArgs[o + 1] = 1;\n"
+        + "            GlassArgs[o + 2] = 0;\n"
+        + "            GlassArgs[o + 3] = e.meta.z;\n"
+        + "            GlassArgs[o + 4] = 0;\n"
+        + "        }\n"
+        + "    }\n"
+        + "}\n";
+
+    /** 一条 GPU 剔除条目：AABB(24B) + 不透明/玻璃的顶点基址与索引数(16B) + 8B 对齐。 */
+    private static final int VOXEL_CULL_ENTRY_STRIDE = 48;
+    /** GPU 剔除根常量个数（见 {@link #VOXEL_CULL_SHADER}）。 */
+    private static final int VOXEL_CULL_CONST_COUNT = 24;
+    /** DrawIndexed 参数：5 个 uint。 */
+    private static final int VOXEL_DRAW_ARG_INTS = 5;
+
+    /**
      * 顶点生成的 compute 着色器：<b>一个线程 = 一个格子</b>。
      *
      * <p>每个有效格子用 {@code InterlockedAdd} 在顶点缓冲里抢 4 个槽位，把<b>四个角
@@ -976,6 +1087,34 @@ public final class Dx12LodRenderer {
     private ByteBuffer voxelArgsData;
     private int voxelArgsCapacity;
     private int voxelArgsSlot;
+
+    // ---- GPU 可见性剔除（Voxy MDIC 的 DX12 对应实现） ----
+    /** 剔除管线；0 = 未创建。创建失败时永久回退 CPU 筛选。 */
+    private long voxelCullPipeline;
+    private boolean voxelCullFailed;
+    /**
+     * 每区块一条剔除条目，UPLOAD 堆（compute 以 SRV 读，不需要状态切换）。
+     *
+     * <p>条目缓冲同样要按帧轮换：飞行时选中集合几乎每帧都在变，如果只留一份，
+     * CPU 重写时 GPU 可能还在读上一帧的条目，那一帧的视锥结果会混进新旧 AABB，
+     * 表现为边缘区块闪一下。4 个槽位 &gt; 2~3 帧在飞余量。
+     */
+    private static final int VOXEL_CULL_ENTRY_SLOTS = 4;
+    private final Dx12GpuBuffer[] voxelCullEntries =
+        new Dx12GpuBuffer[VOXEL_CULL_ENTRY_SLOTS];
+    private final GpuBufferSlice.MappedView[] voxelCullEntriesViews =
+        new GpuBufferSlice.MappedView[VOXEL_CULL_ENTRY_SLOTS];
+    private final ByteBuffer[] voxelCullEntriesData = new ByteBuffer[VOXEL_CULL_ENTRY_SLOTS];
+    private int voxelCullEntrySlot;
+    private int voxelCullEntryCapacity;
+    private int voxelCullEntryCount;
+    /** compute 压实后的 DrawIndexed 参数（DEFAULT + UAV），不透明/玻璃各一份。 */
+    private Dx12GpuBuffer voxelOpaqueArgsGpu;
+    private Dx12GpuBuffer voxelGlassArgsGpu;
+    /** [0] = 不透明条数，[1] = 玻璃条数。由 compute 写，ExecuteIndirect 直接读。 */
+    private Dx12GpuBuffer voxelCullCounter;
+    private int voxelCullArgsCapacity;
+    private final int[] voxelCullConstants = new int[VOXEL_CULL_CONST_COUNT];
     /** 当前这份体素几何的块列表（含世界 AABB 与顶点偏移），用于每帧视锥剔除。 */
     private final List<MeshGpu> voxelDrawnGpu = new ArrayList<>();
     private final List<MeshGpu> voxelSelectedGpu = new ArrayList<>();
@@ -1465,6 +1604,20 @@ public final class Dx12LodRenderer {
         // 否则拷贝会落在 pass 里导致 native 报错、整帧 LOD 被跳过。
         long voxelAtlas = ensureVoxelAtlasView(encoder, minecraft);
 
+        // GPU 可见性剔除：compute 不能录在 render pass 里，所以在 pass 之前先做
+        // 「清计数 → 逐区块视锥剔除 + 参数压实」。pass 里只发 ExecuteIndirect。
+        LodVoxelCache voxelCache = LodVoxelCache.getInstance();
+        float[] voxelViewProj = viewProj.clone();
+        // 体素整体退后 4 格：它和原版方阵重叠，必须让原版稳定赢；1.5 格
+        // 在楼梯/斜坡这种高差附近仍会 z-fighting，边界会出现一条锯齿缝。
+        voxelViewProj[15] = -depthScale * 4.0f;
+        boolean gpuCull = !this.voxelCullFailed && this.voxelCullEntryCount > 0
+            && this.voxelCullPipeline != 0L;
+        if (gpuCull) {
+            dispatchVoxelCull(ctx, voxelViewProj, voxelCache.anchorX(), voxelCache.anchorZ());
+            gpuCull = !this.voxelCullFailed;
+        }
+
         Dx12Native.dx12BeginRenderPass(ctx, new long[]{color.handle()}, new int[]{0},
             new byte[]{0}, null, depth.handle(), 0, (byte) 0, 0.0, 0, 0, width, height);
         try {
@@ -1491,39 +1644,32 @@ public final class Dx12LodRenderer {
             }
             // 体素 LOD：顶点坐标是「世界坐标 − 锚点」，所以参考中心传锚点，
             // 和高度场（相对网格中心）用的 uniform 不是同一个槽位。
-            // 每帧按相机视锥筛出可见块，用间接绘制一次提交；块在共享顶点缓冲里的
-            // 位置由 baseVertex 指定，所以背面/屏外的三角形不再提交到 GPU。
             Dx12GpuBuffer voxelBuffer = this.voxelVertexBuffers[this.voxelVertexSlot];
             int voxelUniform = 0;
             this.voxelOpaqueDraws.clear();
             this.voxelGlassDraws.clear();
-            Frustum frustum = camera.cullFrustum;
-            for (MeshGpu gpu : this.voxelDrawnGpu) {
-                if (frustum != null && !frustum.isVisible(gpu.aabb)) {
-                    continue;
-                }
-                if (gpu.opaqueFaces > 0) {
-                    this.voxelOpaqueDraws.add(gpu);
-                }
-                if (gpu.glassFaces > 0) {
-                    this.voxelGlassDraws.add(gpu);
+            if (!gpuCull) {
+                // 回退路径：CPU 视锥筛选 + 逐区块写参数。
+                Frustum frustum = camera.cullFrustum;
+                for (MeshGpu gpu : this.voxelDrawnGpu) {
+                    if (frustum != null && !frustum.isVisible(gpu.aabb)) {
+                        continue;
+                    }
+                    if (gpu.opaqueFaces > 0) {
+                        this.voxelOpaqueDraws.add(gpu);
+                    }
+                    if (gpu.glassFaces > 0) {
+                        this.voxelGlassDraws.add(gpu);
+                    }
                 }
             }
-            if ((!this.voxelOpaqueDraws.isEmpty() || !this.voxelGlassDraws.isEmpty())
-                && voxelBuffer != null && this.voxelIndexBuffer != null) {
-                LodVoxelCache voxelCache = LodVoxelCache.getInstance();
-                // 体素整体退后 4 格：它和原版方阵重叠，必须让原版稳定赢；1.5 格
-                // 在楼梯/斜坡这种高差附近仍会 z-fighting，边界会出现一条锯齿缝。
-                float[] voxelViewProj = viewProj.clone();
-                voxelViewProj[15] = -depthScale * 4.0f;
+            boolean hasVoxel = gpuCull
+                || !this.voxelOpaqueDraws.isEmpty() || !this.voxelGlassDraws.isEmpty();
+            if (hasVoxel && voxelBuffer != null && this.voxelIndexBuffer != null) {
                 voxelUniform = writeUniforms(voxelViewProj, camera, renderState, levelState,
                     fogStart, fogEnd, voxelCache.anchorX(), voxelCache.anchorZ(), level.getSeaLevel());
                 long voxelPipeline = voxelPipelineFor(color.getFormat().ordinal());
                 if (voxelPipeline != 0L) {
-                    int opaqueArgs = this.voxelOpaqueDraws.isEmpty() ? 0
-                        : fillVoxelArgs(this.voxelOpaqueDraws, true);
-                    int glassArgs = this.voxelGlassDraws.isEmpty() ? 0
-                        : fillVoxelArgs(this.voxelGlassDraws, false);
                     Dx12Native.dx12SetPipeline(ctx, voxelPipeline, true);
                     Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
                         0L, VOXEL_VERTEX_STRIDE);
@@ -1537,23 +1683,34 @@ public final class Dx12LodRenderer {
                     } else {
                         pushVoxelNoTexture(ctx, voxelUniform);
                     }
-                    if (!this.voxelOpaqueDraws.isEmpty()) {
+                    if (gpuCull) {
+                        // 条数由 compute 写进计数缓冲：不透明在 offset 0，玻璃在 offset 4。
+                        Dx12Native.dx12DrawIndexedIndirectCount(ctx,
+                            this.voxelOpaqueArgsGpu.handle(), 0L,
+                            this.voxelCullCounter.handle(), 0L, this.voxelCullArgsCapacity);
+                    } else if (!this.voxelOpaqueDraws.isEmpty()) {
+                        int opaqueArgs = fillVoxelArgs(this.voxelOpaqueDraws, true);
                         Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
                             (long) opaqueArgs * 4L, this.voxelOpaqueDraws.size());
                     }
-                    // 玻璃/玻璃板：同一个参数缓冲的另一段，混合管线、关深度写入。
-                    if (!this.voxelGlassDraws.isEmpty()) {
-                        long glassPipeline = voxelGlassPipelineFor(color.getFormat().ordinal());
-                        if (glassPipeline != 0L) {
-                            Dx12Native.dx12SetPipeline(ctx, glassPipeline, true);
-                            Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
-                                0L, VOXEL_VERTEX_STRIDE);
-                            Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
-                            if (voxelAtlas != 0L) {
-                                pushVoxelTexture(ctx, voxelUniform, voxelAtlas);
-                            } else {
-                                pushVoxelNoTexture(ctx, voxelUniform);
-                            }
+                    // 玻璃/玻璃板：另一个管线、关深度写入。
+                    long glassPipeline = voxelGlassPipelineFor(color.getFormat().ordinal());
+                    if (glassPipeline != 0L) {
+                        Dx12Native.dx12SetPipeline(ctx, glassPipeline, true);
+                        Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
+                            0L, VOXEL_VERTEX_STRIDE);
+                        Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
+                        if (voxelAtlas != 0L) {
+                            pushVoxelTexture(ctx, voxelUniform, voxelAtlas);
+                        } else {
+                            pushVoxelNoTexture(ctx, voxelUniform);
+                        }
+                        if (gpuCull) {
+                            Dx12Native.dx12DrawIndexedIndirectCount(ctx,
+                                this.voxelGlassArgsGpu.handle(), 0L,
+                                this.voxelCullCounter.handle(), 4L, this.voxelCullArgsCapacity);
+                        } else if (!this.voxelGlassDraws.isEmpty()) {
+                            int glassArgs = fillVoxelArgs(this.voxelGlassDraws, false);
                             Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
                                 (long) glassArgs * 4L, this.voxelGlassDraws.size());
                         }
@@ -2020,6 +2177,8 @@ public final class Dx12LodRenderer {
         this.voxelMaxBlockX = maxChunkX * 16;
         this.voxelMinBlockZ = minChunkZ * 16;
         this.voxelMaxBlockZ = maxChunkZ * 16;
+        // 几何变了：重建 GPU 剔除条目。只在重拼时做，不是每帧。
+        rebuildVoxelCullEntries();
     }
 
     /**
@@ -2162,6 +2321,7 @@ public final class Dx12LodRenderer {
         this.voxelMaxBlockX = 0;
         this.voxelMinBlockZ = 1;
         this.voxelMaxBlockZ = 0;
+        this.voxelCullEntryCount = 0;
     }
 
     /** 体素顶点缓冲（CPU 映射，按槽位轮换）与 4 顶点/面的共享静态索引。 */
@@ -2347,6 +2507,210 @@ public final class Dx12LodRenderer {
         }
         this.voxelArgsData = null;
         this.voxelArgsCapacity = 0;
+    }
+
+    // ------------------------------------------------------------------
+    // GPU 可见性剔除（Voxy MDIC 的 DX12 对应实现）
+    // ------------------------------------------------------------------
+
+    /**
+     * 准备 GPU 剔除资源：管线、条目缓冲（SRV）、不透明/玻璃参数缓冲（UAV）和计数缓冲。
+     *
+     * @return 是否可用；失败时置 {@link #voxelCullFailed} 并永久回退 CPU 筛选
+     */
+    private boolean ensureVoxelCull(int entries) {
+        if (this.voxelCullFailed) {
+            return false;
+        }
+        try {
+            if (this.voxelCullPipeline == 0L) {
+                long handle = Dx12Native.dx12CreateComputePipeline(
+                    VOXEL_CULL_SHADER.getBytes(StandardCharsets.UTF_8),
+                    1, 3, VOXEL_CULL_CONST_COUNT);
+                if (handle == 0L) {
+                    LOGGER.error("[lod] GPU 剔除管线创建失败，回退 CPU 视锥筛选");
+                    this.voxelCullFailed = true;
+                    return false;
+                }
+                this.voxelCullPipeline = handle;
+            }
+            int capacity = Math.max(entries, 1024);
+            boolean entriesMissing = this.voxelCullEntries[0] == null
+                || this.voxelCullEntries[0].isClosed()
+                || this.voxelCullEntryCapacity < capacity;
+            if (entriesMissing) {
+                int newCapacity = Math.max(capacity,
+                    Math.max(this.voxelCullEntryCapacity * 2, 4096));
+                closeVoxelCullBuffers();
+                long bytes = (long) newCapacity * VOXEL_CULL_ENTRY_STRIDE;
+                for (int slot = 0; slot < VOXEL_CULL_ENTRY_SLOTS; slot++) {
+                    Dx12GpuBuffer buffer = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_WRITE, bytes);
+                    GpuBufferSlice.MappedView view = buffer.map(0L, bytes, false, true);
+                    this.voxelCullEntries[slot] = buffer;
+                    this.voxelCullEntriesViews[slot] = view;
+                    this.voxelCullEntriesData[slot] =
+                        view.data().order(ByteOrder.LITTLE_ENDIAN);
+                }
+                this.voxelCullEntryCapacity = newCapacity;
+                this.voxelCullEntryCount = 0;
+                this.voxelCullEntrySlot = 0;
+            }
+            if (this.voxelOpaqueArgsGpu == null || this.voxelOpaqueArgsGpu.isClosed()
+                || this.voxelCullArgsCapacity < capacity) {
+                int newCapacity = Math.max(capacity,
+                    Math.max(this.voxelCullArgsCapacity * 2, 4096));
+                closeVoxelCullArgs();
+                long bytes = (long) newCapacity * VOXEL_DRAW_ARG_INTS * 4L;
+                this.voxelOpaqueArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
+                this.voxelGlassArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
+                this.voxelCullCounter = new Dx12GpuBuffer(BUFFER_USAGE_UAV, 16L);
+                this.voxelCullArgsCapacity = newCapacity;
+            }
+            return true;
+        } catch (Throwable t) {
+            LOGGER.error("[lod] GPU 剔除资源准备失败，回退 CPU 视锥筛选", t);
+            this.voxelCullFailed = true;
+            return false;
+        }
+    }
+
+    /**
+     * 把当前正在显示的区块列表写进 GPU 条目缓冲。只在几何变化时调用
+     * （{@link #updateVoxelMesh} 重拼后），不是每帧。
+     */
+    private void rebuildVoxelCullEntries() {
+        int count = this.voxelDrawnGpu.size();
+        if (count == 0) {
+            this.voxelCullEntryCount = 0;
+            return;
+        }
+        if (!ensureVoxelCull(count)) {
+            return;
+        }
+        // 换到下一个槽位写：上一份条目还在被在飞帧的 compute 读取。
+        this.voxelCullEntrySlot = (this.voxelCullEntrySlot + 1) % VOXEL_CULL_ENTRY_SLOTS;
+        ByteBuffer data = this.voxelCullEntriesData[this.voxelCullEntrySlot];
+        if (data == null) {
+            this.voxelCullEntryCount = 0;
+            return;
+        }
+        int offset = 0;
+        for (int i = 0; i < count; i++) {
+            MeshGpu gpu = this.voxelDrawnGpu.get(i);
+            AABB box = gpu.aabb;
+            data.putFloat(offset, (float) box.minX);
+            data.putFloat(offset + 4, (float) box.minY);
+            data.putFloat(offset + 8, (float) box.minZ);
+            data.putFloat(offset + 12, (float) box.maxX);
+            data.putFloat(offset + 16, (float) box.maxY);
+            data.putFloat(offset + 20, (float) box.maxZ);
+            data.putInt(offset + 24, gpu.opaqueOffset);
+            data.putInt(offset + 28, gpu.opaqueFaces * 6);
+            data.putInt(offset + 32, gpu.glassOffset);
+            data.putInt(offset + 36, gpu.glassFaces * 6);
+            // 40..47 保留（保持 48B 对齐，HLSL 里是 uint4 之后的结构尾）。
+            data.putInt(offset + 40, 0);
+            data.putInt(offset + 44, 0);
+            offset += VOXEL_CULL_ENTRY_STRIDE;
+        }
+        this.voxelCullEntryCount = count;
+    }
+
+    /**
+     * 在渲染 pass 之外执行两次 dispatch：先清计数，再逐区块视锥剔除并把
+     * {@code DrawIndexed} 参数压实到连续槽位。写入的计数由后面的
+     * {@code ExecuteIndirect} 直接读取。
+     */
+    private void dispatchVoxelCull(long ctx, float[] voxelViewProj, int anchorX, int anchorZ) {
+        if (this.voxelCullEntryCount <= 0 || this.voxelCullPipeline == 0L) {
+            return;
+        }
+        int[] c = this.voxelCullConstants;
+        for (int i = 0; i < 16; i++) {
+            c[i] = Float.floatToRawIntBits(voxelViewProj[i]);
+        }
+        c[16] = Float.floatToRawIntBits((float) anchorX);
+        c[17] = Float.floatToRawIntBits(0.0f);
+        c[18] = Float.floatToRawIntBits((float) anchorZ);
+        c[19] = this.voxelCullArgsCapacity;
+        c[20] = this.voxelCullEntryCount;
+        c[21] = 0; // 模式 0：清计数
+        c[22] = this.voxelCullArgsCapacity;
+        c[23] = 0;
+
+        long[] srv = {this.voxelCullEntries[this.voxelCullEntrySlot].handle()};
+        int[] srvOffsets = {0};
+        int[] srvCounts = {this.voxelCullEntryCapacity};
+        int[] srvStrides = {VOXEL_CULL_ENTRY_STRIDE};
+        long[] uav = {
+            this.voxelOpaqueArgsGpu.handle(),
+            this.voxelGlassArgsGpu.handle(),
+            this.voxelCullCounter.handle()
+        };
+        int[] uavOffsets = {0, 0, 0};
+        int[] uavCounts = {
+            this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
+            this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
+            4
+        };
+        int[] uavStrides = {4, 4, 4};
+
+        String failure = Dx12Native.dx12DispatchCompute(ctx, this.voxelCullPipeline, c,
+            srv, srvOffsets, srvCounts, srvStrides,
+            uav, uavOffsets, uavCounts, uavStrides, 1, 1, 1);
+        if (failure != null) {
+            LOGGER.error("[lod] GPU 剔除清零 dispatch 失败，回退 CPU 筛选：{}", failure);
+            this.voxelCullFailed = true;
+            return;
+        }
+        c[21] = 1; // 模式 1：剔除
+        int groups = (this.voxelCullEntryCount + COMPUTE_GROUP_SIZE - 1) / COMPUTE_GROUP_SIZE;
+        failure = Dx12Native.dx12DispatchCompute(ctx, this.voxelCullPipeline, c,
+            srv, srvOffsets, srvCounts, srvStrides,
+            uav, uavOffsets, uavCounts, uavStrides, groups, 1, 1);
+        if (failure != null) {
+            LOGGER.error("[lod] GPU 剔除 dispatch 失败，回退 CPU 筛选：{}", failure);
+            this.voxelCullFailed = true;
+        }
+    }
+
+    private void closeVoxelCullBuffers() {
+        for (int slot = 0; slot < VOXEL_CULL_ENTRY_SLOTS; slot++) {
+            if (this.voxelCullEntriesViews[slot] != null) {
+                try {
+                    this.voxelCullEntriesViews[slot].close();
+                } catch (Throwable ignored) {
+                }
+                this.voxelCullEntriesViews[slot] = null;
+            }
+            if (this.voxelCullEntries[slot] != null) {
+                try {
+                    this.voxelCullEntries[slot].close();
+                } catch (Throwable ignored) {
+                }
+                this.voxelCullEntries[slot] = null;
+            }
+            this.voxelCullEntriesData[slot] = null;
+        }
+        this.voxelCullEntrySlot = 0;
+        this.voxelCullEntryCapacity = 0;
+        this.voxelCullEntryCount = 0;
+    }
+
+    private void closeVoxelCullArgs() {
+        for (Dx12GpuBuffer buffer : new Dx12GpuBuffer[]{
+            this.voxelOpaqueArgsGpu, this.voxelGlassArgsGpu, this.voxelCullCounter}) {
+            if (buffer != null) {
+                try {
+                    buffer.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        this.voxelOpaqueArgsGpu = null;
+        this.voxelGlassArgsGpu = null;
+        this.voxelCullCounter = null;
+        this.voxelCullArgsCapacity = 0;
     }
 
     /**

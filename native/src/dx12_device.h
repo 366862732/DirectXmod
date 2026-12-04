@@ -713,6 +713,12 @@ bool drawInstanced(CommandContext* ctx, UINT vertexCount, UINT instanceCount,
 // ExecuteIndirect（DrawIndexedInstanced / DrawInstanced command signature）。
 bool drawIndexedIndirect(CommandContext* ctx, Dx12Object* commands, long long offset,
     UINT drawCount, std::string& err);
+// 与 drawIndexedIndirect 相同，但实际绘制条数由 countBuffer 里的 uint 决定
+// （GPU 可见性剔除后压实参数，主线程不回读）。对应 Vulkan 的
+// vkCmdDrawIndexedIndirectCount / OpenGL 的 glMultiDrawElementsIndirectCount。
+bool drawIndexedIndirectCount(CommandContext* ctx, Dx12Object* commands, long long offset,
+    Dx12Object* countBuffer, long long countOffset, UINT maxCommandCount,
+    std::string& err);
 bool drawIndirect(CommandContext* ctx, Dx12Object* commands, long long offset,
     UINT drawCount, std::string& err);
 
