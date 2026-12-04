@@ -2283,9 +2283,11 @@ public final class Dx12LodRenderer {
         for (MeshGpu gpu : this.voxelDrawnGpu) {
             untexturedFaces += gpu.mesh.untexturedFaces();
         }
-        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 无贴图面={} 缓存[已建={} 缺={} 排队={} 完成={}] 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 无贴图面={} 剔除={} 缓存[已建={} 缺={} 排队={} 完成={}] 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
             this.voxelDrawnFarOuterRing, this.voxelFaceCount, untexturedFaces,
+            this.voxelCullFailed ? "CPU回退"
+                : (this.voxelCullPipeline != 0L ? "GPU" : "未启用"),
             cache.readyCount(), cache.missingCount(), cache.pendingCount(), cache.completedCount(),
             this.heightfieldBuilds, this.builtKnown, this.builtTotal, this.builtVisibleHoles,
             region.isSpriteUvReady() ? "就绪" : "未就绪", region.storeStats());
