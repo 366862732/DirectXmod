@@ -430,10 +430,12 @@ public final class LodVoxelMesher {
                         boolean glass = isGlassName(name);
                         boolean water = LodRegionCache.isWater(rgb);
                         int alpha = glass ? GLASS_ALPHA : water ? 0 : 255;
-                        // 不透明面和透明面分开攒：渲染端先用不透明管线画前段，
-                        // 再开混合管线画后段。水也必须进透明段 —— 以前 alpha=0 却
-                        // 发到不透明 emitter，结果整片水面是不透明的紫色板。
-                        Emitter out = (glass || water) ? glassOut : opaqueOut;
+                        // 只有玻璃进透明段。水走不透明段：Voxy 的 LOD 水体也是直接用
+                        // 方块贴图（水贴图 alpha≈1）画的，所以海面是不透明的整片水面。
+                        // 之前把水放进透明段并固定 0.55 alpha，整片海会透出天空/星星，
+                        // 看起来就像“近处区块没了”。水体标记（alpha=0）仍然保留，
+                        // 像素着色器据此加菲涅尔天空色。
+                        Emitter out = glass ? glassOut : opaqueOut;
                         // 几何跨度和 UV 跨度都按 LOD 格算：一格铺一张贴图。
                         // 和 Voxy 的 quad_util.glsl 一致：uv 以「LOD 单位」为单位，
                         // quadSizeAddin = faceSize + quadSize - 1，fragment 里 modf(uv)

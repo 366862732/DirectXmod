@@ -228,6 +228,9 @@ class LodVoxelMesherTest {
             new Builder().put(5, 64, 5, water).build(), 0, 0, 0, 0, 0);
         assertEquals(6, mesh.faces());
         assertEquals(0, alphaOfFirstVertex(mesh), "水体顶点的 alpha 标记应为 0");
+        // Voxy 的 LOD 水是直接用贴图 alpha 画的不透明水面。水必须进不透明段，
+        // 否则固定半透明会让海面透出天空/星星（看起来像近处区块消失）。
+        assertEquals(6, mesh.opaqueFaces(), "水应进不透明段（与 Voxy 的不透明水面一致）");
     }
 
     @Test

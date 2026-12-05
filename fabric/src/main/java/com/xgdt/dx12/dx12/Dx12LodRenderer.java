@@ -593,12 +593,15 @@ public final class Dx12LodRenderer {
         + "    }\n"
         + "    else if (water > 0.01)\n"
         + "    {\n"
-        + "        // 水面：从上方看半透明（能看到水底），从水下看接近不透明（总反射 +\n"
-        + "        // 体积吸收），否则水下抬头会直接看到天空。\n"
+        + "        // 水面按 Voxy 的做法画成不透明（水贴图 alpha≈1）：不再透出天空/星星，\n"
+        + "        // 否则整片海看起来像“近处区块丢了”。竖直往下看是水体本色，掠射角\n"
+        + "        // 混入天空色（菲涅尔），海面才像 Voxy 那样有偏亮的天光反射。\n"
         + "        float waterWorldY = input.world.y + CameraPos.y;\n"
         + "        bool below = CameraPos.y < waterWorldY - 0.01;\n"
         + "        rgb *= tex.a;\n"
-        + "        outAlpha = below ? 0.94 : 0.55;\n"
+        + "        float3 skyReflection = FogColor.rgb * (0.45 + 0.55 * FogParams.z);\n"
+        + "        rgb = lerp(rgb, skyReflection, fresnel * 0.55);\n"
+        + "        outAlpha = below ? 0.98 : 1.0;\n"
         + "    }\n"
         + "    else if (hasTex)\n"
         + "    {\n"
@@ -2053,10 +2056,11 @@ public final class Dx12LodRenderer {
         for (int d = nearSuperRadius; d < requestFar; d++) {
             boolean ringComplete = true;
             boolean budgetHit = false;
-            // 远景超块按距离降采样：768..1664 用 4 方块一格，1664..2048 用 8 方块。
-            // 之前外圈降到 16 方块，远景建筑会糊成一整块；8 方块已经能保住楼体轮廓，
-            // 面数由 20M 顶点预算兜住。
-            int shift = d >= 26 ? 3 : 2;
+            // quality=2（高）时整段 768..2048 都用 4 方块一格，Voxy 在这个距离也还是
+            // 细网格；只有低画质才把最外圈（1664 以外）降到 8 方块。是否用细网格只由
+            // 画质档决定、不看运行中面数，避免边建边切换导致外圈网格反复重建/闪烁。
+            // 真超预算时由下面的 maxFaces 保护逐块丢弃，不会整帧跳过。
+            int shift = d >= 26 && quality < 2 ? 3 : 2;
             for (int dz = -d; dz <= d; dz++) {
                 for (int dx = -d; dx <= d; dx++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
