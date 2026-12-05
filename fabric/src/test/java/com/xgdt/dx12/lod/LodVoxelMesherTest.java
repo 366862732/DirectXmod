@@ -1,6 +1,7 @@
 package com.xgdt.dx12.lod;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -226,11 +227,25 @@ class LodVoxelMesherTest {
         int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
             new Builder().put(5, 64, 5, water).build(), 0, 0, 0, 0, 0);
-        assertEquals(6, mesh.faces());
+        // 水现在单独成一层：只发一个水面顶面，走透明段（alpha=0 是水体标记）。
+        assertEquals(1, mesh.faces(), "单个水方块只应该有一个水面顶面");
+        assertEquals(0, mesh.opaqueFaces(), "水不应进不透明段（要半透明看到海床）");
         assertEquals(0, alphaOfFirstVertex(mesh), "水体顶点的 alpha 标记应为 0");
-        // Voxy 的 LOD 水是直接用贴图 alpha 画的不透明水面。水必须进不透明段，
-        // 否则固定半透明会让海面透出天空/星星（看起来像近处区块消失）。
-        assertEquals(6, mesh.opaqueFaces(), "水应进不透明段（与 Voxy 的不透明水面一致）");
+    }
+
+    @Test
+    void waterSurfaceRendersOverMeshedSeabed() {
+        int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
+        Builder builder = new Builder();
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                builder.put(x, 63, z, 0x808080); // 海床
+                builder.put(x, 64, z, water);    // 水
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertTrue(mesh.opaqueFaces() >= 1, "海床必须进网格，否则半透明水面会透到天空");
+        assertTrue(mesh.faces() > mesh.opaqueFaces(), "水面应单独走透明段");
     }
 
     @Test

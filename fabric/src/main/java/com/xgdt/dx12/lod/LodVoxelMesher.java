@@ -166,22 +166,53 @@ public final class LodVoxelMesher {
         // 就在它上方），四个侧面必然被邻居遮住，顶/底面也埋在地表之下，直接跳过。
         int[] cellTops = new int[cells * cells];
         Arrays.fill(cellTops, Integer.MIN_VALUE);
+        // 水面：每列最高水方块的世界 y / 颜色（不含空气）。水不进 grid，单独成层。
+        int[] waterTopY = new int[cells * cells];
+        int[] waterRgb = new int[cells * cells];
+        Arrays.fill(waterTopY, Integer.MIN_VALUE);
+        // 水下方块要往下扫：海床在几格~几十格水下面。找到第一块“非水实心”（地表/海床）
+        // 后只再往下看 WATER_SCAN_DEPTH 格就够——码头/桥下的水通常就在这个范围内，
+        // 再深的就是地下含水层，不需要发水面。
+        final int waterScanDepth = 16;
         for (int cz = 0; cz < cells; cz++) {
             for (int cx = 0; cx < cells; cx++) {
                 int best = Integer.MIN_VALUE;
+                int topWaterY = Integer.MIN_VALUE;
+                int topWaterRgb = -1;
                 for (int sz = 0; sz < size; sz++) {
                     for (int sx = 0; sx < size; sx++) {
                         int x = cx * size + sx;
                         int z = cz * size + sz;
+                        boolean haveSolid = false;
+                        int solidY = Integer.MIN_VALUE;
                         for (int y = chunk.topY(); y >= minY; y--) {
-                            if (chunk.color(x, y, z) != -1) {
+                            int rgb = chunk.color(x, y, z);
+                            if (rgb == -1) {
+                                if (haveSolid && y < solidY - waterScanDepth) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (LodRegionCache.isWater(rgb)) {
+                                if (y > topWaterY) {
+                                    topWaterY = y;
+                                    topWaterRgb = rgb;
+                                }
+                            } else if (!haveSolid) {
+                                haveSolid = true;
+                                solidY = y;
                                 best = Math.max(best, (y - minY) >> shift);
+                            }
+                            if (haveSolid && y < solidY - waterScanDepth) {
                                 break;
                             }
                         }
                     }
                 }
-                cellTops[cz * cells + cx] = best;
+                int idx = cz * cells + cx;
+                cellTops[idx] = best;
+                waterTopY[idx] = topWaterY;
+                waterRgb[idx] = topWaterRgb;
             }
         }
 
@@ -497,6 +528,62 @@ public final class LodVoxelMesher {
                 }
             }
         }
+        // 5) 水面单独一层：海床已经作为普通方块进了 grid，这里只发水面顶面。
+        //    按 (水面 y, 颜色) 做 2D 贪心合并——平坦海面会合并成极少量大面，
+        //    面数远低于逐格发面。alpha=0 是水体标记，渲染端用透明管线 + 混合。
+        String waterName = "minecraft:water";
+        float[][] waterRects = cache == null ? null : cache.getSpriteUv(waterName);
+        int[] waterTints = cache == null ? null : cache.getSpriteTint(waterName);
+        float[] waterRect = pickRect(waterRects, 1);
+        int waterColor = faceColor(waterRect, waterTints, 1, 0x3F76E4);
+        boolean[] waterUsed = new boolean[cells * cells];
+        for (int cz = 0; cz < cells; cz++) {
+            for (int cx = 0; cx < cells; cx++) {
+                int start = cz * cells + cx;
+                if (waterUsed[start]) {
+                    continue;
+                }
+                int waterY = waterTopY[start];
+                if (waterY == Integer.MIN_VALUE) {
+                    continue;
+                }
+                int rgb = waterRgb[start];
+                int w = 1;
+                while (cx + w < cells) {
+                    int i = start + w;
+                    if (waterUsed[i] || waterTopY[i] != waterY || waterRgb[i] != rgb) {
+                        break;
+                    }
+                    w++;
+                }
+                int h = 1;
+                scan:
+                while (cz + h < cells) {
+                    for (int k = 0; k < w; k++) {
+                        int i = (cz + h) * cells + cx + k;
+                        if (waterUsed[i] || waterTopY[i] != waterY || waterRgb[i] != rgb) {
+                            break scan;
+                        }
+                    }
+                    h++;
+                }
+                for (int j = 0; j < h; j++) {
+                    for (int k = 0; k < w; k++) {
+                        waterUsed[(cz + j) * cells + cx + k] = true;
+                    }
+                }
+                float x0 = baseX + cx * (float) size;
+                float z0 = baseZ + cz * (float) size;
+                float x1 = x0 + w * (float) size;
+                float z1 = z0 + h * (float) size;
+                float y = waterY + 1.0f;
+                if (waterRect == null) {
+                    untexturedFaces++;
+                }
+                emitFace(glassOut, 1, x0, y, z0, x1, y, z1, w, h, waterColor, 0, waterRect);
+            }
+        }
+
         int opaqueFaces = opaqueOut.faces;
         int totalFaces = opaqueFaces + glassOut.faces;
         if (totalFaces == 0) {
@@ -593,6 +680,13 @@ public final class LodVoxelMesher {
                         continue;
                     }
                     if (rgb < 0) {
+                        continue;
+                    }
+                    // 水不参与“每列代表方块”：水单独成一层水面，海床/水下地形才能
+                    // 真正进网格。否则水下的石头/沙会被水盖掉，透过半透明水面只能
+                    // 看到天空（这就是之前“水直接透视”的原因）。Voxy 也是这样把
+                    // 水下方块正常建进 section 的。
+                    if (LodRegionCache.isWater(rgb)) {
                         continue;
                     }
                     String name = border

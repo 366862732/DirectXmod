@@ -605,7 +605,9 @@ public final class Dx12LodRenderer {
         + "        rgb = lerp(rgb, seaColor, water * 0.5);\n"
         + "        float3 skyReflection = FogColor.rgb * (0.45 + 0.55 * FogParams.z);\n"
         + "        rgb = lerp(rgb, skyReflection, fresnel * 0.55);\n"
-        + "        outAlpha = below ? 0.98 : 1.0;\n"
+        + "        // 水下地形/海床已经单独建进网格：半透明水面会透出海床（Voxy 的做法），\n"
+        + "        // 不会再像以前那样透到天空。水下抬头接近不透明。\n"
+        + "        outAlpha = below ? 0.95 : 0.82;\n"
         + "    }\n"
         + "    else if (hasTex)\n"
         + "    {\n"
@@ -1086,11 +1088,10 @@ public final class Dx12LodRenderer {
      * 平均 386 面/块 —— 全圈约 319 万面 / 1275 万顶点。上限给到 1400 万顶点，
      * 留出约 10% 余量，避免外圈被预算截断。
      */
-    // quality=2 现在把 2 方块精度铺满 2048 半径（远景超块也是 2 方块一格），比原来的
-    // 4 方块远景多出约一倍面数，高峰约 450~550 万面 / 1800~2200 万顶点。20M 的旧上限
-    // 会被打满、超预算的外圈被整圈跳过（地平线露天空），所以提到 28M 留足余量。
-    // 三个槽位 × 28M × 32B ≈ 2.7 GB（D3D12 UPLOAD，系统内存），不再走 DEFAULT 堆。
-    private static final int VOXEL_MAX_VERTICES = 28_000_000;
+    // 海床也进网格后，2 方块远景 + 水下地形让峰值面数升到约 700~800 万面
+    // （2800~3200 万顶点）。28M 会打满、外圈被整圈跳过（地平线露天空），提到 34M。
+    // 三个槽位 × 34M × 32B ≈ 3.3 GB（D3D12 UPLOAD，系统内存），不再走 DEFAULT 堆。
+    private static final int VOXEL_MAX_VERTICES = 34_000_000;
     /**
      * 有新区块建好时，最多每隔这么多帧重拼一次顶点缓冲（相机跨区块时不受此限）。
      * 32 帧在 60FPS 下接近半秒，远景补细节是一跳一跳的；8 帧让补网几乎连续，
@@ -2060,11 +2061,10 @@ public final class Dx12LodRenderer {
         for (int d = nearSuperRadius; d < requestFar; d++) {
             boolean ringComplete = true;
             boolean budgetHit = false;
-            // quality=2（高）时整段 768..2048 都用 2 方块一格，和近圈 512 以外一致，
-            // 远处不再出现 4/8 方块的大格子；低画质仍按 4/8 方块降级以控制面数。
-            // 是否用细网格只由画质档决定、不看运行中面数，避免边建边切换导致外圈
-            // 网格反复重建/闪烁；真超预算时由下面的 maxFaces 保护逐块丢弃。
-            int shift = quality >= 2 ? 1 : (d >= 26 ? 3 : 2);
+            // quality=2（高）：768~1600 用 2 方块，1600~2048 用 4 方块。海床也进了网格
+            // 后 2 方块铺满 2048 会吃光面数预算，外圈退回 4 方块（1600 处一格约 1.5 像素，
+            // 基本看不出）以换回完整覆盖；低画质仍按 4/8 方块降级。
+            int shift = quality >= 2 ? (d >= 25 ? 3 : 2) : (d >= 26 ? 3 : 2);
             for (int dz = -d; dz <= d; dz++) {
                 for (int dx = -d; dx <= d; dx++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
