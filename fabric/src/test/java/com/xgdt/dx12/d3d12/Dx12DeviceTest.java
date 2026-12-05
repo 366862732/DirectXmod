@@ -161,6 +161,29 @@ public class Dx12DeviceTest {
         }
     }
 
+    /**
+     * P0 的原版覆盖遮罩着色器：全屏 VS + 采样深度的 PS，同样必须离线编过。
+     * HLSL 里只要有一个语法错误，进游戏后体素 LOD 会整块消失。
+     */
+    @Test
+    @Order(13)
+    void testCoverageMaskShadersCompile() throws Exception {
+        java.lang.reflect.Method create = Class.forName("com.xgdt.dx12.dx12.Dx12LodRenderer")
+            .getDeclaredMethod("createCoverageMaskPipeline");
+        create.setAccessible(true);
+        String failure = null;
+        long handle = 0L;
+        try {
+            handle = (Long) create.invoke(null);
+        } catch (Throwable t) {
+            failure = (t.getCause() != null ? t.getCause() : t).toString();
+        }
+        System.out.println("[lod-coverage] handle=" + handle + " failure=" + failure);
+        assertNull(failure, "LOD coverage mask pipeline compile/create failed: " + failure);
+        assertNotEquals(0L, handle, "LOD coverage mask pipeline handle must be non-zero");
+        Dx12Native.dx12DestroyPipeline(handle);
+    }
+
     @Test
     @Order(11)
     void testTextureUploadReadback() {

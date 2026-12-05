@@ -1373,6 +1373,8 @@ public final class Dx12LodRenderer {
     private Dx12GpuTextureView coverageDepthView;
     /** 全屏「深度 → 覆盖遮罩」管线（颜色格式固定 R8_UNORM）。 */
     private long coverageMaskPipeline;
+    /** 首次启用遮罩时打一条日志，确认接缝方案真的生效。 */
+    private boolean coverageMaskLogged;
 
     /** 角点输入（int height + int rgb）：UPLOAD 堆，作为 compute 的 t0 只读。 */
     private Dx12GpuBuffer cornerBuffer;
@@ -4214,6 +4216,11 @@ public final class Dx12LodRenderer {
                 this.coverageMaskView = new Dx12GpuTextureView(this.coverageMaskTexture, 0, 1);
                 this.coverageMaskWidth = width;
                 this.coverageMaskHeight = height;
+                if (!this.coverageMaskLogged) {
+                    this.coverageMaskLogged = true;
+                    LOGGER.info("[lod] 原版覆盖遮罩已启用：{}x{} R8_UNORM（像素级接缝）",
+                        width, height);
+                }
             } catch (Throwable t) {
                 LOGGER.error("[lod] 原版覆盖遮罩创建失败，本帧跳过体素 LOD", t);
                 closeCoverageMask();
