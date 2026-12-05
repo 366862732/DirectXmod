@@ -157,7 +157,9 @@ class LodVoxelMesherTest {
 
         LodVoxelMesher.Mesh solid = LodVoxelMesher.mesh(
             bordered(chunk, 0x808080), 16, 0, 0, 0, 0, 0, null);
-        assertEquals(5, solid.faces(), "邻居是实心时，边界面应被剔除");
+        // 不同 LOD 档位的相邻网格是分开建的，粗档位 cell 顶面比细档位实际顶面更高，
+        // 所以即使邻居格“实心”边界侧壁也要发出来填缝，否则接缝会露出虚空竖缝。
+        assertEquals(6, solid.faces(), "邻居是实心时边界墙也必须保留（填 LOD 接缝）");
     }
 
     @Test
@@ -250,8 +252,8 @@ class LodVoxelMesherTest {
 
     @Test
     void greedyMergesFlatSurfaceIntoOneQuad() {
-        // 16×16 同材质平板：顶/底各 1 片。四个侧面在网格边界上按「实心邻居」
-        // 处理（相邻区块会继续铺地面），不再生成一圈假墙，所以是 2 片。
+        // 16×16 同材质平板：顶/底各 1 片，外加四条边界侧壁（填 LOD 档位接缝），
+        // 所以是 6 片。等高相邻区块的那面墙埋在实心体内部，看不见。
         Builder builder = new Builder();
         for (int z = 0; z < 16; z++) {
             for (int x = 0; x < 16; x++) {
@@ -259,7 +261,7 @@ class LodVoxelMesherTest {
             }
         }
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
-        assertEquals(2, mesh.faces(), "16×16 平板只应保留顶/底两片");
+        assertEquals(6, mesh.faces(), "16×16 平板：顶/底 + 四条边界侧壁");
 
         // UV 必须跨 16 个方块；若合并后仍写 0..1，大面会被拉成一块纯色。
         ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
@@ -286,7 +288,7 @@ class LodVoxelMesherTest {
             }
         }
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 1);
-        assertEquals(2, mesh.faces(), "16×16 平板降采样后只保留顶/底两片");
+        assertEquals(6, mesh.faces(), "16×16 平板降采样：顶/底 + 四条边界侧壁");
 
         ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
         float maxU = 0.0f;

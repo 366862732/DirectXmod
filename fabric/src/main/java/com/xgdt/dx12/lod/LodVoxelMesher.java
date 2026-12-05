@@ -387,12 +387,19 @@ public final class LodVoxelMesher {
                             case 4 -> nx--;
                             default -> nx++;
                         }
-                        // 水面顶面即使正上方是桥/码头等实心方块也不能剔：从侧面看过去，
-                        // 缺了这面就会从结构下方直接看到天空（截图里码头下的浅蓝色洞）。
-                        // 其他方向仍按邻居遮挡正常剔除（岸边的水墙由陆地墙面负责）。
-                        boolean keepWaterTop = dir == 1 && LodRegionCache.isWater((int) key);
+                        // 区块/超级块的外侧边界面强制发出来，不做邻居剔除。
+                        //
+                        // 不同 LOD 档位（1/2/4/8 方块一格）的相邻网格是**分开建**的，
+                        // 粗档位的一格顶面在 cell 顶部、比细档位的实际方块顶面高出
+                        // 0..size-1 格。两侧都按“邻居格是实心”把共享侧壁剔掉，于是
+                        // 接缝处会留下一条 1~7 格高的竖缝 —— 斜着看就是能透到虚空的洞。
+                        // 强制把最外圈侧壁发出来，粗档位那面墙正好把这条缝盖住；当两侧
+                        // 地形等高时这面墙埋在实心体内部，看不见，不产生 z-fighting。
+                        boolean boundarySide = dir >= 2 && (
+                            (nx < 0 && cx == 0) || (nx >= cells && cx == cells - 1)
+                            || (nz < 0 && cz == 0) || (nz >= cells && cz == cells - 1));
                         if (cullFace(grid, transparent, gridIdx, nx, ny, nz, gridW, cellsY,
-                            keepWaterTop)) {
+                            boundarySide)) {
                             continue;
                         }
                         mask[j * w + i] = key;
@@ -629,9 +636,15 @@ public final class LodVoxelMesher {
      */
     private static boolean cullFace(long[] grid, boolean[] transparent, int curIdx,
                                     int x, int y, int z, int gridW, int cellsY,
-                                    boolean keepWaterTop) {
+                                    boolean boundarySide) {
         // 上下越界仍然是空气：否则最顶层的顶面会被当成「有邻居」裁掉。
         if (y < 0 || y >= cellsY) {
+            return false;
+        }
+        // 区块/超级块最外圈的侧壁强制保留：不同 LOD 档位的网格是分开建的，
+        // 粗档位 cell 顶面比细档位实际顶面高 0..size-1 格，两侧都剔除就会
+        // 在接缝处露出 1~7 格高的虚空竖缝。详见发面处的注释。
+        if (boundarySide) {
             return false;
         }
         int nIdx = cellIndex(x, y, z, gridW);
@@ -641,11 +654,6 @@ public final class LodVoxelMesher {
         // 邻居是玻璃/水（透明），当前面是不透明：必须保留这面墙，否则透过
         // 玻璃会直接看到虚空。玻璃贴玻璃才互相剔除，避免双面混合。
         if (transparent[nIdx] && !transparent[curIdx]) {
-            return false;
-        }
-        // 水面顶面被上方的实心结构（码头/桥）盖住时也要发：结构下方从侧面
-        // 看过去才不会是一个透到天空的洞。顶面在结构上方不可见，不影响观感。
-        if (keepWaterTop && !transparent[nIdx]) {
             return false;
         }
         return true;
