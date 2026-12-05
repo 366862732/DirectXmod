@@ -1965,10 +1965,10 @@ public final class Dx12LodRenderer {
                         continue;
                     }
                     // 原版视距圈内也照建体素网格，作为「原版区块被垂直裁剪」时的
-                    // 兜底。体素深度统一退后 1.5 格，原版存在时永远原版赢；原版在
+                    // 兜底。重叠像素由原版覆盖遮罩逐像素丢弃，原版永远赢；原版在
                     // 高空/俯视时整片消失时，这里就是真实方块地形，而不是虚空。
-                    // 内圈区块常常还没写进 region 文件，读不到时不能卡住整环：
-                    // 只跳过这一块，让原版/高度场背景兜底。
+                    // 内圈区块常常还没写进 region 文件，读不到时只跳过这一块，
+                    // 不影响本环其它区块继续绘制。
                     int worldChunkX = camChunkX + dx;
                     int worldChunkZ = camChunkZ + dz;
                     boolean innerChunk = Math.max(Math.abs(worldChunkX - cameraChunkX),
@@ -1980,12 +1980,11 @@ public final class Dx12LodRenderer {
                     // 相机跨过边界时贴图密度逐级减半，配合雾衰减不会出现明显跳变。
                     int ringRadius = d * 16;
                     int shift = voxelShiftForRing(ringRadius, quality);
-                    // 即使已经停止绘制也要继续 get()：否则外圈永远不会排队建网，
-                    // 体素就再也长不回去了。
+                    // 每一块都要 get()：建好一块就立刻能画，不再等整环补齐。
                     LodVoxelMesher.Mesh mesh = cache.get(camChunkX + dx, camChunkZ + dz, shift);
                     if (mesh == null || mesh == LodVoxelMesher.Mesh.UNAVAILABLE) {
-                        // 外圈读不到就从这一环起停止绘制，让高度场从上一环外缘接上；
-                        // 内圈读不到不算失败，原版/高度场背景补。
+                        // 外圈缺失只影响「连续完整环」计数（覆盖统计/重试节流），
+                        // 本环其它已建好的区块照常绘制；内圈缺失由原版补。
                         if (!innerChunk) {
                             ringComplete = false;
                         }
@@ -2020,9 +2019,9 @@ public final class Dx12LodRenderer {
                 }
             }
         }
-        // 远景超级块：1024 以外到几何半径（2048）用 4×4 区块超块，每块 64 方块，
-        // shift3/4 建网，带真实方块贴图。进入存档后这些超块就会全部排队建好，
-        // 不需要玩家先飞到那里；高度场只作为它们的兜底画在后面。
+        // 远景超级块：近圈（体素半径）以外到几何半径（2048）用 4×4 区块超块，
+        // 每块 64 方块，shift2/3 建网，带真实方块贴图。进入存档后这些超块就会
+        // 全部排队建好，不需要玩家先飞到那里；缺失的超块逐块跳过，不再整环回滚。
         int superRadius = Math.max(0, (geomRadius + 63) >> 6);
         int camSuperX = camChunkX >> 2;
         int camSuperZ = camChunkZ >> 2;
