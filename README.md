@@ -3,6 +3,7 @@
 为 Minecraft 提供原生 D3D12 / D3D11 GPU 渲染后端的 Fabric Mod，让游戏绕过 OpenGL 直接走 Direct3D 管线，并集成 NVIDIA DLSS / AMD XESS 超分辨率与帧生成、体素 LOD 远景渲染、射线追踪阴影等高端特性。
 
 作者：
+
 **xiaozi Graphics Development Team** | 爱睡觉的白洲梓 (DirectX12)
 
 Lelouch | izaart95-jpg (DirectX11)
