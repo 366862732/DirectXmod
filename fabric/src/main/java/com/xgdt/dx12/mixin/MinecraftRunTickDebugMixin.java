@@ -1,5 +1,7 @@
 package com.xgdt.dx12.mixin;
 
+import com.xgdt.dx12.dx12.Dx12CommandEncoderBackend;
+import com.xgdt.dx12.dx12.Dx12Device;
 import com.xgdt.dx12.dx12.Dx12Native;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
@@ -19,6 +21,12 @@ public class MinecraftRunTickDebugMixin {
 
     @Inject(method = "runTick", at = @At("HEAD"), remap = false)
     private void dx12_runTickDebug(boolean advanceGameTime, CallbackInfo ci) {
+        // 截图/读回回调：上一帧已经提交，且 GPU fence 完成后才执行。
+        // 必须放在 F2 处理（handleKeybinds）之前，否则同一帧刚入队的拷贝会被提前读。
+        Dx12CommandEncoderBackend encoder = Dx12Device.sharedEncoder();
+        if (encoder != null) {
+            encoder.flushDeferredCallbacks();
+        }
         if (!Dx12Native.LOG_VERBOSE) {
             return;
         }

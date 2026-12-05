@@ -37,7 +37,16 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
     private final long ctx;
     private final @Nullable Dx12Device device;
     private final Dx12TransientMemory transientMemory;
-    private final List<Runnable> pendingCallbacks = new ArrayList<>();
+    /**
+     * 读回回调（截图用）延迟执行队列。{@code submitGeneration} 是入队时的提交代次：
+     * 只有之后**又发生过一次 submit**（拷贝所在的命令列表已经被提交），才允许执行，
+     * 否则会读到还没写入的 READBACK buffer（表现为截图丢失/全黑）。
+     */
+    private final List<PendingCallback> pendingCallbacks = new ArrayList<>();
+    private record PendingCallback(long submitGeneration, Runnable runnable) {
+    }
+    /** 每帧 submit() 自增。用来判断回调入队后命令列表是否已经提交。 */
+    private long submitGeneration;
     private @Nullable Dx12RenderPassBackend currentRenderPass;
     /**
      * P42：标记当前 submit() 走的是 ASYNC 路径。
@@ -152,6 +161,53 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             System.err.println("[dx12] [P33] asyncRenderWaitComplete timeout! ctx=0x"
                 + Long.toHexString(this.ctx));
             System.err.flush();
+        }
+    }
+
+    /**
+     * 执行所有「拷贝所在的命令列表已经提交、并且 GPU 已完成」的读回回调。
+     *
+     * <p>必须在每帧开头、F2 之类的回调入队**之前**调用（挂在 {@code Minecraft.runTick}
+     * 的 HEAD）。{@code submit()} 因为 P61 多帧流水线，返回时 GPU 还没执行拷贝，
+     * 在那里跑回调只能读到全 0；改成下一帧等 fence 完成后再执行，截图读回才有效。
+     */
+    public void flushDeferredCallbacks() {
+        if (this.pendingCallbacks.isEmpty()) {
+            return;
+        }
+        boolean runnable = false;
+        for (PendingCallback entry : this.pendingCallbacks) {
+            if (entry.submitGeneration() < this.submitGeneration) {
+                runnable = true;
+                break;
+            }
+        }
+        if (!runnable) {
+            // 拷贝还在当前尚未提交的命令列表里 → 下一帧再来。
+            return;
+        }
+        // 等上一帧的异步提交 + GPU fence 完成，READBACK buffer 才是有效数据。
+        settlePendingSubmit();
+        try {
+            long value = Dx12Native.dx12GetFenceValue(this.ctx);
+            if (value > 0L) {
+                Dx12Native.dx12WaitForFence(this.ctx, value, 5_000_000_000L);
+            }
+        } catch (Throwable ignored) {
+        }
+        java.util.Iterator<PendingCallback> it = this.pendingCallbacks.iterator();
+        while (it.hasNext()) {
+            PendingCallback entry = it.next();
+            if (entry.submitGeneration() >= this.submitGeneration) {
+                continue;
+            }
+            it.remove();
+            try {
+                entry.runnable().run();
+            } catch (Throwable t) {
+                System.err.println("[dx12-java] deferred readback callback failed: " + t);
+                t.printStackTrace();
+            }
         }
     }
 
@@ -453,8 +509,9 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         this.ensureListOpen();
         Dx12Native.dx12CopyTextureToBuffer(this.ctx, textureHandle(source), mipLevel, 0,
             x, y, width, height, bufferHandle(destination), offset);
-        // Run the callback after the next submit (mirror of the destroyQueue rotate).
-        this.pendingCallbacks.add(callback);
+        // 延迟到「下一帧开头、且拷贝所在的列表已经 submit 之后」再执行。
+        // 见 {@link #flushDeferredCallbacks()}。
+        this.pendingCallbacks.add(new PendingCallback(this.submitGeneration, callback));
     }
 
     @Override
@@ -515,6 +572,8 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
 
     @Override
     public void submit() {
+        // 本帧命令列表即将提交：之后的读回回调才允许执行（见 flushDeferredCallbacks）。
+        this.submitGeneration++;
         // P33 async：独立渲染线程流水线
         //
         // 流程：
@@ -553,9 +612,8 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             Dx12Native.dx12Submit(this.ctx);
             this.transientMemory.rotate();
             Dx12Device.dumpDebugLightmap();
-            List<Runnable> run = this.pendingCallbacks;
-            this.pendingCallbacks.clear();
-            for (Runnable callback : run) { callback.run(); }
+            // 回调（截图/读回）统一推迟到下一帧开头、确认 GPU 完成后执行，
+            // 否则这里读到的是尚未写入的 buffer（截图全黑/丢失）。
             return;
         }
 
@@ -593,9 +651,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             Dx12Native.dx12BeginCommandList(this.ctx);
             Dx12Native.dx12Submit(this.ctx);
             this.transientMemory.rotate();
-            List<Runnable> run = this.pendingCallbacks;
-            this.pendingCallbacks.clear();
-            for (Runnable callback : run) { callback.run(); }
+            // 回调推迟到下一帧开头执行（见 flushDeferredCallbacks）。
             return;
         }
 
@@ -655,12 +711,9 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
                 }
             }
         }
-        // Run callbacks queued by the previous frame's copyTextureToBuffer.
-        List<Runnable> run = this.pendingCallbacks;
-        this.pendingCallbacks.clear();
-        for (Runnable callback : run) {
-            callback.run();
-        }
+        // 读回/截图回调统一推迟到下一帧开头（flushDeferredCallbacks）执行：
+        // P61 多帧流水线在 submit() 里并不会等 GPU 执行完，这里立刻跑回调会
+        // 读到还没写入的 buffer（截图黑屏/直接失败）。
         // P15: 每 30 帧打印一次 submit 摘要
         if (Dx12Native.LOG_VERBOSE && (fenceBefore % 30L) == 0) {
             System.err.println("[dx12-java] submit(async): frame=" + fenceBefore

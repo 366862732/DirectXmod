@@ -356,7 +356,12 @@ public final class LodVoxelMesher {
                             case 4 -> nx--;
                             default -> nx++;
                         }
-                        if (cullFace(grid, transparent, gridIdx, nx, ny, nz, gridW, cellsY)) {
+                        // 水面顶面即使正上方是桥/码头等实心方块也不能剔：从侧面看过去，
+                        // 缺了这面就会从结构下方直接看到天空（截图里码头下的浅蓝色洞）。
+                        // 其他方向仍按邻居遮挡正常剔除（岸边的水墙由陆地墙面负责）。
+                        boolean keepWaterTop = dir == 1 && LodRegionCache.isWater((int) key);
+                        if (cullFace(grid, transparent, gridIdx, nx, ny, nz, gridW, cellsY,
+                            keepWaterTop)) {
                             continue;
                         }
                         mask[j * w + i] = key;
@@ -536,7 +541,8 @@ public final class LodVoxelMesher {
      * 要么是「未知→当实心」的哨兵，不再靠「越界=实心」一刀切。
      */
     private static boolean cullFace(long[] grid, boolean[] transparent, int curIdx,
-                                    int x, int y, int z, int gridW, int cellsY) {
+                                    int x, int y, int z, int gridW, int cellsY,
+                                    boolean keepWaterTop) {
         // 上下越界仍然是空气：否则最顶层的顶面会被当成「有邻居」裁掉。
         if (y < 0 || y >= cellsY) {
             return false;
@@ -548,6 +554,11 @@ public final class LodVoxelMesher {
         // 邻居是玻璃/水（透明），当前面是不透明：必须保留这面墙，否则透过
         // 玻璃会直接看到虚空。玻璃贴玻璃才互相剔除，避免双面混合。
         if (transparent[nIdx] && !transparent[curIdx]) {
+            return false;
+        }
+        // 水面顶面被上方的实心结构（码头/桥）盖住时也要发：结构下方从侧面
+        // 看过去才不会是一个透到天空的洞。顶面在结构上方不可见，不影响观感。
+        if (keepWaterTop && !transparent[nIdx]) {
             return false;
         }
         return true;
