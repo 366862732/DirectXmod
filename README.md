@@ -169,6 +169,7 @@ gradlew.bat build
 产物：
 - `build/libs/DirectX11mod-0.1.0.jar`（核心 D3D11 引擎，必须）
 - `perf/build/libs/DirectX11mod-perf-0.1.0.jar`（性能层，可选）
+- `fabric-api-0.161.1+26.2.jar`（Fabric API是必须的）
 
 ### CI（GitHub Actions）
 
