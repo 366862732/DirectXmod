@@ -1082,11 +1082,11 @@ public final class Dx12LodRenderer {
      * 平均 386 面/块 —— 全圈约 319 万面 / 1275 万顶点。上限给到 1400 万顶点，
      * 留出约 10% 余量，避免外圈被预算截断。
      */
-    // 2048 半径 + 4 方块格超块在高峰时有 340 万+ 面（约 1370 万顶点），14M 的
-    // 硬上限只剩不到 30 万顶点余量，偶尔会 BufferOverflow 并整帧跳过 LOD（看到虚空）。
-    // P58：显存（DEFAULT 堆）路径在实机上出现整片蓝色/闪烁，先回到验证过的
-    // CPU 映射 UPLOAD 方案，稳定优先；显存方案等上传 fence 做扎实后再开。
-    private static final int VOXEL_MAX_VERTICES = 20_000_000;
+    // quality=2 现在把 2 方块精度铺满 2048 半径（远景超块也是 2 方块一格），比原来的
+    // 4 方块远景多出约一倍面数，高峰约 450~550 万面 / 1800~2200 万顶点。20M 的旧上限
+    // 会被打满、超预算的外圈被整圈跳过（地平线露天空），所以提到 28M 留足余量。
+    // 三个槽位 × 28M × 32B ≈ 2.7 GB（D3D12 UPLOAD，系统内存），不再走 DEFAULT 堆。
+    private static final int VOXEL_MAX_VERTICES = 28_000_000;
     /**
      * 有新区块建好时，最多每隔这么多帧重拼一次顶点缓冲（相机跨区块时不受此限）。
      * 32 帧在 60FPS 下接近半秒，远景补细节是一跳一跳的；8 帧让补网几乎连续，
@@ -2056,11 +2056,11 @@ public final class Dx12LodRenderer {
         for (int d = nearSuperRadius; d < requestFar; d++) {
             boolean ringComplete = true;
             boolean budgetHit = false;
-            // quality=2（高）时整段 768..2048 都用 4 方块一格，Voxy 在这个距离也还是
-            // 细网格；只有低画质才把最外圈（1664 以外）降到 8 方块。是否用细网格只由
-            // 画质档决定、不看运行中面数，避免边建边切换导致外圈网格反复重建/闪烁。
-            // 真超预算时由下面的 maxFaces 保护逐块丢弃，不会整帧跳过。
-            int shift = d >= 26 && quality < 2 ? 3 : 2;
+            // quality=2（高）时整段 768..2048 都用 2 方块一格，和近圈 512 以外一致，
+            // 远处不再出现 4/8 方块的大格子；低画质仍按 4/8 方块降级以控制面数。
+            // 是否用细网格只由画质档决定、不看运行中面数，避免边建边切换导致外圈
+            // 网格反复重建/闪烁；真超预算时由下面的 maxFaces 保护逐块丢弃。
+            int shift = quality >= 2 ? 1 : (d >= 26 ? 3 : 2);
             for (int dz = -d; dz <= d; dz++) {
                 for (int dx = -d; dx <= d; dx++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
@@ -2298,18 +2298,21 @@ public final class Dx12LodRenderer {
      * <p>离线统计真实存档 720 方块内 529 个区块的面数：shift0 平均 542 面、
      * shift1 228、shift2 118、shift3 63。旧布局平均 195 面/块，最远 8 方块一格，
      * 在 720 方块处一格约 10 像素，截图里就是明显的「大方块台阶」。Voxy 靠屏幕
-     * 空间阈值让高精度层级一直延伸到很远；这里用 quality=2 把 1 方块精度推到
-     * 512、外面只降到 2 方块，面数约 1.97 倍，4070 级别显卡和 14M 顶点上限都能吃下。
+     * 空间阈值让高精度层级一直延伸到很远；这里用 quality=2 把 1 方块精度保持到
+     * 448，448 以外（含 768~2048 的远景超块）统一 2 方块，面数约 1.97 倍，
+     * 4070 级别显卡和 28M 顶点上限都能吃下。
      */
     private static int voxelShiftForRing(int ringRadius, int quality) {
         int full;
         int medium;
         int coarse;
         if (quality >= 2) {
-            // 1 方块精度到 448，2 方块到 640，4 方块到 768；768 以外是远景超级块。
-            // 近处约 2.3M 面，剩余预算留给 768~2048 的 4×4 超块。
+            // 高画质：1 方块精度到 448，448 以外一律 2 方块（远景超块也用 2 方块）。
+            // 之前 640 以外还降到过 4 方块，1000 方块处一格约 3 像素，就是截图里
+            // 那些“大方块”。Voxy 的层级阈值让高精度一直延伸到很远，这里用
+            // quality=2 把 2 方块精度铺满整个 2048 半径，面数约 1.97 倍。
             full = 448;
-            medium = 640;
+            medium = VOXEL_RADIUS_BLOCKS;
             coarse = VOXEL_RADIUS_BLOCKS;
         } else if (quality == 1) {
             full = 448;
@@ -2355,20 +2358,24 @@ public final class Dx12LodRenderer {
         int glassFaces = 0;
         int nearMeshes = 0;
         int farMeshes = 0;
+        int nearFaces = 0;
+        int farFaces = 0;
         for (MeshGpu gpu : this.voxelDrawnGpu) {
             untexturedFaces += gpu.mesh.untexturedFaces();
             glassFaces += gpu.glassFaces;
             // 近圈是按区块（16 宽）建的，远景是 4×4 区块超块（64 宽）。
             if (gpu.aabb.maxX - gpu.aabb.minX <= 16.5) {
                 nearMeshes++;
+                nearFaces += gpu.opaqueFaces + gpu.glassFaces;
             } else {
                 farMeshes++;
+                farFaces += gpu.opaqueFaces + gpu.glassFaces;
             }
         }
-        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 近面={} 远面={} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
             this.voxelDrawnFarOuterRing, this.voxelFaceCount, glassFaces, untexturedFaces,
-            nearMeshes, farMeshes,
+            nearMeshes, farMeshes, nearFaces, farFaces,
             this.voxelCullFailed ? "CPU回退"
                 : (this.voxelCullPipeline != 0L ? "GPU" : "未启用"),
             this.coverageMaskPipeline != 0L ? "开" : "关",
