@@ -1868,12 +1868,18 @@ public final class Dx12LodRenderer {
         // 完全空闲（pending=0）且覆盖还不完整时每 60 秒清一次 missing，让下一轮
         // 重建重新读盘。间隔足够长，不会把建网线程一直压在重复 IO 上。
         long nowNanos = System.nanoTime();
+        // 近圈完整环不足也要重试：以前只看 voxelCoverRadius，远景超块完整时
+        // max(outer*16, far*64) 会显得「覆盖已满」，近处某一块永久缺失就不再重试。
+        int targetOuterRing = Math.max(1, voxelRadius >> 4);
+        boolean retried = false;
         if (voxelRadius > 0 && cache.pendingCount() == 0
             && nowNanos - this.lastVoxelRetryNanos > VOXEL_RETRY_INTERVAL_NS
-            && (this.voxelDrawnOuterRing <= 0
+            && (this.voxelDrawnOuterRing < targetOuterRing
                 || this.voxelCoverRadius < voxelRadius - 16.0f)) {
             this.lastVoxelRetryNanos = nowNanos;
             cache.retryMissing();
+            // 重试后必须真的跑一轮 cache.get()，否则 cleared missing 永远不会被重读。
+            retried = true;
         }
         int completed = cache.completedCount();
         // 环中心吸附到 64 方块网格：相机在同一格内走动时几何不动，高度场的剔除
@@ -1894,12 +1900,12 @@ public final class Dx12LodRenderer {
         // 不再用「完整环」：某一块永久缺失时完整环会卡住，但请求仍要继续。
         boolean wantsMore = this.voxelRequestRing < Math.max(1, voxelRadius >> 4)
             || this.voxelFarRequestRing < Math.max(0, (geomRadius + 63) >> 6);
-        if (!moved && !stale && !wantsMore) {
+        if (!moved && !stale && !wantsMore && !retried) {
             return;
         }
-        // 相机跨区块必须立刻重拼，否则前方会露出一条 16 方块宽的天空缝；
-        // 只是后台又建好几块的话，攒够一批再拼，省掉几十 MB 的重复拷贝。
-        if (!moved && this.voxelBuiltCompleted >= 0
+        // 相机跨区块/定时重试必须立刻重拼；只是后台又建好几块的话，攒够一批再拼，
+        // 省掉几十 MB 的重复拷贝。
+        if (!moved && !retried && this.voxelBuiltCompleted >= 0
             && this.voxelFrames < VOXEL_REBUILD_INTERVAL) {
             return;
         }
@@ -2334,11 +2340,12 @@ public final class Dx12LodRenderer {
         for (MeshGpu gpu : this.voxelDrawnGpu) {
             untexturedFaces += gpu.mesh.untexturedFaces();
         }
-        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 无贴图面={} 剔除={} 缓存[已建={} 缺={} 排队={} 完成={}] 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 无贴图面={} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
             this.voxelDrawnFarOuterRing, this.voxelFaceCount, untexturedFaces,
             this.voxelCullFailed ? "CPU回退"
                 : (this.voxelCullPipeline != 0L ? "GPU" : "未启用"),
+            this.coverageMaskPipeline != 0L ? "开" : "关",
             cache.readyCount(), cache.missingCount(), cache.pendingCount(), cache.completedCount(),
             this.heightfieldBuilds, this.builtKnown, this.builtTotal, this.builtVisibleHoles,
             region.isSpriteUvReady() ? "就绪" : "未就绪", region.storeStats());
