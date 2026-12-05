@@ -662,20 +662,27 @@ public final class Dx12LodRenderer {
      *
      * <p>常量布局（24 个 32 位）：
      * <ul>
-     *   <li>0..15  {@code ViewProj}（和体素绘制完全同一份矩阵）；</li>
-     *   <li>16..18 锚点 x/y/z（顶点是相对锚点的坐标）；</li>
-     *   <li>19     最大命令数（参数缓冲容量）；</li>
-     *   <li>20     区块条目数；</li>
-     *   <li>21     模式：0 = 清计数，1 = 剔除；</li>
-     *   <li>22     最大命令数（同 19，HLSL 里从 uint4 读）；</li>
-     *   <li>23     保留。</li>
+     *   <li>0..15  {@code ViewProj}（和体素绘制完全同一份矩阵，只含旋转和投影，不含平移）；</li>
+     *   <li>16..18 相机世界坐标 x/y/z；</li>
+     *   <li>19     填充位（{@code CameraPos.w}）；</li>
+     *   <li>20     区块条目数（{@code Counts.x}）；</li>
+     *   <li>21     模式：0 = 清计数，1 = 剔除（{@code Counts.y}）；</li>
+     *   <li>22     最大命令数 / 参数缓冲容量（{@code Counts.z}）；</li>
+     *   <li>23     保留（{@code Counts.w}）。</li>
      * </ul>
+     *
+     * <p><b>16..18 必须是相机坐标，不能传体素缓存锚点</b>：条目里的 AABB 是
+     * 世界坐标，而 {@code ViewProj} 只含旋转、不含平移，所以顶点必须先减掉
+     * <b>相机</b>坐标才是相机相对坐标。以前这里传的是缓存锚点（通常在世界原点），
+     * 等价于把相机当成在原点做剔除 —— 玩家一离开原点，凡是
+     * {@code dot(world, forward) <= 0} 的区块（也就是镜头这一侧、包含全部近处
+     * 地形）都会被误判成在相机背后整片剔掉，画面就只剩远处半张地图。
      */
     private static final String VOXEL_CULL_SHADER =
         "cbuffer CullParams : register(b0)\n"
         + "{\n"
         + "    float4x4 ViewProj;\n"
-        + "    float4   CamAnchor;\n"
+        + "    float4   CameraPos;\n"
         + "    uint4    Counts;\n"
         + "};\n"
         + "struct Entry\n"
@@ -701,8 +708,8 @@ public final class Dx12LodRenderer {
         + "    uint i = tid.x;\n"
         + "    if (i >= Counts.x) return;\n"
         + "    Entry e = Entries[i];\n"
-        + "    float3 mn = e.boxMin.xyz - CamAnchor.xyz;\n"
-        + "    float3 mx = e.boxMax.xyz - CamAnchor.xyz;\n"
+        + "    float3 mn = e.boxMin.xyz - CameraPos.xyz;\n"
+        + "    float3 mx = e.boxMax.xyz - CameraPos.xyz;\n"
         + "    // 把 8 个角点都变换到裁剪空间，再取每个分量的 min/max。\n"
         + "    // 透视投影下 AABB 的像是一个凸多面体，极值一定落在角点上，所以\n"
         + "    // 这样得到的包围盒是精确的；不要用「中心 ± 线性 extent」那种近似，\n"
@@ -757,6 +764,8 @@ public final class Dx12LodRenderer {
 
     /** 一条 GPU 剔除条目：AABB(24B) + 不透明/玻璃的顶点基址与索引数(16B) + 8B 对齐。 */
     private static final int VOXEL_CULL_ENTRY_STRIDE = 48;
+    /** GPU 剔除的 AABB 外扩（方块）：抵消世界坐标转 float 的误差，宁多画不误剔。 */
+    private static final double CULL_MARGIN = 2.0;
     /** GPU 剔除根常量个数（见 {@link #VOXEL_CULL_SHADER}）。 */
     private static final int VOXEL_CULL_CONST_COUNT = 24;
     /** DrawIndexed 参数：5 个 uint。 */
@@ -1679,7 +1688,10 @@ public final class Dx12LodRenderer {
         boolean gpuCull = !this.voxelCullFailed && this.voxelCullEntryCount > 0
             && this.voxelCullPipeline != 0L;
         if (gpuCull) {
-            dispatchVoxelCull(ctx, voxelViewProj, voxelCache.anchorX(), voxelCache.anchorZ());
+            // 剔除条目是世界坐标，ViewProj 只含旋转/投影：必须传相机坐标做原点。
+            // 传缓存锚点会让玩家离开原点后整片近景被当成“在相机背后”剔掉。
+            dispatchVoxelCull(ctx, voxelViewProj,
+                (float) camera.pos.x, (float) camera.pos.y, (float) camera.pos.z);
             gpuCull = !this.voxelCullFailed;
         }
 
@@ -2336,16 +2348,28 @@ public final class Dx12LodRenderer {
         LodVoxelCache cache = LodVoxelCache.getInstance();
         LodRegionCache region = LodRegionCache.getInstance();
         int untexturedFaces = 0;
+        int glassFaces = 0;
+        int nearMeshes = 0;
+        int farMeshes = 0;
         for (MeshGpu gpu : this.voxelDrawnGpu) {
             untexturedFaces += gpu.mesh.untexturedFaces();
+            glassFaces += gpu.glassFaces;
+            // 近圈是按区块（16 宽）建的，远景是 4×4 区块超块（64 宽）。
+            if (gpu.aabb.maxX - gpu.aabb.minX <= 16.5) {
+                nearMeshes++;
+            } else {
+                farMeshes++;
+            }
         }
-        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 无贴图面={} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
-            this.voxelDrawnFarOuterRing, this.voxelFaceCount, untexturedFaces,
+            this.voxelDrawnFarOuterRing, this.voxelFaceCount, glassFaces, untexturedFaces,
+            nearMeshes, farMeshes,
             this.voxelCullFailed ? "CPU回退"
                 : (this.voxelCullPipeline != 0L ? "GPU" : "未启用"),
             this.coverageMaskPipeline != 0L ? "开" : "关",
             cache.readyCount(), cache.missingCount(), cache.pendingCount(), cache.completedCount(),
+            cache.anchorX(), cache.anchorZ(),
             this.heightfieldBuilds, this.builtKnown, this.builtTotal, this.builtVisibleHoles,
             region.isSpriteUvReady() ? "就绪" : "未就绪", region.storeStats());
     }
@@ -2665,13 +2689,15 @@ public final class Dx12LodRenderer {
             // meta 从 offset 32 开始。之前把 6 个 float 紧排后直接写 meta，
             // 导致 boxMax 读到 (maxY,maxZ,opaqueOffset)，meta 整体错位，
             // GPU 剔除会把大片区块误杀、并用错误的 baseVertex 画碎片。
-            data.putFloat(offset, (float) box.minX);
+            // 世界坐标很大时 float 会有亚方块级误差，剔除再外扩 2 格：宁可多画，
+            // 也绝不能把边缘仍在画面里的区块误剔掉（一剔就是整块闪洞）。
+            data.putFloat(offset, (float) (box.minX - CULL_MARGIN));
             data.putFloat(offset + 4, (float) box.minY);
-            data.putFloat(offset + 8, (float) box.minZ);
+            data.putFloat(offset + 8, (float) (box.minZ - CULL_MARGIN));
             data.putFloat(offset + 12, 0.0f); // boxMin.w 填充
-            data.putFloat(offset + 16, (float) box.maxX);
+            data.putFloat(offset + 16, (float) (box.maxX + CULL_MARGIN));
             data.putFloat(offset + 20, (float) box.maxY);
-            data.putFloat(offset + 24, (float) box.maxZ);
+            data.putFloat(offset + 24, (float) (box.maxZ + CULL_MARGIN));
             data.putFloat(offset + 28, 0.0f); // boxMax.w 填充
             data.putInt(offset + 32, gpu.opaqueOffset);
             data.putInt(offset + 36, gpu.opaqueFaces * 6);
@@ -2687,7 +2713,8 @@ public final class Dx12LodRenderer {
      * {@code DrawIndexed} 参数压实到连续槽位。写入的计数由后面的
      * {@code ExecuteIndirect} 直接读取。
      */
-    private void dispatchVoxelCull(long ctx, float[] voxelViewProj, int anchorX, int anchorZ) {
+    private void dispatchVoxelCull(long ctx, float[] voxelViewProj,
+                                   float cameraX, float cameraY, float cameraZ) {
         if (this.voxelCullEntryCount <= 0 || this.voxelCullPipeline == 0L) {
             return;
         }
@@ -2695,10 +2722,11 @@ public final class Dx12LodRenderer {
         for (int i = 0; i < 16; i++) {
             c[i] = Float.floatToRawIntBits(voxelViewProj[i]);
         }
-        c[16] = Float.floatToRawIntBits((float) anchorX);
-        c[17] = Float.floatToRawIntBits(0.0f);
-        c[18] = Float.floatToRawIntBits((float) anchorZ);
-        c[19] = this.voxelCullArgsCapacity;
+        // 条目 AABB 是世界坐标，ViewProj 不含平移，所以这里减掉的必须是相机坐标。
+        c[16] = Float.floatToRawIntBits(cameraX);
+        c[17] = Float.floatToRawIntBits(cameraY);
+        c[18] = Float.floatToRawIntBits(cameraZ);
+        c[19] = 0;
         c[20] = this.voxelCullEntryCount;
         c[21] = 0; // 模式 0：清计数
         c[22] = this.voxelCullArgsCapacity;

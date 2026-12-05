@@ -10,6 +10,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * 3D 体素 LOD 的区块网格缓存。
@@ -22,6 +24,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 锚点只在玩家走远 8000 方块时才换一次，所以缓存不会因为正常移动而失效。
  */
 public final class LodVoxelCache {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger("Dx12LodCache");
 
     /**
      * 已建好网格的区块上限。体素铺到 1024 方块约需 16641 块（近处大、远处小，
@@ -37,10 +41,8 @@ public final class LodVoxelCache {
     private static final int WORKERS = 6;
     /** 待建队列上限。 */
     private static final int QUEUE_LIMIT = 16384;
-    /** 顶点坐标锚点对齐粒度（方块）。 */
+    /** 顶点坐标锚点对齐粒度（方块）。相机跨过这个粒度的格子边界才换锚点。 */
     private static final int ANCHOR_SNAP = 16384;
-    /** 相机离锚点超过这个距离就换锚点并重建缓存。 */
-    private static final int ANCHOR_SLACK = 8192;
 
     private record Key(int x, int z, int shift) {
     }
@@ -160,16 +162,26 @@ public final class LodVoxelCache {
      * 因此正常游玩时顶点缓存一直有效。
      */
     public void ensureAnchor(int cameraBlockX, int cameraBlockZ) {
-        int x = this.anchorX;
-        int z = this.anchorZ;
-        if (x != Integer.MIN_VALUE
-            && Math.abs(cameraBlockX - x) < ANCHOR_SLACK
-            && Math.abs(cameraBlockZ - z) < ANCHOR_SLACK) {
+        // 新锚点 = 相机所在的 16384 方块格原点。只要格子没变就绝不能清缓存。
+        //
+        // 以前这里比较的是「相机到锚点的距离 < ANCHOR_SLACK(8192)」。锚点刚吸附到
+        // 格子原点时相机可能已经在格子边缘（离锚点 8000~16384），这个判断会永远
+        // 不成立，于是每一帧都重新吸附到<b>同一个</b>锚点并清空全部网格缓存 ——
+        // 玩家飞回旧区域后近处地形就整片消失。改用「吸附后的格子是否变化」判断，
+        // 只有真正跨过 16384 方块边界时才换锚点。
+        int snapX = Math.floorDiv(cameraBlockX, ANCHOR_SNAP) * ANCHOR_SNAP;
+        int snapZ = Math.floorDiv(cameraBlockZ, ANCHOR_SNAP) * ANCHOR_SNAP;
+        if (this.anchorX == snapX && this.anchorZ == snapZ) {
             return;
         }
         synchronized (this) {
-            this.anchorX = Math.floorDiv(cameraBlockX, ANCHOR_SNAP) * ANCHOR_SNAP;
-            this.anchorZ = Math.floorDiv(cameraBlockZ, ANCHOR_SNAP) * ANCHOR_SNAP;
+            if (this.anchorX == snapX && this.anchorZ == snapZ) {
+                return;
+            }
+            int oldX = this.anchorX;
+            int oldZ = this.anchorZ;
+            this.anchorX = snapX;
+            this.anchorZ = snapZ;
             this.ready.clear();
             this.readyRegions.clear();
             this.missing.clear();
@@ -178,6 +190,10 @@ public final class LodVoxelCache {
             this.pendingRegions.clear();
             this.generation.incrementAndGet();
             this.completed.incrementAndGet();
+            if (oldX != Integer.MIN_VALUE) {
+                LOGGER.info("[lod] 体素锚点切换 ({}, {}) -> ({}, {})，清空网格缓存重新建网",
+                    oldX, oldZ, snapX, snapZ);
+            }
         }
     }
 
