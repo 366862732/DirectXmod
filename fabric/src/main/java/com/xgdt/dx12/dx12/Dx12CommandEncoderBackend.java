@@ -511,7 +511,54 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             x, y, width, height, bufferHandle(destination), offset);
         // 延迟到「下一帧开头、且拷贝所在的列表已经 submit 之后」再执行。
         // 见 {@link #flushDeferredCallbacks()}。
-        this.pendingCallbacks.add(new PendingCallback(this.submitGeneration, callback));
+        if (callback == null) {
+            return;
+        }
+        // D3D12 的 CopyTextureRegion 输出是「自顶向下」的行序（第 0 行 = 屏幕顶部），
+        // 而 MC 的截图代码沿用 GL 习惯会再翻一次 Y（setPixelABGR(..., height-y-1, ...)），
+        // 结果截图上下颠倒。这里在回调前把读回缓冲的行序翻成自底向上，抵消那次翻转。
+        int blockSize = source.getFormat().blockSize();
+        Runnable deferred = () -> {
+            flipReadbackRows(destination, offset, width, height, blockSize);
+            callback.run();
+        };
+        this.pendingCallbacks.add(new PendingCallback(this.submitGeneration, deferred));
+    }
+
+    /**
+     * 把 READBACK buffer 里的图像按行首尾对调（top-down → bottom-up）。
+     *
+     * <p>只在读回回调执行前调用：此时 GPU 拷贝已完成、fence 也已等过，映射是安全的。
+     * 行距是紧凑的 {@code width * blockSize}（native 的 copyTextureToBuffer 就是这么拷的）。
+     */
+    private static void flipReadbackRows(GpuBuffer buffer, long offset,
+                                         int width, int height, int blockSize) {
+        if (width <= 0 || height <= 1 || blockSize <= 0) {
+            return;
+        }
+        long rowBytes = (long) width * blockSize;
+        long total = rowBytes * height;
+        if (rowBytes <= 0 || total <= 0 || total > Integer.MAX_VALUE) {
+            return;
+        }
+        try (GpuBufferSlice.MappedView view = buffer.map(offset, total, true, false)) {
+            ByteBuffer data = view.data();
+            int row = (int) rowBytes;
+            byte[] first = new byte[row];
+            byte[] last = new byte[row];
+            for (int top = 0, bottom = height - 1; top < bottom; top++, bottom--) {
+                data.position(top * row);
+                data.get(first, 0, row);
+                data.position(bottom * row);
+                data.get(last, 0, row);
+                data.position(top * row);
+                data.put(last, 0, row);
+                data.position(bottom * row);
+                data.put(first, 0, row);
+            }
+        } catch (Throwable t) {
+            System.err.println("[dx12-java] screenshot row flip failed: " + t);
+        }
     }
 
     @Override
