@@ -8,6 +8,7 @@ import com.mojang.blaze3d.textures.GpuTexture;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.xgdt.dx12.config.Dx12Config;
 import com.xgdt.dx12.lod.LodRegionCache;
+import com.xgdt.dx12.lod.LodRingQuality;
 import com.xgdt.dx12.lod.LodVoxelCache;
 import com.xgdt.dx12.lod.LodVoxelMesher;
 import java.nio.ByteBuffer;
@@ -1082,19 +1083,22 @@ public final class Dx12LodRenderer {
     /** quality=0 时 shift 2→3 的分界（方块）。4 方块精度到 576，再往外 8 方块精度直到雾终点。 */
     private static final int VOXEL_COARSE_DETAIL_RADIUS = 576;
     /**
-     * 体素顶点缓冲的硬上限（约 448 MB/槽），按「由近到远」填，放不下的远处区块直接跳过。
+     * 体素顶点缓冲的硬上限（约 1.4 GB/槽），按「由近到远」填，放不下的远处区块直接跳过。
      *
      * <p>真实存档离线全量统计（720 方块内 8264 个区块）：
      * shift0 平均 533 面、shift1 226、shift2 117、shift3 64。
      * 旧布局（1 方块到 288、2 到 448、4 到 576、8 到 720）平均 202 面/块；
-     * 新布局按 lod_quality 分档，quality=2 是「1 方块到 512、2 方块到 720」，
-     * 平均 386 面/块 —— 全圈约 319 万面 / 1275 万顶点。上限给到 1400 万顶点，
-     * 留出约 10% 余量，避免外圈被预算截断。
+     * 新布局按 lod_quality 分档，quality=2 是「1 方块到 448、2 方块到 768」，
+     * 平均 386 面/块。远景 2 方块后总峰值约 880 万面 / 3520 万顶点，
+     * 上限给到 4400 万顶点，留出约 20% 余量，避免外圈被预算截断。
      */
     // 海床也进网格后，2 方块远景 + 水下地形让峰值面数升到约 700~800 万面
     // （2800~3200 万顶点）。28M 会打满、外圈被整圈跳过（地平线露天空），提到 34M。
-    // 三个槽位 × 34M × 32B ≈ 3.3 GB（D3D12 UPLOAD，系统内存），不再走 DEFAULT 堆。
-    private static final int VOXEL_MAX_VERTICES = 34_000_000;
+    // 远景超块从 4 方块改回 2 方块（LodRingQuality）后，远景面数约 1.5M → 2.9M，
+    // 总面数峰值约 8.8M（3500 万顶点），34M 又会打满，所以再提到 44M。
+    // 三个槽位 × 44M × 32B ≈ 4.2 GB（D3D12 UPLOAD，系统内存），不再走 DEFAULT 堆；
+    // 存档实测 Java 堆上限 20 GB，够用。
+    private static final int VOXEL_MAX_VERTICES = 44_000_000;
     /**
      * 有新区块建好时，最多每隔这么多帧重拼一次顶点缓冲（相机跨区块时不受此限）。
      * 32 帧在 60FPS 下接近半秒，远景补细节是一跳一跳的；8 帧让补网几乎连续，
@@ -2064,10 +2068,11 @@ public final class Dx12LodRenderer {
         for (int d = nearSuperRadius; d < requestFar; d++) {
             boolean ringComplete = true;
             boolean budgetHit = false;
-            // quality=2（高）：768~1600 用 2 方块，1600~2048 用 4 方块。海床也进了网格
-            // 后 2 方块铺满 2048 会吃光面数预算，外圈退回 4 方块（1600 处一格约 1.5 像素，
-            // 基本看不出）以换回完整覆盖；低画质仍按 4/8 方块降级。
-            int shift = quality >= 2 ? (d >= 25 ? 3 : 2) : (d >= 26 ? 3 : 2);
+            // 远景超块精度策略见 LodRingQuality.superShift：高画质 768~1600 用
+            // 2 方块、1600 外用 4 方块。这里以前误写成 shift2/3（=4/8 方块），
+            // 远景山体和树林被量化成一堆 4~8 方块宽的「平板台阶」——从高处看
+            // 就是严重的几何混叠/锯齿。
+            int shift = LodRingQuality.superShift(d, quality);
             for (int dz = -d; dz <= d; dz++) {
                 for (int dx = -d; dx <= d; dx++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
@@ -2306,8 +2311,8 @@ public final class Dx12LodRenderer {
      * shift1 228、shift2 118、shift3 63。旧布局平均 195 面/块，最远 8 方块一格，
      * 在 720 方块处一格约 10 像素，截图里就是明显的「大方块台阶」。Voxy 靠屏幕
      * 空间阈值让高精度层级一直延伸到很远；这里用 quality=2 把 1 方块精度保持到
-     * 448，448 以外（含 768~2048 的远景超块）统一 2 方块，面数约 1.97 倍，
-     * 4070 级别显卡和 28M 顶点上限都能吃下。
+     * 448，448 以外（含 768~1600 的远景超块）统一 2 方块，1600 外 4 方块，
+     * 面数约 1.97 倍，4070 级别显卡和 34M 顶点上限都能吃下。
      */
     private static int voxelShiftForRing(int ringRadius, int quality) {
         int full;
