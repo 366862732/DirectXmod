@@ -337,6 +337,15 @@ public final class LodVoxelMesher {
                             minTop = Math.min(minTop, t);
                         }
                     }
+                    // 只有「正上方也是实心格」的格子才真的埋在地下，才能剪。
+                    // 树/路灯/桥面/薄屋顶下面的地面虽然低于 ownTop，但正上方是
+                    // 空气，从上方或侧面看得见；以前只看四邻高度就把它剪掉，
+                    // 结果是地面顶面整片消失、直接透到天空（截图里楼与楼之间、
+                    // 高架旁边那种“虚空洞”）。
+                    if (cy + 1 >= cellsY
+                        || grid[cellIndex(cx, cy + 1, cz, gridW)] == -1L) {
+                        continue;
+                    }
                     if (minTop != Integer.MAX_VALUE && cy < minTop - PRUNE_DEPTH) {
                         pruned[idx] = true;
                     }

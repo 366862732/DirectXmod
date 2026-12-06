@@ -237,6 +237,27 @@ class LodVoxelMesherTest {
     }
 
     @Test
+    void sunkenFloorUnderThinObjectIsNotPruned() {
+        // 城市里常见：一块比四周低的地面（街道/天井/高架旁），中心柱子上方还有
+        // 树/路灯/桥面。旧剪枝只看「四邻最高点高出 16 格」，会把这块地面的顶面
+        // 整片剪掉，从高处看就是一块透到天空的虚空洞。正上方是空气的格子不能被剪。
+        Builder builder = new Builder();
+        // 只在正中心放一块低处地面，避免四周地面的顶面干扰断言。
+        builder.put(2, 63, 2, 0x808080);
+        // 四邻各立一根 80 格高的柱子，让 minTop = 80，满足「高出 16 格」的旧条件。
+        builder.put(1, 80, 2, 0x808080);
+        builder.put(3, 80, 2, 0x808080);
+        builder.put(2, 80, 1, 0x808080);
+        builder.put(2, 80, 3, 0x808080);
+        // 中心地面上方 90 格还有一根细柱（树/路灯），把 ownTop 抬到 90。
+        builder.put(2, 90, 2, 0x808080);
+
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertTrue(facesOnPlane(mesh, 64.0f) >= 1,
+            "低处地面正上方是空气，顶面不能被剪掉，否则会透到天空");
+    }
+
+    @Test
     void waterSurfaceRendersOverMeshedSeabed() {
         int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
         Builder builder = new Builder();
