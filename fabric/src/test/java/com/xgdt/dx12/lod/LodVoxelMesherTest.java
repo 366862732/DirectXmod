@@ -253,19 +253,20 @@ class LodVoxelMesherTest {
 
     @Test
     void waterSurfaceIsEmittedUnderOverhang() {
-        // 看台/码头/桥这种悬空结构：最高实心方块在 y=80，水面在 y=64。
-        // 旧实现扫到第一块实心（结构）就停，水面永远找不到，结构下方直接透出天空。
+        // 看台/码头/桥这种悬空结构：最高实心方块在 y=100，水面在 y=64（间隔 36 格，
+        // 超过旧的 16 格扫描深度）。旧实现扫到第一块实心后 16 格就停，水面永远
+        // 找不到，结构下方直接透出天空，看起来像一块虚空洞。
         int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
         Builder builder = new Builder();
         for (int z = 0; z < 4; z++) {
             for (int x = 0; x < 4; x++) {
-                builder.put(x, 80, z, 0x808080); // 悬空结构
-                builder.put(x, 64, z, water);    // 结构下方的水
-                builder.put(x, 63, z, 0x808080); // 海床
+                builder.put(x, 100, z, 0x808080); // 悬空结构
+                builder.put(x, 64, z, water);     // 结构下方的水
+                builder.put(x, 63, z, 0x808080);  // 海床
             }
         }
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
-        assertTrue(mesh.opaqueFaces() >= 1, "结构与海床都要进网格");
+        assertTrue(mesh.opaqueFaces() >= 1, "结构要进网格");
         assertTrue(mesh.glassFaces() >= 1, "悬空结构下方必须补出水面，否则能直接看到天空");
         assertTrue(facesOnPlane(mesh, 65.0f) >= 1, "水面应画在水方块顶面 y=65");
     }

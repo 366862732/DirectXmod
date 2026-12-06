@@ -182,6 +182,9 @@ public final class LodVoxelMesher {
         // 了找地下含水层一直扫到世界底部。水在 y=62（海平面 63）时要能扫到，
         // 所以下界是 seaLevel-2；海平面以上的池塘/河流在扫到第一块实心前就会命中。
         int waterFloorY = cache == null ? minY : cache.waterSurfaceFloorY();
+        // 悬空结构（看台/立交/桥）可能离水面几十格。往下找水最多看这么多格，
+        // 覆盖真实结构的同时避免高建筑列一路扫到 y=61（城市地图里会明显拖慢建网）。
+        final int maxOverhangScan = 96;
         for (int cz = 0; cz < cells; cz++) {
             for (int cx = 0; cx < cells; cx++) {
                 int best = Integer.MIN_VALUE;
@@ -228,8 +231,9 @@ public final class LodVoxelMesher {
                                     if (y < solidY - waterScanDepth) {
                                         break;
                                     }
-                                } else if (y <= waterFloorY) {
-                                    // 实心上方没有水面，扫到海平面以下也没有了：陆地列。
+                                } else if (y <= waterFloorY || y < solidY - maxOverhangScan) {
+                                    // 实心上方没有水面，且已经越过海平面/最大悬空搜索深度：
+                                    // 这是陆地列，再往下只有地下含水层，停。
                                     break;
                                 }
                             }
