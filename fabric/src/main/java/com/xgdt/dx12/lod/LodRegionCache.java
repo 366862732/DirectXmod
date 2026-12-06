@@ -339,6 +339,8 @@ public final class LodRegionCache {
     private volatile int minY;
     private volatile int height;
     private volatile int bits;
+    /** 当前维度海平面。mesher 用它限定「水面」搜索的下界，避免扫穿整个地下。 */
+    private volatile int seaLevel = 63;
 
     private static final Logger LOGGER = LoggerFactory.getLogger("Dx12LodCache");
     /** region 文件 (size, mtime) 的短期缓存，避免每个区块都 stat 一次。 */
@@ -378,6 +380,17 @@ public final class LodRegionCache {
     }
 
     /**
+     * 水面搜索下界（世界 y）。
+     *
+     * <p>海平面在 MC 里是 63，海面水方块最高在 62，所以下界取 {@code seaLevel - 2}。
+     * mesher 只在这个高度以上认水面：悬空结构下方的海水能扫到，地下含水层不会
+     * 被误当成水面铺出来。海平面以上的池塘/河流在扫到实心前就会命中。
+     */
+    public int waterSurfaceFloorY() {
+        return this.seaLevel - 2;
+    }
+
+    /**
      * 每帧调用一次，绑定当前世界与维度。仅比较路径，不做 IO。
      */
     public void prepare(ClientLevel level) {
@@ -410,6 +423,7 @@ public final class LodRegionCache {
         this.minY = level.getMinY();
         this.height = level.getHeight();
         this.bits = Mth.ceillog2(level.getHeight() + 1);
+        this.seaLevel = level.getSeaLevel();
         this.columns.clear();
         this.decodedVoxels.clear();
         this.liveVoxels.clear();

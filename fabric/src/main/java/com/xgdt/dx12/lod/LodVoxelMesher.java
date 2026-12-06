@@ -166,14 +166,22 @@ public final class LodVoxelMesher {
         // 就在它上方），四个侧面必然被邻居遮住，顶/底面也埋在地表之下，直接跳过。
         int[] cellTops = new int[cells * cells];
         Arrays.fill(cellTops, Integer.MIN_VALUE);
-        // 水面：每列最高水方块的世界 y / 颜色（不含空气）。水不进 grid，单独成层。
+        // 水面：每列「最高的一层水面」的世界 y / 颜色（不含空气）。水不进 grid，单独成层。
         int[] waterTopY = new int[cells * cells];
         int[] waterRgb = new int[cells * cells];
         Arrays.fill(waterTopY, Integer.MIN_VALUE);
         // 水下方块要往下扫：海床在几格~几十格水下面。找到第一块“非水实心”（地表/海床）
-        // 后只再往下看 WATER_SCAN_DEPTH 格就够——码头/桥下的水通常就在这个范围内，
-        // 再深的就是地下含水层，不需要发水面。
+        // 后只再往下看 WATER_SCAN_DEPTH 格就够——再深的就是地下含水层，不需要发水面。
         final int waterScanDepth = 16;
+        // 水面只认「正上方是空气」的水方块：
+        //   - 码头/桥/看台这种悬空结构会先扫到结构本身，水在结构下方很深的位置，
+        //     不能像以前那样扫到第一块实心就停（否则水面永远找不到，结构下方
+        //     会直接透出天空）；
+        //   - 地下含水层上方是实心方块，不会被误当成水面，避免在洞里铺水。
+        // 水面搜索下界取海平面附近（cache 提供），既不漏掉水下的海面，也不会为
+        // 了找地下含水层一直扫到世界底部。水在 y=62（海平面 63）时要能扫到，
+        // 所以下界是 seaLevel-2；海平面以上的池塘/河流在扫到第一块实心前就会命中。
+        int waterFloorY = cache == null ? minY : cache.waterSurfaceFloorY();
         for (int cz = 0; cz < cells; cz++) {
             for (int cx = 0; cx < cells; cx++) {
                 int best = Integer.MIN_VALUE;
@@ -185,26 +193,45 @@ public final class LodVoxelMesher {
                         int z = cz * size + sz;
                         boolean haveSolid = false;
                         int solidY = Integer.MIN_VALUE;
+                        boolean haveWater = false;
+                        // 从 topY 往上（更低的 y）扫：prevAir 表示刚扫过的上方格是否空气。
+                        boolean prevAir = true;
                         for (int y = chunk.topY(); y >= minY; y--) {
                             int rgb = chunk.color(x, y, z);
-                            if (rgb == -1) {
-                                if (haveSolid && y < solidY - waterScanDepth) {
-                                    break;
-                                }
-                                continue;
-                            }
-                            if (LodRegionCache.isWater(rgb)) {
-                                if (y > topWaterY) {
-                                    topWaterY = y;
-                                    topWaterRgb = rgb;
+                            boolean air = rgb == -1;
+                            if (air) {
+                                // 空气：继续找下方的水和第一块实心。
+                            } else if (LodRegionCache.isWater(rgb)) {
+                                // 只有正上方是空气的水才是「水面」；水下的水格不算。
+                                if (!haveWater && prevAir && y >= waterFloorY) {
+                                    haveWater = true;
+                                    if (y > topWaterY) {
+                                        topWaterY = y;
+                                        topWaterRgb = rgb;
+                                    }
+                                    // 上面已经找到悬空结构（haveSolid），水面就是这层，
+                                    // 不必再往下找海床——本列的代表方块还是结构本身。
+                                    if (haveSolid) {
+                                        break;
+                                    }
                                 }
                             } else if (!haveSolid) {
                                 haveSolid = true;
                                 solidY = y;
                                 best = Math.max(best, (y - minY) >> shift);
                             }
-                            if (haveSolid && y < solidY - waterScanDepth) {
-                                break;
+                            prevAir = air;
+                            if (haveSolid) {
+                                if (haveWater) {
+                                    // 先水后实心 = 海床：和旧版一样再往下看一小段
+                                    // （保证四邻 cellTops 的剪枝判断仍然有海床高度）。
+                                    if (y < solidY - waterScanDepth) {
+                                        break;
+                                    }
+                                } else if (y <= waterFloorY) {
+                                    // 实心上方没有水面，扫到海平面以下也没有了：陆地列。
+                                    break;
+                                }
                             }
                         }
                     }

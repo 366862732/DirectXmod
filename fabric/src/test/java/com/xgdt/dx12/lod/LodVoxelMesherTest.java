@@ -58,13 +58,14 @@ class LodVoxelMesherTest {
             String[] paletteNames = new String[paletteSize];
             palette[0] = -1;
             paletteNames[0] = null;
-            int idx = 1;
+            // 必须写回到 unique 里分配的同一个下标：HashMap 的迭代顺序和分配顺序
+            // 不一定一致，按顺序再填一遍会把不同方块的颜色/名字错位。
             for (Map.Entry<String, Integer> entry : unique.entrySet()) {
+                int idx = entry.getValue();
                 int rgb = Integer.parseInt(entry.getKey().split("\0")[0]);
                 String name = entry.getKey().split("\0")[1];
                 palette[idx] = rgb;
                 paletteNames[idx] = name;
-                idx++;
             }
             for (int key : this.cells.keySet()) {
                 int rgb = this.cells.get(key);
@@ -248,6 +249,42 @@ class LodVoxelMesherTest {
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
         assertTrue(mesh.opaqueFaces() >= 1, "海床必须进网格，否则半透明水面会透到天空");
         assertTrue(mesh.faces() > mesh.opaqueFaces(), "水面应单独走透明段");
+    }
+
+    @Test
+    void waterSurfaceIsEmittedUnderOverhang() {
+        // 看台/码头/桥这种悬空结构：最高实心方块在 y=80，水面在 y=64。
+        // 旧实现扫到第一块实心（结构）就停，水面永远找不到，结构下方直接透出天空。
+        int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
+        Builder builder = new Builder();
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                builder.put(x, 80, z, 0x808080); // 悬空结构
+                builder.put(x, 64, z, water);    // 结构下方的水
+                builder.put(x, 63, z, 0x808080); // 海床
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertTrue(mesh.opaqueFaces() >= 1, "结构与海床都要进网格");
+        assertTrue(mesh.glassFaces() >= 1, "悬空结构下方必须补出水面，否则能直接看到天空");
+        assertTrue(facesOnPlane(mesh, 65.0f) >= 1, "水面应画在水方块顶面 y=65");
+    }
+
+    @Test
+    void undergroundWaterIsNotEmittedAsSurface() {
+        // 地下含水层上方是实心方块，不能当成水面在洞里铺一层蓝面。
+        int water = LodRegionCache.FLAG_WATER | 0x3F76E4;
+        Builder builder = new Builder();
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                builder.put(x, 70, z, 0x808080); // 地表
+                builder.put(x, 65, z, 0x808080); // 含水层上方的实心顶
+                builder.put(x, 64, z, water);    // 被石头包住的水
+                builder.put(x, 63, z, 0x808080);
+            }
+        }
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
+        assertEquals(0, mesh.glassFaces(), "地下含水层不应被当成水面发出来");
     }
 
     @Test
