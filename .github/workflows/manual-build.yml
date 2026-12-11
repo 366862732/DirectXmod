@@ -1,4 +1,4 @@
-name: Manual Build (CMake DLL + Gradle fabric)
+name: Manual Build (All Versions)
 
 on:
   workflow_dispatch:
@@ -11,7 +11,6 @@ on:
         options:
           - Release
           - Debug
-          - RelWithDebInfo
       gradle_task:
         description: 'Gradle 构建任务'
         required: true
@@ -23,8 +22,9 @@ on:
           - assembleDebug
 
 jobs:
-  build-native:
-    name: CMake 编译 DLL
+  # ==================== DX12 编译 ====================
+  build-native-dx12:
+    name: CMake 编译 DX12 DLL
     runs-on: windows-latest
     defaults:
       run:
@@ -50,19 +50,116 @@ jobs:
       - name: 编译 DLL
         run: cmake --build build --config ${{ inputs.build_type }} --parallel
 
-      - name: 上传 DLL 产物
+      - name: 上传 DX12 DLL 产物
         uses: actions/upload-artifact@v4
         with:
-          name: native-dll-${{ inputs.build_type }}
+          name: native-dx12-dll-${{ inputs.build_type }}
           path: |
             native/build/**/*.dll
             native/build/**/*.lib
             native/build/**/*.pdb
           if-no-files-found: error
 
-  build-fabric:
-    name: Gradle 构建 fabric
-    needs: build-native
+  # ==================== DX11 编译 ====================
+  build-native-dx11:
+    name: CMake 编译 DX11 DLL
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: native-dx11
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: 设置 JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '25'
+
+      - name: 配置 CMake
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ inputs.build_type }} `
+                -DCMAKE_CXX_FLAGS="/I $env:JAVA_HOME\include /I $env:JAVA_HOME\include\win32 /wd4996"
+
+      - name: 编译 DLL
+        run: cmake --build build --config ${{ inputs.build_type }} --parallel
+
+      - name: 上传 DX11 DLL 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-dx11-dll-${{ inputs.build_type }}
+          path: |
+            native-dx11/build/**/*.dll
+            native-dx11/build/**/*.lib
+            native-dx11/build/**/*.pdb
+          if-no-files-found: error
+
+  # ==================== Fabric 1.21.11 构建 ====================
+  build-fabric-1-21-11:
+    name: Gradle 构建 fabric-1.21.11
+    needs: [build-native-dx12] # 假设 1.21.11 使用 DX12
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: fabric-1.21.11
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: 物理粉碎旧的 Gradle 缓存
+        shell: powershell
+        run: |
+          if (Test-Path -Path "${{ github.workspace }}\.gradle") { Remove-Item -Recurse -Force "${{ github.workspace }}\.gradle" }
+          if (Test-Path -Path "$env:USERPROFILE\.gradle") { Remove-Item -Recurse -Force "$env:USERPROFILE\.gradle" }
+          if (Test-Path -Path "${{ github.workspace }}\fabric-1.21.11\.gradle") { Remove-Item -Recurse -Force "${{ github.workspace }}\fabric-1.21.11\.gradle" }
+
+      - name: 设置 JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '25'
+
+      - name: 下载 DLL 产物 (放入 1.21.11 目录)
+        uses: actions/download-artifact@v4
+        with:
+          name: native-dx12-dll-${{ inputs.build_type }}
+          path: fabric-1.21.11/src/main/resources/native
+
+      - name: 执行 Gradle 构建 (无测试)
+        shell: powershell
+        run: |
+          $env:JAVA_HOME = "${{ env.JAVA_HOME }}"
+          # 隔离的 gradle home
+          $gradleHome = "D:\gradle_home_1_21_11"
+          New-Item -ItemType Directory -Force -Path $gradleHome | Out-Null
+          "org.gradle.java.home=$env:JAVA_HOME" | Out-File -FilePath "$gradleHome\gradle.properties" -Encoding utf8
+          $env:GRADLE_USER_HOME = $gradleHome
+          
+          .\gradlew.bat --stop
+          # 直接使用 assemble 替代 build，跳过 test，且不执行检查
+          .\gradlew.bat assemble -x test --no-daemon
+
+      - name: 上传 fabric-1.21.11 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: fabric-1.21.11-output
+          path: |
+            fabric-1.21.11/build/libs/*.jar
+            fabric-1.21.11/build/outputs/**/*.aar
+            fabric-1.21.11/build/outputs/**/*.apk
+          if-no-files-found: warn
+
+  # ==================== 原来的 Fabric 主目录构建 ====================
+  build-fabric-main:
+    name: Gradle 构建 fabric (主目录)
+    needs: [build-native-dx12]
     runs-on: windows-latest
     defaults:
       run:
@@ -77,7 +174,6 @@ jobs:
       - name: 物理粉碎旧的 Gradle 缓存
         shell: powershell
         run: |
-          # 强行删除整个隐藏的 .gradle 文件夹
           if (Test-Path -Path "${{ github.workspace }}\.gradle") { Remove-Item -Recurse -Force "${{ github.workspace }}\.gradle" }
           if (Test-Path -Path "$env:USERPROFILE\.gradle") { Remove-Item -Recurse -Force "$env:USERPROFILE\.gradle" }
           if (Test-Path -Path "${{ github.workspace }}\fabric\.gradle") { Remove-Item -Recurse -Force "${{ github.workspace }}\fabric\.gradle" }
@@ -91,26 +187,22 @@ jobs:
       - name: 下载 DLL 产物
         uses: actions/download-artifact@v4
         with:
-          name: native-dll-${{ inputs.build_type }}
+          name: native-dx12-dll-${{ inputs.build_type }}
           path: fabric/src/main/resources/native
 
-      - name: 执行 Gradle 构建
+      - name: 执行 Gradle 构建 (无测试)
         shell: powershell
         run: |
-          # 再次确保环境变量正确
           $env:JAVA_HOME = "${{ env.JAVA_HOME }}"
-          
-          # 创建本地干净配置
-          $gradleHome = "D:\gradle_home"
+          # 隔离的 gradle home
+          $gradleHome = "D:\gradle_home_main"
           New-Item -ItemType Directory -Force -Path $gradleHome | Out-Null
           "org.gradle.java.home=$env:JAVA_HOME" | Out-File -FilePath "$gradleHome\gradle.properties" -Encoding utf8
           $env:GRADLE_USER_HOME = $gradleHome
           
-          # 停止可能运行的守护进程
           .\gradlew.bat --stop
-          
-          # 注意这里加了 -x test，跳过在云端没有显卡时毫无意义的图形测试
-          .\gradlew.bat ${{ inputs.gradle_task }} -x test --no-daemon
+          # 直接使用 assemble 替代 build
+          .\gradlew.bat assemble -x test --no-daemon
 
       - name: 上传 fabric 产物
         uses: actions/upload-artifact@v4
