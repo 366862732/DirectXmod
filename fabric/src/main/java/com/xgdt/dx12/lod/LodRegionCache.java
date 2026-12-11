@@ -309,13 +309,22 @@ public final class LodRegionCache {
         });
 
     /**
-     * 当前客户端已加载区块的实时体素快照（只覆盖原版视距内的内圈）。
+     * 当前客户端已加载区块的实时体素快照（只覆盖原版方阵最外一圈的接缝重叠带）。
      *
-     * <p>存档 region 文件对“刚放/刚拆的方块”是滞后的，内圈 LOD 如果只读存档，
-     * 就会在玩家正在编辑的地方留下整块空洞。这里由渲染线程按区块从
+     * <p>存档 region 文件对“刚放/刚拆的方块”是滞后的，边界重叠带如果只读存档，
+     * 玩家在视距边缘编辑时可能留下整块空洞。这里由渲染线程按区块从
      * {@link LevelChunk} 直接抽 16×16×height 的方块，建网线程优先用它。
+     *
+     * <p>每块约 200KB，因此和 {@link #decodedVoxels} 一样限制为最近 512 块，
+     * 防止长距离移动后无限增长（旧实现是无上限的 {@code ConcurrentHashMap}）。
      */
-    private final Map<Long, VoxelChunk> liveVoxels = new ConcurrentHashMap<>();
+    private final Map<Long, VoxelChunk> liveVoxels = Collections.synchronizedMap(
+        new LinkedHashMap<Long, VoxelChunk>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, VoxelChunk> eldest) {
+                return size() > 512;
+            }
+        });
 
     /**
      * 已确认没有高度数据的区块（region 文件不存在 / 区块未生成）→ 登记时刻（纳秒）。

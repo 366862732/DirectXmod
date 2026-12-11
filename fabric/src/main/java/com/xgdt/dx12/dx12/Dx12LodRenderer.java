@@ -7,6 +7,7 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.textures.GpuTexture;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.xgdt.dx12.config.Dx12Config;
+import com.xgdt.dx12.lod.LodInnerCoverage;
 import com.xgdt.dx12.lod.LodRegionCache;
 import com.xgdt.dx12.lod.LodRingQuality;
 import com.xgdt.dx12.lod.LodVoxelCache;
@@ -1828,14 +1829,19 @@ public final class Dx12LodRenderer {
      */
     private void refreshLiveInnerChunks(ClientLevel level, int cameraChunkX, int cameraChunkZ,
                                         int renderDistance) {
-        int side = renderDistance * 2 + 1;
-        int total = side * side;
+        if (renderDistance <= 0) {
+            return;
+        }
+        // 内圈体素已经不再建网（见 LodInnerCoverage），实时快照只用于原版方阵
+        // 最外一圈的接缝重叠带。以前这里每帧遍历整张 (2rd+1)² 方阵并调用
+        // getChunk 4000+ 次，其中 97% 是内部区块，纯属白费 CPU。
+        int perimeter = 8 * renderDistance;
         LodRegionCache cache = LodRegionCache.getInstance();
         long now = System.nanoTime();
-        for (int n = 0; n < total; n++) {
-            int index = (this.liveInnerCursor + n) % total;
-            int dx = index % side - renderDistance;
-            int dz = index / side - renderDistance;
+        for (int n = 0; n < perimeter; n++) {
+            int index = (this.liveInnerCursor + n) % perimeter;
+            int dx = ringDx(index, renderDistance);
+            int dz = ringDz(index, renderDistance);
             int chunkX = cameraChunkX + dx;
             int chunkZ = cameraChunkZ + dz;
             LevelChunk chunk = level.getChunkSource()
@@ -1847,20 +1853,45 @@ public final class Dx12LodRenderer {
             boolean hasLive = cache.liveVoxel(chunkX, chunkZ) != null;
             Long last = this.liveInnerBuildNanos.get(key);
             boolean stale = last == null || now - last > 500_000_000L;
-            // 只有相机自己所在的区块需要跟着“正在编辑”实时刷新；周围区块只在
-            // 还没有快照时建一次。否则玩家在创造模式里一直有未保存区块，会每帧
-            // 都重建一块实时体素（1~2ms），帧数会被白白吃掉。
-            boolean cameraChunk = dx == 0 && dz == 0;
-            if (hasLive && !(cameraChunk && chunk.isUnsaved() && stale)) {
+            // 已建过快照的区块不再重复抽取；只有区块仍未保存且快照过期时才刷新，
+            // 这样在边界放/拆方块能反映到 LOD 重叠带，又不会每帧重建。
+            if (hasLive && !(chunk.isUnsaved() && stale)) {
                 continue;
             }
             cache.putLive(chunkX, chunkZ, cache.buildLiveVoxel(chunk));
             this.liveInnerBuildNanos.put(key, now);
-            this.liveInnerCursor = (index + 1) % total;
+            this.liveInnerCursor = (index + 1) % perimeter;
             return; // 每帧最多建一块
         }
         // 没有需要重建的块：推进游标，下一帧从下一块开始扫描
-        this.liveInnerCursor = (this.liveInnerCursor + 1) % total;
+        this.liveInnerCursor = (this.liveInnerCursor + 1) % perimeter;
+    }
+
+    /**
+     * 边界环（Chebyshev 距离恰为 {@code rd}）上第 {@code index} 个格子的 x 偏移。
+     * 四条边各 {@code 2*rd} 个格子，角点只属于一条边，不会重复。
+     */
+    private static int ringDx(int index, int rd) {
+        int edge = index / (2 * rd);
+        int t = index % (2 * rd);
+        return switch (edge) {
+            case 0 -> -rd + t;
+            case 1 -> rd;
+            case 2 -> rd - t;
+            default -> -rd;
+        };
+    }
+
+    /** 同 {@link #ringDx}，返回 z 偏移。 */
+    private static int ringDz(int index, int rd) {
+        int edge = index / (2 * rd);
+        int t = index % (2 * rd);
+        return switch (edge) {
+            case 0 -> -rd;
+            case 1 -> -rd + t;
+            case 2 -> rd;
+            default -> rd - t;
+        };
     }
 
     /**
@@ -1991,15 +2022,21 @@ public final class Dx12LodRenderer {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
                         continue;
                     }
-                    // 原版视距圈内也照建体素网格，作为「原版区块被垂直裁剪」时的
-                    // 兜底。重叠像素由原版覆盖遮罩逐像素丢弃，原版永远赢；原版在
-                    // 高空/俯视时整片消失时，这里就是真实方块地形，而不是虚空。
-                    // 内圈区块常常还没写进 region 文件，读不到时只跳过这一块，
+                    // 内圈（原版方阵内部）不再建体素：原版在任何高度都由自己完整绘制，
+                    // 体素只会被覆盖遮罩丢弃。只有方阵最外一圈保留为接缝重叠带。
+                    // 圈外区块常常还没写进 region 文件，读不到时只跳过这一块，
                     // 不影响本环其它区块继续绘制。
                     int worldChunkX = camChunkX + dx;
                     int worldChunkZ = camChunkZ + dz;
                     boolean innerChunk = Math.max(Math.abs(worldChunkX - cameraChunkX),
                         Math.abs(worldChunkZ - cameraChunkZ)) <= renderDistance;
+                    // 原版方阵内部由原版完整绘制（任意高度，见 SectionOcclusionGraphVerticalMixin），
+                    // 体素只会被覆盖遮罩逐像素丢弃，却仍占建网、上传和顶点预算。跳过内部，
+                    // 只保留最外一圈作为接缝重叠带：省掉一半以上近景面数，把预算让给远景。
+                    if (LodInnerCoverage.insideVanillaCore(worldChunkX, worldChunkZ,
+                        cameraChunkX, cameraChunkZ, renderDistance)) {
+                        continue;
+                    }
                     // 按 lod_quality 选择远景精度：
                     //   quality=0：1 方块到 288、2 到 448、4 到 576、8 到 720（旧行为）
                     //   quality=1：1 方块到 448、2 到 576、4 到 720
