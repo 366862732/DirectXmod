@@ -1,6 +1,8 @@
 package com.xgdt.dx12.dx12;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -55,6 +57,16 @@ class LodMipAtlasTest {
             out.add(new int[w * h]);
         }
         return out;
+    }
+
+    @Test
+    void sourceAtlasWithOnlyThreeMipsNeedsCustomChain() {
+        // 原版 1024x1024 图集常见是 3 级（1024/512/256）；16px sprite 在 256
+        // 图集里还有 4×4 texel，远景一像素仍会随机跳 texel，必须自建 5 级。
+        assertTrue(LodMipAtlas.needsCustomChain(1));
+        assertTrue(LodMipAtlas.needsCustomChain(3));
+        assertFalse(LodMipAtlas.needsCustomChain(5));
+        assertFalse(LodMipAtlas.needsCustomChain(6));
     }
 
     @Test

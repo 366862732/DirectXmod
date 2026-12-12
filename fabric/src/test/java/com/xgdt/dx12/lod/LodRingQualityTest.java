@@ -15,8 +15,8 @@ class LodRingQualityTest {
 
     @Test
     void highQualityKeepsTwoBlocksThrough1600() {
-        // 768~1600（环 12~24）：2 方块，和 448~768 的近圈一致。
-        for (int ring = 12; ring <= 24; ring++) {
+        // 512~1600（环 8~24）：2 方块，和 320~512 的近圈一致。
+        for (int ring = 8; ring <= 24; ring++) {
             assertEquals(1, LodRingQuality.superShift(ring, 2),
                 "环 " + ring + "（" + (ring * 64) + " 方块）应为 2 方块精度");
         }

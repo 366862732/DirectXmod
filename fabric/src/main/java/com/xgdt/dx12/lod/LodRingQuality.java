@@ -21,8 +21,8 @@ public final class LodRingQuality {
     /**
      * 远景超块环 {@code d} 的 {@code shift}。
      *
-     * <p>高画质（{@code quality >= 2}）：{@code 768~1600}（环 12~24）用 2 方块，
-     * 保证远景和 {@code 448~768} 的近圈（同为 shift1）一致；{@code 1600} 以外
+     * <p>高画质（{@code quality >= 2}）：{@code 512~1600}（环 8~24）用 2 方块，
+     * 保证远景和 {@code 320~512} 的近圈（同为 shift1）一致；{@code 1600} 以外
      * （环 25+）退回 4 方块，给海床/建筑留面数预算。
      *
      * <p>低画质：{@code 1664} 以内 4 方块，之外 8 方块。

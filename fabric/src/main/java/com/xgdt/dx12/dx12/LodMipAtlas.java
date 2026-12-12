@@ -21,11 +21,12 @@ import org.slf4j.LoggerFactory;
 /**
  * 给体素 LOD 用的方块图集 mip 链。
  *
- * <p>为什么需要单独再造一份：原版图集在当前配置下只有 mip0（日志
- * {@code 体素图集 SRV 已绑定：1024x1024 mips=1}）。LOD 远景一格只有一两个像素，
- * 一像素要覆盖几十个 texel，却只能采样 mip0 的某一个 texel —— 结果就是整片远景
- * 变成随机噪点，相机一动就「疯狂闪烁」。之前像素着色器手写的 4 抽平均只能覆盖
- * 很小的缩小倍率，而且会跨 sprite 取到相邻方块的随机颜色（彩虹噪点）。
+ * <p>为什么需要单独再造一份：原版图集只有 3 级 mip（日志
+ * {@code 体素图集 SRV 已绑定：1024x1024 mips=3}）。16px 方块贴图的最低级
+ * （256x256 图集）仍占 4×4 texel，而 LOD 远景一格常常不到 1 个像素；硬件只能在
+ * 这 4×4 里随机挑一个 texel，相机一动整片远景就「闪烁」。只有自建 mip0..4
+ * （16px 正好收敛成 1 texel）才能得到稳定的平均色。之前像素着色器手写的 4 抽
+ * 平均只能覆盖很小的缩小倍率，而且会跨 sprite 取到相邻方块的随机颜色（彩虹噪点）。
  *
  * <p>做法：
  * <ol>
@@ -53,17 +54,32 @@ final class LodMipAtlas {
     }
 
     /**
-     * 原图集已经有 mip 时直接复用它的 view；否则用 CPU 生成一份带 mip 的副本。
+     * 原图集已经有更深的 mip 时直接复用它的 view；否则用 CPU 生成一份带完整
+     * mip 链的副本。
+     *
+     * <p>注意不能只看 {@code getMipLevels() > 1}：原版通常会给到 3 级
+     * （1024→256），但 16px sprite 在最低级还有 4×4 texel，远景仍然会闪。
+     * 必须凑满 {@link #MIP_LEVELS}（mip0..4）才复用。
      */
     static Result ensure(CommandEncoderBackend encoder, TextureAtlas atlas) {
         GpuTexture source = atlas.getTexture();
         if (source == null) {
             return null;
         }
-        if (source.getMipLevels() > 1) {
+        if (!needsCustomChain(source.getMipLevels())) {
             return new Result(null, new Dx12GpuTextureView(source, 0, source.getMipLevels()));
         }
-        return build(encoder, atlas, source);
+        Result built = build(encoder, atlas, source);
+        if (built != null) {
+            return built;
+        }
+        // 自建失败时退回原图集：3 级 mip 不如自建稳定，但比完全没有 mip 好。
+        return new Result(null, new Dx12GpuTextureView(source, 0, source.getMipLevels()));
+    }
+
+    /** 原图集 mip 是否不够深，需要自建（纯策略，便于单测）。 */
+    static boolean needsCustomChain(int sourceMipLevels) {
+        return sourceMipLevels < MIP_LEVELS;
     }
 
     private static Result build(CommandEncoderBackend encoder, TextureAtlas atlas,

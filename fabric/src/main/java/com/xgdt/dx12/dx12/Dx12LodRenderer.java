@@ -7,6 +7,8 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.textures.GpuTexture;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.xgdt.dx12.config.Dx12Config;
+import com.xgdt.dx12.lod.LodCoverage;
+import com.xgdt.dx12.lod.LodFogRange;
 import com.xgdt.dx12.lod.LodInnerCoverage;
 import com.xgdt.dx12.lod.LodRegionCache;
 import com.xgdt.dx12.lod.LodRingQuality;
@@ -1059,15 +1061,27 @@ public final class Dx12LodRenderer {
     // ------------------------------------------------------------------
 
     /**
-     * 体素 LOD 覆盖的半径（方块）。这一圈内不再用高度场，而是画真实方块面，
-     * 于是房屋有屋顶和墙、树有树干树冠、悬崖是真正的竖直岩壁。
+     * 体素 LOD 近圈（按 16 方块区块建网）的半径上限。
      *
-     * <p>近处精细体素铺到 768 方块（12 个 64 方块超块）；768 以外交给 4×4 区块
-     * 超级块（到 2048）。近处 720 时远景超块从 704 开始，和近处重叠 16 方块，
-     * 同一片地形画两遍会出现闪面和树木重影；取 768 正好对齐超块边界。
-     * 近处约 2.3M 面，剩余预算够把 768~2048 全部换成带贴图的超级块。
+     * <p>quality&lt;2 时用满 768：低画质在中距离仍保留 2 方块精度，需要近圈
+     * 一直铺到 768 才和远景超块的 4 方块接上。quality=2 见
+     * {@link #VOXEL_NEAR_RADIUS_HQ}。
      */
     private static final int VOXEL_RADIUS_BLOCKS = 768;
+    /**
+     * quality=2 时近圈按区块建网的半径。512 以外交给 64 方块超块。
+     *
+     * <p>高画质在 320 以外本来就是 2 方块一格，512~768 这一段继续用 16 方块
+     * 小块建网，和 64 方块超块精度完全一样，却多出三圈区块边界（更多顶点、
+     * 更多绘制项、更多接缝）。实测 768 时近圈 9016 块吃掉 4.6M 面，把 10.5M
+     * 面预算直接顶满，远景只能铺到 1920，而雾到 2048 才结束，地平线上会留下
+     * 一条没有几何也没有雾的蓝带。
+     *
+     * <p>收到 512 后近圈约 2.3M 面，省下的预算让远景超块铺满 2048，同时给
+     * 常驻顶点缓冲留出约 20% 余量，避免每次建好一块都触发整份重排。
+     * 512 与 64 对齐，正好落在超块边界上，不会出现两套网格重叠。
+     */
+    private static final int VOXEL_NEAR_RADIUS_HQ = 512;
     /**
      * quality=0 时保持 1 方块精度的半径。再往外按 2/4/8 方块逐级降采样。
      * 房屋、围墙这类几格宽的结构只有在这一圈里才认得出来。
@@ -1091,10 +1105,10 @@ public final class Dx12LodRenderer {
      *
      * <p>真实存档离线全量统计（720 方块内 8264 个区块）：
      * shift0 平均 533 面、shift1 226、shift2 117、shift3 64。
-     * 旧布局（1 方块到 288、2 到 448、4 到 576、8 到 720）平均 202 面/块；
-     * 新布局按 lod_quality 分档，quality=2 是「1 方块到 448、2 方块到 768」，
-     * 平均 386 面/块。远景 2 方块后总峰值约 880 万面 / 3520 万顶点，
-     * 上限给到 4400 万顶点，留出约 20% 余量，避免外圈被预算截断。
+     * quality=2 现在是「1 方块到 320、2 方块到 512、512 以外 2 方块超块」，
+     * 城市存档近圈约 230 万面、远景约 680 万面，合计约 910 万面 / 3640 万顶点，
+     * 上限 4400 万顶点留出约 17% 余量，避免外圈被预算截断、也避免常驻缓冲
+     * 一有新区块就触发整份重排。
      */
     // 海床也进网格后，2 方块远景 + 水下地形让峰值面数升到约 700~800 万面
     // （2800~3200 万顶点）。28M 会打满、外圈被整圈跳过（地平线露天空），提到 34M。
@@ -1244,6 +1258,11 @@ public final class Dx12LodRenderer {
     private int liveInnerCursor;
     /** 体素连续铺满的半径（方块）；0 表示没有可用的体素几何。高度场从它外缘接上。 */
     private float voxelCoverRadius;
+    /**
+     * 当前实际使用的 LOD 雾终点。跟着 {@link #voxelCoverRadius} 缓慢移动：
+     * 覆盖变大时向外扩，覆盖缩小时立刻收回，避免地平线露出没有几何/没有雾的蓝带。
+     */
+    private float voxelFogRadius;
     /**
      * 当前正在显示的连续完整环数。新区块还没建好时覆盖会暂时变小，这时保留旧几何，
      * 只等后台补齐后再换 —— 否则远景会随着每一圈的补齐/失效反复重建、疯狂闪烁。
@@ -1518,6 +1537,14 @@ public final class Dx12LodRenderer {
         refreshLiveInnerChunks(level, cameraChunkX, cameraChunkZ, renderDistance);
         // 体素 LOD 占住原版视距外最近的一圈，高度场从它外缘开始。
         int voxelRadius = Math.min(VOXEL_RADIUS_BLOCKS, radiusBlocks);
+        if (quality >= 2) {
+            // 高画质 320 以外已经是 2 方块精度，512~768 继续按 16 方块小块建网
+            // 只会多出几万条区块边界和上百万面；改由 2 方块的 64 方块超块接手。
+            voxelRadius = Math.min(voxelRadius, VOXEL_NEAR_RADIUS_HQ);
+        }
+        // 必须和 64 方块超块边界对齐：近圈方阵按超块切分，半径不是 64 的整数倍时
+        // 近圈和远景会有一圈既重叠又对不齐的接缝（z-fighting + 漏缝）。
+        voxelRadius = (voxelRadius >> 6) << 6;
         if (voxelRadius <= vanillaInner) {
             // LOD 整个落在原版视距圈里，体素没有存在的意义
             voxelRadius = 0;
@@ -1678,7 +1705,20 @@ public final class Dx12LodRenderer {
         // 雾不再在 720 方块处吞掉远景（那是之前「看不到远处」的根因），但也不能
         // 完全关闭：几何只铺到 2048，再往外是天空/虚空，硬切边会随相机移动闪成
         // 一条蓝带。这里只让最后 25% 淡出到天空色，近景/中景仍保持原色。
-        float fogFar = Math.max(geomRadius, LOD_FOG_FAR_BLOCKS);
+        //
+        // 雾终点还必须跟着「实际连续铺满」的半径走：面数预算/地图边界让远景停在
+        // 1920 时，固定 2048 的雾会让 1920~1945 一段既没有几何也没有雾，地平线
+        // 上留下一条天空蓝带。LodFogRange 负责取较小值，这里再做每帧 8 格的缓动，
+        // 避免环数一跳雾墙就整体前后跳一下。
+        float fogTarget = LodFogRange.far(this.voxelCoverRadius, geomRadius);
+        if (this.voxelFogRadius <= 0.0f || fogTarget < this.voxelFogRadius) {
+            // 覆盖缩小（或刚开始加载）时立刻收回：雾比几何远就会露边。
+            this.voxelFogRadius = fogTarget;
+        } else {
+            // 覆盖变大时缓慢外扩，避免雾墙整段跳出去。
+            this.voxelFogRadius = Math.min(fogTarget, this.voxelFogRadius + 8.0f);
+        }
+        float fogFar = this.voxelFogRadius;
         // 只在最外缘做很窄的一段淡出（95% → 100%），而不是以前 75% → 105% 的
         // 一大片雾带。远景体素是真实方块，没必要提前 500 格就开始灰掉；最外圈
         // 收边让它在几何半径处刚好淡到天空色，接缝只剩很薄的一条。
@@ -1990,6 +2030,12 @@ public final class Dx12LodRenderer {
             return;
         }
         int chunkRadius = Math.max(1, voxelRadius >> 4);
+        // 近圈方阵和远景超块的接缝必须严格对齐到 64 方块：近圈区块偏移取
+        // -chunkRadius..chunkRadius-1，正好铺满超块 -nearSuperRadius..nearSuperRadius-1。
+        // 以前用 -chunkRadius+1..chunkRadius-1（Chebyshev 圆），负方向少 16 格，
+        // 远景 d=nearSuperRadius 会把同一片地形再画一遍（最宽 47 格重叠），
+        // 两份网格深度几乎相同，相机一动就 z-fighting / 闪面。
+        int nearSuperRadius = Math.max(1, chunkRadius >> 2);
         int cameraChunkX = cameraBlockX >> 4;
         int cameraChunkZ = cameraBlockZ >> 4;
         int quality = Mth.clamp(Dx12Config.getInstance().getLodQuality(), 0, 2);
@@ -2020,9 +2066,12 @@ public final class Dx12LodRenderer {
         for (int d = 0; d < requestRing; d++) {
             boolean ringComplete = true;
             boolean budgetHit = false;
-            for (int dz = -d; dz <= d; dz++) {
-                for (int dx = -d; dx <= d; dx++) {
-                    if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
+            // 近圈方阵按「相机所在超块」切分：偏移 -chunkRadius..chunkRadius-1。
+            // 环号 d 包含 dx/dz = -d-1 或 d 的格子，因此每环正好 4d+4 块，
+            // 32 环铺满 64×64 区块，和远景超块 -8..7 完全重合。
+            for (int dz = -d - 1; dz <= d; dz++) {
+                for (int dx = -d - 1; dx <= d; dx++) {
+                    if (LodCoverage.nearRing(dx) != d && LodCoverage.nearRing(dz) != d) {
                         continue;
                     }
                     // 内圈（原版方阵内部）不再建体素：原版在任何高度都由自己完整绘制，
@@ -2048,7 +2097,7 @@ public final class Dx12LodRenderer {
                     int ringRadius = d * 16;
                     int shift = voxelShiftForRing(ringRadius, quality);
                     // 每一块都要 get()：建好一块就立刻能画，不再等整环补齐。
-                    LodVoxelMesher.Mesh mesh = cache.get(camChunkX + dx, camChunkZ + dz, shift);
+                    LodVoxelMesher.Mesh mesh = cache.get(worldChunkX, worldChunkZ, shift);
                     if (mesh == null || mesh == LodVoxelMesher.Mesh.UNAVAILABLE) {
                         // 外圈缺失只影响「连续完整环」计数（覆盖统计/重试节流），
                         // 本环其它已建好的区块照常绘制；内圈缺失由原版补。
@@ -2092,7 +2141,6 @@ public final class Dx12LodRenderer {
         int superRadius = Math.max(0, (geomRadius + 63) >> 6);
         int camSuperX = camChunkX >> 2;
         int camSuperZ = camChunkZ >> 2;
-        int nearSuperRadius = Math.min(superRadius, (voxelRadius + 63) >> 6);
         int farOuterRing = 0;
         // 远景同样用请求窗口：只排到「已画远环 + 4」；否则 2000+ 个超块会
         // 把近处区块的建网任务压在后面。独立请求前沿让缺失超块不能卡死外圈。
@@ -2108,7 +2156,7 @@ public final class Dx12LodRenderer {
         for (int d = nearSuperRadius; d < requestFar; d++) {
             boolean ringComplete = true;
             boolean budgetHit = false;
-            // 远景超块精度策略见 LodRingQuality.superShift：高画质 768~1600 用
+            // 远景超块精度策略见 LodRingQuality.superShift：高画质 512~1600 用
             // 2 方块、1600 外用 4 方块。这里以前误写成 shift2/3（=4/8 方块），
             // 远景山体和树林被量化成一堆 4~8 方块宽的「平板台阶」——从高处看
             // 就是严重的几何混叠/锯齿。
@@ -2116,6 +2164,14 @@ public final class Dx12LodRenderer {
             for (int dz = -d; dz <= d; dz++) {
                 for (int dx = -d; dx <= d; dx++) {
                     if (Math.max(Math.abs(dx), Math.abs(dz)) != d) {
+                        continue;
+                    }
+                    // 近圈方阵已经完整画过 -nearSuperRadius..nearSuperRadius-1 的超块。
+                    // d=nearSuperRadius 这一环里，落在该方阵内的部分（x=-8 或 z=-8 行）
+                    // 会和近圈网格完全重叠：同一片地形两套网格深度相同，相机移动时
+                    // 互相争像素，表现就是接缝一整条持续闪烁。这里直接跳过，由近圈画。
+                    if (dx >= -nearSuperRadius && dx < nearSuperRadius
+                        && dz >= -nearSuperRadius && dz < nearSuperRadius) {
                         continue;
                     }
                     LodVoxelMesher.Mesh mesh = cache.getRegion(camSuperX + dx,
@@ -2160,7 +2216,7 @@ public final class Dx12LodRenderer {
         this.voxelDrawnOuterRing = outerRing;
         this.voxelDrawnFarOuterRing = farOuterRing;
         this.voxelDrawnRadius = voxelRadius;
-        this.voxelCoverRadius = Math.max(outerRing * 16.0f, farOuterRing * 64.0f);
+        this.voxelCoverRadius = LodCoverage.continuousCoverRadius(outerRing, farOuterRing, chunkRadius);
         if (totalFaces == 0 || (outerRing == 0 && farOuterRing == 0)) {
             // 没有实际几何就退回高度场：否则高度场会以为这一圈已被体素盖住而空出大洞
             clearVoxelCover();
@@ -2181,7 +2237,7 @@ public final class Dx12LodRenderer {
                 this.voxelDrawnOuterRing = outerRing;
                 this.voxelDrawnFarOuterRing = farOuterRing;
                 this.voxelDrawnRadius = voxelRadius;
-                this.voxelCoverRadius = Math.max(outerRing * 16.0f, farOuterRing * 64.0f);
+                this.voxelCoverRadius = LodCoverage.continuousCoverRadius(outerRing, farOuterRing, chunkRadius);
                 return;
             }
         }
@@ -2351,7 +2407,7 @@ public final class Dx12LodRenderer {
      * shift1 228、shift2 118、shift3 63。旧布局平均 195 面/块，最远 8 方块一格，
      * 在 720 方块处一格约 10 像素，截图里就是明显的「大方块台阶」。Voxy 靠屏幕
      * 空间阈值让高精度层级一直延伸到很远；这里用 quality=2 把 1 方块精度保持到
-     * 320，320 以外（含 768~1600 的远景超块）统一 2 方块，1600 外 4 方块。
+     * 320，320 以外（含 512~1600 的远景超块）统一 2 方块，1600 外 4 方块。
      *
      * <p>1 方块圈从 448 收到 320，是因为原版视距只有 2 区块：448 圈的面数把
      * 10.5M 面预算吃到只剩 4.6M 给远景，导致远景只铺到 1472，而雾到 2048 才结束，
@@ -2367,8 +2423,8 @@ public final class Dx12LodRenderer {
             // Voxy 的层级阈值让高精度一直延伸到很远，这里用 quality=2 把 2 方块
             // 精度铺满整个 2048 半径；1 方块圈只保留在真正近距离。
             full = 320;
-            medium = VOXEL_RADIUS_BLOCKS;
-            coarse = VOXEL_RADIUS_BLOCKS;
+            medium = VOXEL_NEAR_RADIUS_HQ;
+            coarse = VOXEL_NEAR_RADIUS_HQ;
         } else if (quality == 1) {
             full = 448;
             medium = 576;
@@ -2461,6 +2517,7 @@ public final class Dx12LodRenderer {
         this.voxelCurrentMeshes.clear();
         this.voxelPersistentUsed = 0;
         this.voxelCoverRadius = 0.0f;
+        this.voxelFogRadius = 0.0f;
         this.voxelDrawnOuterRing = 0;
         this.voxelDrawnFarOuterRing = 0;
         this.voxelRequestRing = 0;
