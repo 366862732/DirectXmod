@@ -503,6 +503,11 @@ public final class LodVoxelMesher {
                         int rgb = (int) cellKey;
                         int nameId = (int) (cellKey >>> 32);
                         String name = nameId == 0 ? null : idNames.get(nameId - 1);
+                        // 近处（shift0）的玻璃板改用真实的薄片模型，见下面的步骤 5。
+                        // 远处理成整格：薄片在 2/4 方块格里本来就看不见，整格更省面。
+                        if (shift == 0 && isGlassPaneName(name)) {
+                            continue;
+                        }
                         float[][] rects = cache == null ? null : cache.getSpriteUv(name);
                         int[] tints = cache == null ? null : cache.getSpriteTint(name);
                         float[] rect = pickRect(rects, dir);
@@ -576,6 +581,68 @@ public final class LodVoxelMesher {
                 }
             }
         }
+        // 4.5) 近处玻璃板：按真实薄片发面。原版玻璃板是 1/16 厚的薄片，
+        // 以前的 LOD 当整格发，铺在原版方阵内会和薄片错位、叠成拉长的透明板。
+        // 这里每格发一个位于格中心的薄片（管线双面，不用发两面），
+        // 方向和连接关系一致：东西相连→南北向薄片，南北相连→东西向薄片，
+        // 四面都连→十字，孤立→南北向。远处（shift>0）仍用整格，省面。
+        if (shift == 0 && cache != null) {
+            for (int cy = 0; cy <= topCell; cy++) {
+                for (int cz = 0; cz < cells; cz++) {
+                    for (int cx = 0; cx < cells; cx++) {
+                        if (pruned[(cy * cells + cz) * cells + cx]) {
+                            continue;
+                        }
+                        long key = grid[cellIndex(cx, cy, cz, gridW)];
+                        if (key == -1L) {
+                            continue;
+                        }
+                        int nameId = (int) (key >>> 32);
+                        if (nameId == 0) {
+                            continue;
+                        }
+                        String name = idNames.get(nameId - 1);
+                        if (!isGlassPaneName(name)) {
+                            continue;
+                        }
+                        float[][] rects = cache.getSpriteUv(name);
+                        int[] tints = cache.getSpriteTint(name);
+                        float[] rect = pickRect(rects, 2);
+                        if (rect == null) {
+                            untexturedFaces++;
+                        }
+                        int color = faceColor(rect, tints, 2, (int) key);
+                        float x0 = baseX + cx;
+                        float z0 = baseZ + cz;
+                        float y0 = minY + cy;
+                        float x1 = x0 + 1.0f;
+                        float z1 = z0 + 1.0f;
+                        float y1 = y0 + 1.0f;
+                        float xc = (x0 + x1) * 0.5f;
+                        float zc = (z0 + z1) * 0.5f;
+                        boolean west = grid[cellIndex(cx - 1, cy, cz, gridW)] != -1L;
+                        boolean east = grid[cellIndex(cx + 1, cy, cz, gridW)] != -1L;
+                        boolean north = grid[cellIndex(cx, cy, cz - 1, gridW)] != -1L;
+                        boolean south = grid[cellIndex(cx, cy, cz + 1, gridW)] != -1L;
+                        boolean xAxis = west || east;
+                        boolean zAxis = north || south;
+                        if (xAxis) {
+                            emitFace(paneOut, 2, x0, y0, zc, x1, y1, zc, 1.0f, 1.0f,
+                                color, GLASS_ALPHA, rect, null);
+                        }
+                        if (zAxis) {
+                            emitFace(paneOut, 4, xc, y0, z0, xc, y1, z1, 1.0f, 1.0f,
+                                color, GLASS_ALPHA, rect, null);
+                        }
+                        if (!xAxis && !zAxis) {
+                            emitFace(paneOut, 2, x0, y0, zc, x1, y1, zc, 1.0f, 1.0f,
+                                color, GLASS_ALPHA, rect, null);
+                        }
+                    }
+                }
+            }
+        }
+
         // 5) 水面单独一层：海床已经作为普通方块进了 grid，这里只发水面顶面。
         //    按 (水面 y, 颜色) 做 2D 贪心合并——平坦海面会合并成极少量大面，
         //    面数远低于逐格发面。alpha=0 是水体标记，渲染端用透明管线 + 混合。

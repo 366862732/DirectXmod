@@ -1252,9 +1252,8 @@ public final class Dx12LodRenderer {
         final int glassFaces;
         final int paneFaces;
         /**
-         * 混合管线实际要画的面数，从 {@link #waterOffset} 起：
-         * 普通区块是「水 + 整块玻璃 + 玻璃板」，原版方阵内是「水 + 整块玻璃」
-         * （玻璃板留给原版，避免薄片模型和 LOD 整格错位）。
+         * 混合管线实际要画的面数，从 {@link #waterOffset} 起：水 → 整块玻璃 →
+         * 玻璃板。近处（shift0）玻璃板是真实薄片，可以和原版叠加；远处仍是整格。
          */
         final int glassDrawFaces;
         final AABB aabb;
@@ -2178,7 +2177,7 @@ public final class Dx12LodRenderer {
                     // 原版偶尔漏 section 时的地面兜底。
                     this.voxelSelectedGpu.add(new MeshGpu(mesh, 0, 0,
                         mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), mesh.paneFaces(),
-                        !innerChunk,
+                        true,
                         worldChunkX * 16.0, minBuildY, worldChunkZ * 16.0,
                         worldChunkX * 16.0 + 16.0, maxBuildY, worldChunkZ * 16.0 + 16.0));
                 }
