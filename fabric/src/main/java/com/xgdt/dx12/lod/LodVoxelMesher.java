@@ -435,7 +435,14 @@ public final class LodVoxelMesher {
                         // 接缝处会留下一条 1~7 格高的竖缝 —— 斜着看就是能透到虚空的洞。
                         // 强制把最外圈侧壁发出来，粗档位那面墙正好把这条缝盖住；当两侧
                         // 地形等高时这面墙埋在实心体内部，看不见，不产生 z-fighting。
-                        boolean boundarySide = dir >= 2 && (
+                        // 透明格（玻璃/玻璃板）不强制发边界面：同一档位的相邻网格
+                        // 会在共享平面上各发一遍，玻璃走 alpha 混合就会双重上色，
+                        // 接缝处比周围更暗、移动时像在闪；贴着不透明墙的玻璃还会
+                        // 在墙面同一深度上多盖一层玻璃膜。透明格正常走邻居剔除即可：
+                        // 邻居空气保留、邻居玻璃/不透明剔除。跨档位的少量竖缝由粗档位
+                        // 的**不透明**侧壁兜底，玻璃本身透光，不会像地形那样露成天空洞。
+                        boolean transparentCell = transparent[gridIdx];
+                        boolean boundarySide = dir >= 2 && !transparentCell && (
                             (nx < 0 && cx == 0) || (nx >= cells && cx == cells - 1)
                             || (nz < 0 && cz == 0) || (nz >= cells && cz == cells - 1));
                         if (cullFace(grid, transparent, gridIdx, nx, ny, nz, gridW, cellsY,

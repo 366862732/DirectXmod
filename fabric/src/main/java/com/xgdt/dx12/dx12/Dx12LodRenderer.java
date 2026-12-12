@@ -581,18 +581,18 @@ public final class Dx12LodRenderer {
         + "    float outAlpha = 1.0;\n"
         + "    if (isGlass)\n"
         + "    {\n"
-        + "        // 普通玻璃贴图中心 alpha≈0、只有边框 alpha=1。LOD 距离上边框只剩亚像素，\n"
-        + "        // 按贴图 alpha 直接 discard 会把整面玻璃变成“看不见的洞”，透过楼体看到\n"
-        + "        // 内部。这里给玻璃一个基础不透明度（边框更实），再叠一点天光反射，\n"
-        + "        // 让远景窗户仍然像玻璃而不是空的。\n"
-        + "        float glassAlpha = hasTex\n"
-        + "            ? BlockTex.SampleLevel(BlockSampler, atlasUv, 0).a\n"
-        + "            : 1.0;\n"
-        + "        glassAlpha = max(glassAlpha, 0.32);\n"
-        + "        // 轻微冷色玻璃染色：白天偏淡蓝，夜里跟着世界亮度变暗。\n"
+        + "        // 用已经按屏幕足迹选好 mip 的 tex.a，而不是 mip0：\n"
+        + "        // 普通玻璃 mip0 只有边框 alpha=1、中心 alpha=0，远景每像素在两者\n"
+        + "        // 之间跳，旧的 discard 分支就是窗户“一会儿有一会儿没”的闪烁源。\n"
+        + "        // 玻璃 mip 的 alpha 是该 sprite 的平均透明度（普通玻璃≈0.25、\n"
+        + "        // 白色染色玻璃≈0.46），远处一整面窗户会稳定成一个半透明值。\n"
+        + "        // Voxy 的 TRANSLUCENT 分支同样不做逐像素 cutout，只走混合。\n"
+        + "        float glassAlpha = max(tex.a, 0.32);\n"
+        + "        // 只给“清玻璃”加冷色；染色玻璃保留本体颜色，别把白玻璃染成蓝的。\n"
+        + "        float clearGlass = saturate((0.45 - glassAlpha) * 7.5);\n"
         + "        float3 glassTint = float3(0.70, 0.80, 0.92)\n"
         + "            * (0.55 + 0.45 * FogParams.z) * LightTint.rgb;\n"
-        + "        rgb = lerp(rgb, glassTint, 0.35);\n"
+        + "        rgb = lerp(rgb, glassTint, 0.35 * clearGlass);\n"
         + "        rgb += envColor * fresnel * 0.20;\n"
         + "        outAlpha = saturate(glassAlpha) * (1.0 - fog * 0.20);\n"
         + "    }\n"
@@ -2351,19 +2351,22 @@ public final class Dx12LodRenderer {
      * shift1 228、shift2 118、shift3 63。旧布局平均 195 面/块，最远 8 方块一格，
      * 在 720 方块处一格约 10 像素，截图里就是明显的「大方块台阶」。Voxy 靠屏幕
      * 空间阈值让高精度层级一直延伸到很远；这里用 quality=2 把 1 方块精度保持到
-     * 448，448 以外（含 768~1600 的远景超块）统一 2 方块，1600 外 4 方块，
-     * 面数约 1.97 倍，4070 级别显卡和 34M 顶点上限都能吃下。
+     * 320，320 以外（含 768~1600 的远景超块）统一 2 方块，1600 外 4 方块。
+     *
+     * <p>1 方块圈从 448 收到 320，是因为原版视距只有 2 区块：448 圈的面数把
+     * 10.5M 面预算吃到只剩 4.6M 给远景，导致远景只铺到 1472，而雾到 2048 才结束，
+     * 地平线上会留一条 400 多格宽的空白。收到 320 后近圈省出约 1.4M 面，远景
+     * 才能继续铺到 2048；320 以外本来就是 2 方块精度，视觉上只差一圈过渡。
      */
     private static int voxelShiftForRing(int ringRadius, int quality) {
         int full;
         int medium;
         int coarse;
         if (quality >= 2) {
-            // 高画质：1 方块精度到 448，448 以外一律 2 方块（远景超块也用 2 方块）。
-            // 之前 640 以外还降到过 4 方块，1000 方块处一格约 3 像素，就是截图里
-            // 那些“大方块”。Voxy 的层级阈值让高精度一直延伸到很远，这里用
-            // quality=2 把 2 方块精度铺满整个 2048 半径，面数约 1.97 倍。
-            full = 448;
+            // 高画质：1 方块精度到 320，320 以外一律 2 方块（远景超块也用 2 方块）。
+            // Voxy 的层级阈值让高精度一直延伸到很远，这里用 quality=2 把 2 方块
+            // 精度铺满整个 2048 半径；1 方块圈只保留在真正近距离。
+            full = 320;
             medium = VOXEL_RADIUS_BLOCKS;
             coarse = VOXEL_RADIUS_BLOCKS;
         } else if (quality == 1) {

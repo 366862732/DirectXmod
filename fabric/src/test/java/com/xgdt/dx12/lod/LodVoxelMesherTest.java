@@ -109,6 +109,11 @@ class LodVoxelMesherTest {
      */
     private static LodVoxelMesher.VoxelSource bordered(LodVoxelMesher.VoxelSource inner,
                                                        int borderRgb) {
+        return bordered(inner, borderRgb, borderRgb < 0 ? null : "minecraft:stone");
+    }
+
+    private static LodVoxelMesher.VoxelSource bordered(LodVoxelMesher.VoxelSource inner,
+                                                       int borderRgb, String borderName) {
         return new LodVoxelMesher.VoxelSource() {
             @Override
             public int minY() {
@@ -142,7 +147,7 @@ class LodVoxelMesherTest {
 
             @Override
             public String borderName(int x, int y, int z) {
-                return borderRgb < 0 ? null : "minecraft:stone";
+                return borderName;
             }
         };
     }
@@ -161,6 +166,29 @@ class LodVoxelMesherTest {
         // 不同 LOD 档位的相邻网格是分开建的，粗档位 cell 顶面比细档位实际顶面更高，
         // 所以即使邻居格“实心”边界侧壁也要发出来填缝，否则接缝会露出虚空竖缝。
         assertEquals(6, solid.faces(), "邻居是实心时边界墙也必须保留（填 LOD 接缝）");
+    }
+
+    @Test
+    void glassBoundaryFaceIsNotDuplicatedAgainstNeighbor() {
+        // 贴区块边界的玻璃：透明格不能再走「边界强制发面」。
+        // 否则左右两个网格会在同一平面各发一张半透明面，双重混合后接缝更暗，
+        // 相机动起来还会因为两层浮点深度差闪。
+        int glassRgb = 0x88CCFF;
+        LodRegionCache.VoxelChunk chunk = new Builder()
+            .put(0, 64, 5, glassRgb, "minecraft:glass")
+            .build();
+
+        LodVoxelMesher.Mesh glassNeighbor = LodVoxelMesher.mesh(
+            bordered(chunk, glassRgb, "minecraft:glass"), 16, 0, 0, 0, 0, 0, null);
+        assertEquals(5, glassNeighbor.faces(), "邻居是玻璃时，共享平面只应保留一张面");
+
+        LodVoxelMesher.Mesh stoneNeighbor = LodVoxelMesher.mesh(
+            bordered(chunk, 0x808080, "minecraft:stone"), 16, 0, 0, 0, 0, 0, null);
+        assertEquals(5, stoneNeighbor.faces(), "邻居是不透明墙时，墙内的玻璃面应剔除");
+
+        LodVoxelMesher.Mesh airNeighbor = LodVoxelMesher.mesh(
+            bordered(chunk, -1, null), 16, 0, 0, 0, 0, 0, null);
+        assertEquals(6, airNeighbor.faces(), "邻居是空气时，玻璃外表面必须保留");
     }
 
     @Test
