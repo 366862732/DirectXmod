@@ -1892,16 +1892,29 @@ public final class Dx12LodRenderer {
         if (renderDistance <= 0) {
             return;
         }
-        // 内圈体素已经不再建网（见 LodInnerCoverage），实时快照只用于原版方阵
-        // 最外一圈的接缝重叠带。以前这里每帧遍历整张 (2rd+1)² 方阵并调用
+        // 视距较大时内圈体素不建网（见 LodInnerCoverage），实时快照只用于原版
+        // 方阵最外一圈的接缝重叠带；以前每帧遍历整张 (2rd+1)² 方阵并调用
         // getChunk 4000+ 次，其中 97% 是内部区块，纯属白费 CPU。
-        int perimeter = 8 * renderDistance;
+        //
+        // 视距 <=4 时 LOD 会把整个方阵也画一遍当兜底（见 updateVoxelMesh 的
+        // drawVanillaCore），所以这里也要给整张方阵建实时快照，否则刚放/刚拆的
+        // 方块在兜底几何里会停留在 region 文件的旧状态。
+        boolean fullSquare = renderDistance <= 4;
+        int side = 2 * renderDistance + 1;
+        int perimeter = fullSquare ? side * side : 8 * renderDistance;
         LodRegionCache cache = LodRegionCache.getInstance();
         long now = System.nanoTime();
         for (int n = 0; n < perimeter; n++) {
             int index = (this.liveInnerCursor + n) % perimeter;
-            int dx = ringDx(index, renderDistance);
-            int dz = ringDz(index, renderDistance);
+            int dx;
+            int dz;
+            if (fullSquare) {
+                dx = index % side - renderDistance;
+                dz = index / side - renderDistance;
+            } else {
+                dx = ringDx(index, renderDistance);
+                dz = ringDz(index, renderDistance);
+            }
             int chunkX = cameraChunkX + dx;
             int chunkZ = cameraChunkZ + dz;
             LevelChunk chunk = level.getChunkSource()
@@ -2100,9 +2113,16 @@ public final class Dx12LodRenderer {
                         Math.abs(worldChunkZ - cameraChunkZ)) <= renderDistance;
                     // 原版方阵内部由原版完整绘制（任意高度，见 SectionOcclusionGraphVerticalMixin），
                     // 体素只会被覆盖遮罩逐像素丢弃，却仍占建网、上传和顶点预算。跳过内部，
-                    // 只保留最外一圈作为接缝重叠带：省掉一半以上近景面数，把预算让给远景。
-                    if (LodInnerCoverage.insideVanillaCore(worldChunkX, worldChunkZ,
-                        cameraChunkX, cameraChunkZ, renderDistance)) {
+                    // 只保留最外一圈作为接缝重叠带：视距较大时能省掉一半以上近景面数。
+                    //
+                    // 但视距很小时（rd<=4，方阵只有 81 块以内）省下来的面数微不足道，
+                    // 而原版在极端视角/遮挡下偶尔仍会漏掉脚下 section（截图里那种
+                    // 小片天空洞，颜色和天空完全一样）。这时候让 LOD 把方阵也画上，
+                    // 当作兜底：原版画到的像素仍由覆盖遮罩丢弃，原版漏掉的像素则有
+                    // 体素地面补上。rd<=4 时最多多 25~81 块，占比 <2%。
+                    boolean drawVanillaCore = renderDistance <= 4;
+                    if (!drawVanillaCore && LodInnerCoverage.insideVanillaCore(worldChunkX,
+                        worldChunkZ, cameraChunkX, cameraChunkZ, renderDistance)) {
                         continue;
                     }
                     // 按 lod_quality 选择远景精度：
