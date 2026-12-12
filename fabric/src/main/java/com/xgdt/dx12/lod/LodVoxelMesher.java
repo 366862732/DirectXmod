@@ -43,8 +43,13 @@ import java.util.Map;
  */
 public final class LodVoxelMesher {
 
-    /** 每顶点字节数：float3(12) + RGBA8(4) + float2(8) + 4×UNORM16(8) = 32。 */
-    public static final int VERTEX_STRIDE = 32;
+    /**
+     * 每顶点字节数：float3(12) + RGBA8(4) + uv 2×UNORM16(4) + rect 4×UNORM16(8) = 28。
+     *
+     * <p>uv 是 LOD 格空间坐标，最大 64 格；用 UNORM16 存 {@code uv/64}，精度
+     * 约 0.001 格，肉眼不可见。从 32B 收到 28B，顶点带宽和常驻缓冲都省 12.5%。
+     */
+    public static final int VERTEX_STRIDE = 28;
     /**
      * 地下剪枝的深度余量（格）。一格低于四邻列最高实心格超过这么多，就认为它被
      * 地表包住、永远看不见。留一点余量是为了不误伤贴着地表的结构（房屋地板、洞口）；
@@ -586,7 +591,14 @@ public final class LodVoxelMesher {
         // 这里每格发一个位于格中心的薄片（管线双面，不用发两面），
         // 方向和连接关系一致：东西相连→南北向薄片，南北相连→东西向薄片，
         // 四面都连→十字，孤立→南北向。远处（shift>0）仍用整格，省面。
-        if (shift == 0 && cache != null) {
+        boolean hasPane = false;
+        for (int i = 0; i < idNames.size(); i++) {
+            if (isGlassPaneName(idNames.get(i))) {
+                hasPane = true;
+                break;
+            }
+        }
+        if (shift == 0 && cache != null && hasPane) {
             for (int cy = 0; cy <= topCell; cy++) {
                 for (int cz = 0; cz < cells; cz++) {
                     for (int cx = 0; cx < cells; cx++) {
@@ -1045,11 +1057,12 @@ public final class LodVoxelMesher {
         int g = (rgb >> 8) & 0xFF;
         int b = rgb & 0xFF;
         buffer.putInt(offset + 12, r | (g << 8) | (b << 16) | ((alpha & 0xFF) << 24));
-        buffer.putFloat(offset + 16, u);
-        buffer.putFloat(offset + 20, v);
-        buffer.putShort(offset + 24, (short) unorm16(rect, 0));
-        buffer.putShort(offset + 26, (short) unorm16(rect, 1));
-        buffer.putShort(offset + 28, (short) unorm16(rect, 2));
-        buffer.putShort(offset + 30, (short) unorm16(rect, 3));
+        // uv 以 1/64 格为单位存 UNORM16；着色器里再乘回 64。
+        buffer.putShort(offset + 16, (short) Math.round(Math.min(1.0f, Math.max(0.0f, u / 64.0f)) * 65535.0f));
+        buffer.putShort(offset + 18, (short) Math.round(Math.min(1.0f, Math.max(0.0f, v / 64.0f)) * 65535.0f));
+        buffer.putShort(offset + 20, (short) unorm16(rect, 0));
+        buffer.putShort(offset + 22, (short) unorm16(rect, 1));
+        buffer.putShort(offset + 24, (short) unorm16(rect, 2));
+        buffer.putShort(offset + 26, (short) unorm16(rect, 3));
     }
 }

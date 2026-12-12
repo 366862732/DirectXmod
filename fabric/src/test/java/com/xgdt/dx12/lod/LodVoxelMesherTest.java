@@ -98,6 +98,11 @@ class LodVoxelMesherTest {
         return count;
     }
 
+    /** 顶点 uv 存的是 UNORM16 的 {@code uv/64}，测试里还原成 LOD 格数。 */
+    private static float unormUv(ByteBuffer buffer, int offset) {
+        return (buffer.getShort(offset) & 0xFFFF) / 65535.0f * 64.0f;
+    }
+
     private static int alphaOfFirstVertex(LodVoxelMesher.Mesh mesh) {
         ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
         return (buffer.getInt(12) >>> 24) & 0xFF;
@@ -356,11 +361,11 @@ class LodVoxelMesherTest {
         float maxV = 0.0f;
         for (int v = 0; v < mesh.faces() * 4; v++) {
             int offset = v * LodVoxelMesher.VERTEX_STRIDE;
-            maxU = Math.max(maxU, buffer.getFloat(offset + 16));
-            maxV = Math.max(maxV, buffer.getFloat(offset + 20));
+            maxU = Math.max(maxU, unormUv(buffer, offset + 16));
+            maxV = Math.max(maxV, unormUv(buffer, offset + 18));
         }
-        assertEquals(16.0f, maxU, 1.0e-4f);
-        assertEquals(16.0f, maxV, 1.0e-4f);
+        assertEquals(16.0f, maxU, 1.0e-3f);
+        assertEquals(16.0f, maxV, 1.0e-3f);
     }
 
     @Test
@@ -382,11 +387,11 @@ class LodVoxelMesherTest {
         float maxV = 0.0f;
         for (int v = 0; v < mesh.faces() * 4; v++) {
             int offset = v * LodVoxelMesher.VERTEX_STRIDE;
-            maxU = Math.max(maxU, buffer.getFloat(offset + 16));
-            maxV = Math.max(maxV, buffer.getFloat(offset + 20));
+            maxU = Math.max(maxU, unormUv(buffer, offset + 16));
+            maxV = Math.max(maxV, unormUv(buffer, offset + 18));
         }
-        assertEquals(8.0f, maxU, 1.0e-4f, "UV 应按 8 个 LOD 格重复，而不是 16 个方块");
-        assertEquals(8.0f, maxV, 1.0e-4f, "UV 应按 8 个 LOD 格重复，而不是 16 个方块");
+        assertEquals(8.0f, maxU, 1.0e-3f, "UV 应按 8 个 LOD 格重复，而不是 16 个方块");
+        assertEquals(8.0f, maxV, 1.0e-3f, "UV 应按 8 个 LOD 格重复，而不是 16 个方块");
     }
 
     @Test

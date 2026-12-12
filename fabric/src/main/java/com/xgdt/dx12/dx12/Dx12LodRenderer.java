@@ -78,7 +78,9 @@ public final class Dx12LodRenderer {
     /** 顶点步长：position(float3, 12B) + color(RGBA8, 4B)。 */
     private static final int VERTEX_STRIDE = 16;
     /** 体素顶点步长：position(12B) + color(4B) + LOD 格空间 uv(8B) + 图集矩形 4×UNORM16(8B) = 32B。 */
-    private static final int VOXEL_VERTEX_STRIDE = 32;
+    private static final int VOXEL_VERTEX_STRIDE = 28;
+    /** R16G16_UNORM：uv 以 1/64 格为单位，着色器里乘回 64。 */
+    private static final int FORMAT_UV16 = 10;
     /** 顶点格式 ordinal：46 = RGB32_FLOAT，6 = RGBA8_UNORM，45 = R32G32_FLOAT，14 = RGBA16_UNORM。 */
     private static final int FORMAT_POSITION = 46;
     private static final int FORMAT_COLOR = 6;
@@ -443,7 +445,8 @@ public final class Dx12LodRenderer {
         + "    output.position = mul(ViewProj, float4(relative, 1.0));\n"
         + "    output.color = input.color;\n"
         + "    output.world = relative;\n"
-        + "    output.uv = input.uv;\n"
+        + "    // 顶点 uv 是 UNORM16 的 uv/64，这里还原成 LOD 格数。\n"
+        + "    output.uv = input.uv * 64.0;\n"
         + "    output.rect = input.rect;\n"
         + "    return output;\n"
         + "}\n";
@@ -4365,18 +4368,18 @@ public final class Dx12LodRenderer {
         desc.putInt(12);
         desc.putInt(VOXEL_VERTEX_STRIDE);
         desc.putInt(0);
-        // uv: location=2, binding=0, FORMAT_UV, offset=16
+        // uv: location=2, binding=0, R16G16_UNORM, offset=16（值 = uv/64）
         desc.putInt(2);
         desc.putInt(0);
-        desc.putInt(FORMAT_UV);
+        desc.putInt(FORMAT_UV16);
         desc.putInt(16);
         desc.putInt(VOXEL_VERTEX_STRIDE);
         desc.putInt(0);
-        // rect: location=3, binding=0, FORMAT_RECT(4×UNORM16), offset=24
+        // rect: location=3, binding=0, FORMAT_RECT(4×UNORM16), offset=20
         desc.putInt(3);
         desc.putInt(0);
         desc.putInt(FORMAT_RECT);
-        desc.putInt(24);
+        desc.putInt(20);
         desc.putInt(VOXEL_VERTEX_STRIDE);
         desc.putInt(0);
 
