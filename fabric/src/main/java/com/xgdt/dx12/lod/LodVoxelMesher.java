@@ -124,24 +124,19 @@ public final class LodVoxelMesher {
      */
     public static Mesh mesh(LodRegionCache.VoxelChunk chunk, int chunkX, int chunkZ,
                             int centerX, int centerZ, int shift, LodRegionCache cache) {
-        return mesh((VoxelSource) chunk, 16, chunkX, chunkZ, centerX, centerZ, shift, cache, false);
-    }
-
-    /** 网格化一个多区块区域。{@code regionWidth} 是区域边长（方块）。 */
-    public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
-                            int centerX, int centerZ, int shift, LodRegionCache cache) {
-        return mesh(chunk, regionWidth, baseChunkX, baseChunkZ, centerX, centerZ, shift, cache, false);
+        return mesh((VoxelSource) chunk, 16, chunkX, chunkZ, centerX, centerZ, shift, cache, true);
     }
 
     /**
-     * 网格化一个区域；{@code far} 为远景超块时，树叶改用方块 MapColor 而不是
-     * 带 alpha 的 16px 贴图。远景超块一格 8/16 方块，树叶的镂空贴图在缩小时
-     * 没有 mipmap，会闪成一片噪点；用纯色树冠能消除混叠，观感更接近 Voxy 远景。
+     * 网格化一个多区块区域。{@code regionWidth} 是区域边长（方块）。
+     *
+     * <p>远景超块和近处区块使用同一套贴图：树叶的镂空问题在像素着色器里按 mip
+     * 处理（远景 {@code lod &gt;= 2} 直接当不透明），不再把树冠刷成纯色。Voxy 的
+     * 远景也是完整贴图 + mip，纯色树冠在高处俯瞰时会变成一块块“绿补丁”。
      */
     public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
-                            int centerX, int centerZ, int shift, LodRegionCache cache, boolean far) {
-        return mesh(chunk, regionWidth, baseChunkX, baseChunkZ, centerX, centerZ,
-            shift, cache, far, true);
+                            int centerX, int centerZ, int shift, LodRegionCache cache) {
+        return mesh(chunk, regionWidth, baseChunkX, baseChunkZ, centerX, centerZ, shift, cache, true);
     }
 
     /**
@@ -150,7 +145,7 @@ public final class LodVoxelMesher {
      *              从桥下看就是一个透到天空的大洞。远景为了面数仍然剪枝。
      */
     public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
-                            int centerX, int centerZ, int shift, LodRegionCache cache, boolean far,
+                            int centerX, int centerZ, int shift, LodRegionCache cache,
                             boolean prune) {
         int size = 1 << shift;
         int cells = regionWidth >> shift;
@@ -511,10 +506,6 @@ public final class LodVoxelMesher {
                         float[] rect = pickRect(rects, dir);
                         if (rect == null) {
                             untexturedFaces++;
-                        }
-                        if (far && name != null && name.endsWith("leaves")) {
-                            rect = null;
-                            tints = null;
                         }
                         int color = faceColor(rect, tints, dir, rgb);
                         boolean glass = isGlassName(name);

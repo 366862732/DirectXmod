@@ -2881,13 +2881,17 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
             D3D12_STATIC_SAMPLER_DESC s{};
             // type=1：原版渲染路径（point + WRAP），对齐 MC 默认采样器；
             // type=3：光影包后处理（linear + CLAMP），供全屏 pass 采样输入纹理；
-            // type=4：体素 LOD（min/mag point + mip linear + CLAMP）。对齐 voxy 的
-            //         GL_NEAREST_MIPMAP_LINEAR min + GL_NEAREST mag：放大时保留像素
-            //         清晰度（linear 放大正是近处 LOD 发软的原因），mip 之间仍线性过渡。
+            // type=4：体素 LOD（min linear + mag point + mip linear + CLAMP）。
+            //         放大仍用 point：近处 LOD 保持方块像素感（linear 放大正是
+            //         “近处发软”的原因）；缩小改用 linear：之前 min 也是 point，
+            //         每像素在 mip 里只挑最近的一个 texel，斜视的地面/树冠会随相机
+            //         移动“跳 texel”，远景呈整片雪花噪点——这是混叠的主因。
+            //         mip 仍线性过渡；覆盖遮罩 t1 也走这个采样器，但它的采样点正好
+            //         落在像素中心，linear 与 point 结果一致，不影响 0/1 判定。
             // type=7：光影包 3D 噪声卷（linear + WRAP），对应 .mcmeta 的 clamp=false。
             s.Filter = (b.type == 3 || b.type == 7)
                 ? D3D12_FILTER_MIN_MAG_MIP_LINEAR
-                : (b.type == 4 ? D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR
+                : (b.type == 4 ? D3D12_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR
                                : D3D12_FILTER_MIN_MAG_MIP_POINT);
             if (b.type == 3 || b.type == 4) {
                 s.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;

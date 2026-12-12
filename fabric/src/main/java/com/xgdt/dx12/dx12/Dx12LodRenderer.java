@@ -454,7 +454,8 @@ public final class Dx12LodRenderer {
      * <ul>
      *   <li>{@code frac(uv)} 把大面回落到单个 LOD 格，再乘图集矩形——每格都是完整一张贴图；</li>
      *   <li>{@code SampleGrad} 用格空间 uv 的屏幕导数选 mip（不用 bias），远处贴图不闪；</li>
-     *   <li>alpha 裁剪要用 mip0 精确采样，粗 mip 会把透明边缘糊进来（voxy 同做法）；</li>
+     *   <li>alpha 裁剪用 mip0 精确采样；但只在 {@code lod &lt; 2} 时做，远景改为不透明，
+     *       否则每像素随 mip0 的镂空抖动，树冠会变成雪花噪点；</li>
      *   <li>矩形全 0 表示没有 sprite（空气/未知方块），退回顶点色。</li>
      * </ul>
      */
@@ -487,10 +488,18 @@ public final class Dx12LodRenderer {
         + "    float fog = saturate((dist - FogParams.x) / max(FogParams.y - FogParams.x, 1.0));\n"
         + "    float2 rectSize = input.rect.zw - input.rect.xy;\n"
         + "    bool hasTex = rectSize.x > 0.0 && rectSize.y > 0.0;\n"
-        + "    // LOD 格空间 uv → 格内 0..1 → 图集矩形内 0..1\n"
-        + "    // 夹到 0.9999 避免格边界正好采到矩形外一格（padding/相邻 sprite）。\n"
-        + "    float2 tiled = min(frac(input.uv), 0.9999);\n"
-        + "    float2 atlasUv = input.rect.xy + tiled * rectSize;\n"
+        + "    uint atlasW, atlasH;\n"
+        + "    BlockTex.GetDimensions(atlasW, atlasH);\n"
+        + "    float2 atlasSize = float2(max(atlasW, 1), max(atlasH, 1));\n"
+        + "    // LOD 格空间 uv → 格内 0..1。不能只把 frac 夹到 0.9999：线性缩小滤波\n"
+        + "    // 下 0.9999 已经落进右侧相邻 texel（约 99% 权重），每一格的右/下边都会\n"
+        + "    // 混进隔壁 sprite 的颜色，远景就是一层规律的彩色网格。\n"
+        + "    // 这里把格内坐标夹到本 sprite 的 mip0 texel 中心范围（0.5..N-0.5），\n"
+        + "    // 线性滤波永远不会采到矩形外；粗 mip 时这个范围同样落在 sprite 内部。\n"
+        + "    float2 spriteTexels = max(rectSize * atlasSize, float2(0.0, 0.0));\n"
+        + "    float2 local = clamp(frac(input.uv) * spriteTexels,\n"
+        + "        float2(0.5, 0.5), max(spriteTexels - 0.5, float2(0.5, 0.5)));\n"
+        + "    float2 atlasUv = input.rect.xy + local / atlasSize;\n"
         + "    float4 tex = float4(1.0, 1.0, 1.0, 1.0);\n"
         + "    float lod = 0.0;\n"
         + "    if (hasTex)\n"
@@ -501,8 +510,6 @@ public final class Dx12LodRenderer {
         + "        // 体素图集由 LodMipAtlas 生成完整 mip 链（mip0..4）。\n"
         + "        // 和 Voxy 的 quads.frag 一样用 textureGrad/等价的 trilinear 采样：\n"
         + "        // 用较大的屏幕轴足迹选 mip，交给硬件在相邻 mip 之间线性过渡。\n"
-        + "        uint atlasW, atlasH;\n"
-        + "        BlockTex.GetDimensions(atlasW, atlasH);\n"
         + "        float lenX = max(length(duvdx) * (float)atlasW, 1.0);\n"
         + "        float lenY = max(length(duvdy) * (float)atlasW, 1.0);\n"
         + "        // Voxy 的 quads.frag 用 textureGrad 让硬件按屏幕足迹选 mip。\n"
@@ -619,11 +626,15 @@ public final class Dx12LodRenderer {
         + "        float waterAlpha = below ? 0.92 : lerp(0.72, 0.97, fresnel);\n"
         + "        outAlpha = waterAlpha;\n"
         + "    }\n"
-        + "    else if (hasTex)\n"
+        + "    else if (hasTex && lod < 2.0)\n"
         + "    {\n"
-        + "        // 树叶/草等镂空方块：和 Voxy 一样用 mip0 精确采样判断（0.1 阈值）。\n"
-        + "        // 用粗 mip 的 alpha 会把整棵树的覆盖率先平均掉，远处出现成片\n"
-        + "        // 「白色噪点/破洞」；Voxy 也是宁可逐像素裁剪，只信 mip0。\n"
+        + "        // 树叶/草等镂空方块：只在贴图仍然足够大（mip0~1）时逐像素裁剪。\n"
+        + "        // 远处一格贴图已经缩到 2~4 像素，再按 mip0 的 alpha 决定每个像素\n"
+        + "        // 留不留，等价于对同一片树冠做随机采样——相机一转，树冠/草丛就\n"
+        + "        // 变成跳动的雪花噪点（截图远景森林的主因）。\n"
+        + "        // mip>=2 时直接当不透明画：颜色来自带 alpha 权重的 mip 平均色，\n"
+        + "        // 树冠稳定、不发黑；Voxy 远景的“实心树冠”也是这个观感。\n"
+        + "        // （近处仍用 mip0 精确裁剪，树叶边缘不会糊成方块。）\n"
         + "        if (BlockTex.SampleLevel(BlockSampler, atlasUv, 0).a <= 0.1)\n"
         + "        {\n"
         + "            discard;\n"
@@ -1223,6 +1234,8 @@ public final class Dx12LodRenderer {
     private final List<LodVoxelMesher.Mesh> voxelUploadScratch = new ArrayList<>();
     private int voxelPersistentUsed;
     private int voxelFrameCounter;
+    /** 整份重排（所有顶点重写）累计次数。持续增长 = 面数贴着缓冲上限，会有卡顿。 */
+    private long voxelRelayoutCount;
 
     /** 一个已拼进共享缓冲的区块/超级块：顶点偏移、面数和世界 AABB。 */
     private static final class MeshGpu {
@@ -2156,8 +2169,8 @@ public final class Dx12LodRenderer {
         for (int d = nearSuperRadius; d < requestFar; d++) {
             boolean ringComplete = true;
             boolean budgetHit = false;
-            // 远景超块精度策略见 LodRingQuality.superShift：高画质 512~1600 用
-            // 2 方块、1600 外用 4 方块。这里以前误写成 shift2/3（=4/8 方块），
+            // 远景超块精度策略见 LodRingQuality.superShift：高画质 512~1088 用
+            // 2 方块、1088 外用 4 方块。这里以前误写成 shift2/3（=4/8 方块），
             // 远景山体和树林被量化成一堆 4~8 方块宽的「平板台阶」——从高处看
             // 就是严重的几何混叠/锯齿。
             int shift = LodRingQuality.superShift(d, quality);
@@ -2255,7 +2268,7 @@ public final class Dx12LodRenderer {
             }
             int offset = entry.getValue();
             int countVerts = entry.getKey().faces() * 4;
-            this.voxelFreeRanges.add(new int[]{offset, countVerts, this.voxelFrameCounter});
+            this.freeVoxelRange(offset, countVerts);
             it.remove();
         }
         // 预检碎片：free list 里的小段可能接不上新网格，bump 指针继续增长会越过
@@ -2274,6 +2287,7 @@ public final class Dx12LodRenderer {
             // GPU 可能还在读的当前槽位 —— 同一块 UPLOAD 缓冲边写边读会撕裂，
             // 表现就是整片地形闪烁。三个槽位轮换，等写回旧槽位时至少隔了两次重排。
             this.voxelVertexSlot = (this.voxelVertexSlot + 1) % VOXEL_VERTEX_SLOTS;
+            this.voxelRelayoutCount++;
             this.voxelMeshOffsets.clear();
             this.voxelFreeRanges.clear();
             this.voxelPersistentUsed = 0;
@@ -2407,7 +2421,7 @@ public final class Dx12LodRenderer {
      * shift1 228、shift2 118、shift3 63。旧布局平均 195 面/块，最远 8 方块一格，
      * 在 720 方块处一格约 10 像素，截图里就是明显的「大方块台阶」。Voxy 靠屏幕
      * 空间阈值让高精度层级一直延伸到很远；这里用 quality=2 把 1 方块精度保持到
-     * 320，320 以外（含 512~1600 的远景超块）统一 2 方块，1600 外 4 方块。
+     * 320，320 以外（含 512~1088 的远景超块）统一 2 方块，1088 外 4 方块。
      *
      * <p>1 方块圈从 448 收到 320，是因为原版视距只有 2 区块：448 圈的面数把
      * 10.5M 面预算吃到只剩 4.6M 给远景，导致远景只铺到 1472，而雾到 2048 才结束，
@@ -2419,9 +2433,8 @@ public final class Dx12LodRenderer {
         int medium;
         int coarse;
         if (quality >= 2) {
-            // 高画质：1 方块精度到 320，320 以外一律 2 方块（远景超块也用 2 方块）。
-            // Voxy 的层级阈值让高精度一直延伸到很远，这里用 quality=2 把 2 方块
-            // 精度铺满整个 2048 半径；1 方块圈只保留在真正近距离。
+            // 高画质：近圈 1 方块到 320、2 方块到 512；再往外交给远景超块
+            // （LodRingQuality：512~1088 用 2 方块、1088 外 4 方块）。
             full = 320;
             medium = VOXEL_NEAR_RADIUS_HQ;
             coarse = VOXEL_NEAR_RADIUS_HQ;
@@ -2483,10 +2496,11 @@ public final class Dx12LodRenderer {
                 farFaces += gpu.opaqueFaces + gpu.glassFaces;
             }
         }
-        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 近面={} 远面={} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
             this.voxelDrawnFarOuterRing, this.voxelFaceCount, glassFaces, untexturedFaces,
-            nearMeshes, farMeshes, nearFaces, farFaces,
+            nearMeshes, farMeshes, nearFaces, farFaces, this.voxelRelayoutCount,
+            this.voxelPersistentUsed, VOXEL_MAX_VERTICES,
             this.voxelCullFailed ? "CPU回退"
                 : (this.voxelCullPipeline != 0L ? "GPU" : "未启用"),
             this.coverageMaskPipeline != 0L ? "开" : "关",
@@ -2654,24 +2668,39 @@ public final class Dx12LodRenderer {
         return base;
     }
 
-    /** 从常驻缓冲分配一段顶点区间；优先复用已过三帧的在飞空闲区间。 */
+    /**
+     * 从常驻缓冲分配一段顶点区间；优先复用已经离开在飞帧的空闲区间。
+     *
+     * <p>复用延迟从「3 个顶点槽 × 2 = 6 次重建」收到 2 次重建：一次重建间隔
+     * {@link #VOXEL_REBUILD_INTERVAL} 帧（默认 8），两次就是 16 帧，远大于
+     * swapchain 的 2~3 帧在飞延迟。之前等 6 次重建（48 帧）时，飞行中每次
+     * 换中心释放的几十 MB 区间六个重建周期内都不能用，bump 指针只能一路涨到
+     * 44M 顶点上限，然后整份重排（重写 ~1GB）——表现就是每隔几秒一次长卡顿。
+     *
+     * <p>用「最佳适配」而不是第一个能放下的：释放出来的区间大小是各区块网格的
+     * 面数，大小差异很大，第一次适配容易把大区间切碎，之后大网格又装不进去。
+     */
     private int allocVoxelVertices(int count) {
+        int best = -1;
         for (int i = 0; i < this.voxelFreeRanges.size(); i++) {
             int[] range = this.voxelFreeRanges.get(i);
-            // 空闲区间至少隔 2×槽位数次重建再复用：相机动得快的那些帧里
-            // 重建可能每帧都发生，3 帧（6ms@500FPS）不足以保证 GPU 已经读完
-            // 上一帧的间接绘制。多等一轮能消掉「移动时整片顶点闪一下」。
-            if (range[2] + VOXEL_VERTEX_SLOTS * 2 <= this.voxelFrameCounter
-                && range[1] >= count) {
-                int offset = range[0];
-                if (range[1] == count) {
-                    this.voxelFreeRanges.remove(i);
-                } else {
-                    range[0] += count;
-                    range[1] -= count;
-                }
-                return offset;
+            if (range[2] + 2 > this.voxelFrameCounter || range[1] < count) {
+                continue;
             }
+            if (best < 0 || range[1] < this.voxelFreeRanges.get(best)[1]) {
+                best = i;
+            }
+        }
+        if (best >= 0) {
+            int[] range = this.voxelFreeRanges.get(best);
+            int offset = range[0];
+            if (range[1] == count) {
+                this.voxelFreeRanges.remove(best);
+            } else {
+                range[0] += count;
+                range[1] -= count;
+            }
+            return offset;
         }
         int offset = this.voxelPersistentUsed;
         if (offset + count > VOXEL_MAX_VERTICES) {
@@ -2680,6 +2709,37 @@ public final class Dx12LodRenderer {
         }
         this.voxelPersistentUsed += count;
         return offset;
+    }
+
+    /**
+     * 释放一段顶点区间，并把它和相邻的空闲区间合并。
+     *
+     * <p>不合并的话，一次换中心释放的连续区间会被拆成几百个「按区块」的碎片；
+     * 新网格虽然总量够，却找不到足够大的连续段，只能继续 bump。
+     * 合并后的 {@code freeFrame} 取较晚的一次，避免刚释放的区间被立即复用。
+     */
+    private void freeVoxelRange(int offset, int count) {
+        int frame = this.voxelFrameCounter;
+        for (int i = 0; i < this.voxelFreeRanges.size(); ) {
+            int[] range = this.voxelFreeRanges.get(i);
+            if (range[0] + range[1] == offset) {
+                offset = range[0];
+                count += range[1];
+                frame = Math.max(frame, range[2]);
+                this.voxelFreeRanges.remove(i);
+                i = 0;
+                continue;
+            }
+            if (offset + count == range[0]) {
+                count += range[1];
+                frame = Math.max(frame, range[2]);
+                this.voxelFreeRanges.remove(i);
+                i = 0;
+                continue;
+            }
+            i++;
+        }
+        this.voxelFreeRanges.add(new int[]{offset, count, frame});
     }
 
     /**
@@ -4154,7 +4214,8 @@ public final class Dx12LodRenderer {
     }
 
     /**
-     * 体素 LOD 专用管线：32B 顶点（POSITION + COLOR + TEXCOORD0 + TEXCOORD1）+ SRV t0（POINT 放大 + LINEAR mip + CLAMP）。
+     * 体素 LOD 专用管线：32B 顶点（POSITION + COLOR + TEXCOORD0 + TEXCOORD1）
+     * + SRV t0（LINEAR 缩小 + POINT 放大 + LINEAR mip + CLAMP）。
      * 按颜色格式缓存。{@code 0L} = 创建失败（本帧跳过体素绘制）。
      */
     private long voxelPipelineFor(int colorFormat) {
@@ -4186,9 +4247,10 @@ public final class Dx12LodRenderer {
 
     /**
      * 体素管线：4 个输入元素（position float3 / color rgba8 / uv float2 / rect 4×UNORM16）
-     * + CBV b0 + SRV t0。SRV 类型 = 4（POINT 放大 + LINEAR mip + CLAMP 静态采样器，
-     * 按 binding reg=0 声明）。对齐 voxy：{@code GL_NEAREST} 放大保留方块像素感，
-     * {@code GL_NEAREST_MIPMAP_LINEAR} 缩小避免远处闪烁。
+     * + CBV b0 + SRV t0。SRV 类型 = 4（LINEAR 缩小 + POINT 放大 + LINEAR mip +
+     * CLAMP 静态采样器，按 binding reg=0 声明）。放大用 point 保留方块像素感；
+     * 缩小不能用 point——Voxy 靠深 mip + 巨大远景 quad 掩盖了 nearest 的跳 texel，
+     * 我们的 LOD 格小得多，必须用 linear 缩小才能真正压掉远景噪点。
      */
     private static long createVoxelPipeline(int colorFormat, boolean blend) {
         byte[] vs = (UNIFORM_HEADER + VOXEL_VERTEX_SHADER).getBytes(StandardCharsets.UTF_8);
@@ -4279,8 +4341,8 @@ public final class Dx12LodRenderer {
             desc.put(bytes);
         }
 
-        // 根参数：CBV b0 + SRV t0（type=4 是 POINT 放大 + LINEAR mip + CLAMP）
-        // + SRV t1（原版覆盖遮罩，同样 type=4 点采样；0/1 不能插值）
+        // 根参数：CBV b0 + SRV t0（type=4 是 LINEAR 缩小 + POINT 放大 + LINEAR mip）
+        // + SRV t1（原版覆盖遮罩；采样点正好在像素中心，linear 与 point 等价）
         desc.putInt(3);
         desc.put((byte) 0);
         desc.put((byte) 0);

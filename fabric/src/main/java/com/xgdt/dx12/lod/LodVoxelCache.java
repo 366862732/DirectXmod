@@ -252,7 +252,7 @@ public final class LodVoxelCache {
             LodVoxelMesher.VoxelSource source = withBorder(region, regionCache,
                 key.x() * width, key.z() * width, width);
             LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(source, width,
-                key.x() * key.size(), key.z() * key.size(), ax, az, key.shift(), regionCache, true, true);
+                key.x() * key.size(), key.z() * key.size(), ax, az, key.shift(), regionCache, true);
             if (gen == this.generation.get() && ax == this.anchorX && az == this.anchorZ) {
                 this.readyRegions.put(key, mesh);
             }
@@ -328,7 +328,7 @@ public final class LodVoxelCache {
                     key.x() * 16, key.z() * 16, 16);
                 boolean live = regionCache.liveVoxel(key.x(), key.z()) != null;
                 mesh = LodVoxelMesher.mesh(source, 16, key.x(), key.z(), ax, az,
-                    key.shift(), regionCache, false, !live);
+                    key.shift(), regionCache, !live);
                 if (gen == this.generation.get() && ax == this.anchorX && az == this.anchorZ) {
                     this.ready.put(key, mesh);
                 }

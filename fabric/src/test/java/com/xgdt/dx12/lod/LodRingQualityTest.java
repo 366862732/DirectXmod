@@ -14,13 +14,14 @@ import org.junit.jupiter.api.Test;
 class LodRingQualityTest {
 
     @Test
-    void highQualityKeepsTwoBlocksThrough1600() {
-        // 512~1600（环 8~24）：2 方块，和 320~512 的近圈一致。
-        for (int ring = 8; ring <= 24; ring++) {
+    void highQualityKeepsTwoBlocksThrough1088() {
+        // 512~1088（环 8~16）：2 方块，和 320~512 的近圈一致。
+        for (int ring = 8; ring <= 16; ring++) {
             assertEquals(1, LodRingQuality.superShift(ring, 2),
                 "环 " + ring + "（" + (ring * 64) + " 方块）应为 2 方块精度");
         }
-        // 1600 外（环 25+）：退回 4 方块。
+        // 1088 外（环 17+）：4 方块。再远的 2 方块格已小于 1 像素，只剩几何混叠。
+        assertEquals(2, LodRingQuality.superShift(17, 2));
         assertEquals(2, LodRingQuality.superShift(25, 2));
         assertEquals(2, LodRingQuality.superShift(31, 2));
     }

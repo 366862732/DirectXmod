@@ -21,15 +21,20 @@ public final class LodRingQuality {
     /**
      * 远景超块环 {@code d} 的 {@code shift}。
      *
-     * <p>高画质（{@code quality >= 2}）：{@code 512~1600}（环 8~24）用 2 方块，
-     * 保证远景和 {@code 320~512} 的近圈（同为 shift1）一致；{@code 1600} 以外
-     * （环 25+）退回 4 方块，给海床/建筑留面数预算。
+     * <p>高画质（{@code quality >= 2}）：{@code 512~1088}（环 8~16）用 2 方块，
+     * 和 {@code 320~512} 的近圈（同为 shift1）接得上；{@code 1088} 以外（环 17+）
+     * 用 4 方块。
+     *
+     * <p>1088 这个分界是照 Voxy 的屏幕空间误差来的：1080p、90° FOV 下 4 方块在
+     * 1100 格处只有约 2 像素宽，再细的 2 方块格已经小于 1 个像素，只会把同一片
+     * 地形切成大量亚像素三角面——既闪（几何混叠）又慢（三角形/顶点带宽翻倍）。
+     * 之前把 2 方块一直铺到 1600，远景树林因此呈“雪花噪点”，面数也顶到预算上限。
      *
      * <p>低画质：{@code 1664} 以内 4 方块，之外 8 方块。
      */
     public static int superShift(int ring, int quality) {
         if (quality >= 2) {
-            return ring >= 25 ? 2 : 1;
+            return ring >= 17 ? 2 : 1;
         }
         return ring >= 26 ? 3 : 2;
     }
