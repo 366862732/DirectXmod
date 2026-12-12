@@ -19,7 +19,8 @@ package com.xgdt.dx12.dx12;
  * frameLimiter 等其余开销（未单独埋点，用残差观察）。
  */
 public final class Dx12RenderProf {
-    public static final boolean ENABLED = Dx12Native.PROF;
+    /** 环境变量或 config 里的 {@code prof=1} 打开；每帧只有一次 boolean 判断。 */
+    public static volatile boolean ENABLED = Dx12Native.PROF;
 
     private static final int INTERVAL = 300;
 

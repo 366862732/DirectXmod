@@ -329,8 +329,10 @@ public final class LodVoxelCache {
                 LodVoxelMesher.VoxelSource source = withBorder(chunk, regionCache,
                     key.x() * 16, key.z() * 16, 16);
                 boolean live = regionCache.liveVoxel(key.x(), key.z()) != null;
+                // 近圈同档位区块之间不需要强制边界墙（边界数据是真实邻居，
+                // 正常剔除即可）；只有 shift>0 的档位切换处保留，避免竖缝。
                 mesh = LodVoxelMesher.mesh(source, 16, key.x(), key.z(), ax, az,
-                    key.shift(), regionCache, !live);
+                    key.shift(), regionCache, !live, key.shift() != 0);
                 if (gen == this.generation.get() && ax == this.anchorX && az == this.anchorZ) {
                     this.ready.put(key, mesh);
                 }

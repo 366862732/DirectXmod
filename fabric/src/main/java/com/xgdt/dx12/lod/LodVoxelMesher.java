@@ -149,6 +149,21 @@ public final class LodVoxelMesher {
     public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
                             int centerX, int centerZ, int shift, LodRegionCache cache,
                             boolean prune) {
+        return mesh(chunk, regionWidth, baseChunkX, baseChunkZ, centerX, centerZ, shift,
+            cache, prune, true);
+    }
+
+    /**
+     * @param forceBoundary 是否强制发方块/超块最外圈的侧壁。不同 LOD 档位的网格是
+     *        分开建的，粗档位一格顶面比细档位高 0..size-1 格；两侧都按邻居剔除会
+     *        在接缝处留下竖缝，所以要强制发墙。但**同档位**（近圈现在全是 1 方块）
+     *        的相邻区块高度完全一致，边界数据又是真实邻居，正常剔除就够了；这时
+     *        强制墙只会是一圈埋在实心体里的竖直大面，白白增加顶点和光栅化。
+     *        近圈传 {@code false}，远景超块（有 shift1/2 切换）仍传 {@code true}。
+     */
+    public static Mesh mesh(VoxelSource chunk, int regionWidth, int baseChunkX, int baseChunkZ,
+                            int centerX, int centerZ, int shift, LodRegionCache cache,
+                            boolean prune, boolean forceBoundary) {
         int size = 1 << shift;
         int cells = regionWidth >> shift;
         int cellsY = chunk.height() >> shift;
@@ -444,7 +459,7 @@ public final class LodVoxelMesher {
                         // 邻居空气保留、邻居玻璃/不透明剔除。跨档位的少量竖缝由粗档位
                         // 的**不透明**侧壁兜底，玻璃本身透光，不会像地形那样露成天空洞。
                         boolean transparentCell = transparent[gridIdx];
-                        boolean boundarySide = dir >= 2 && !transparentCell && (
+                        boolean boundarySide = forceBoundary && dir >= 2 && !transparentCell && (
                             (nx < 0 && cx == 0) || (nx >= cells && cx == cells - 1)
                             || (nz < 0 && cz == 0) || (nz >= cells && cz == cells - 1));
                         if (cullFace(grid, transparent, gridIdx, nx, ny, nz, gridW, cellsY,
