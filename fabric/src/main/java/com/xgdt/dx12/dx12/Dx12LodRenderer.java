@@ -1245,20 +1245,29 @@ public final class Dx12LodRenderer {
     private static final class MeshGpu {
         final LodVoxelMesher.Mesh mesh;
         int opaqueOffset;
-        int glassOffset;
+        /** 水面段的起始顶点（玻璃紧随水面之后）。 */
+        int waterOffset;
         final int opaqueFaces;
+        final int waterFaces;
         final int glassFaces;
+        /**
+         * 混合管线实际要画的面数，从 {@link #waterOffset} 起：
+         * 普通区块是「水 + 玻璃」，原版方阵内是「水」（玻璃留给原版）。
+         */
+        final int glassDrawFaces;
         final AABB aabb;
 
-        MeshGpu(LodVoxelMesher.Mesh mesh, int opaqueOffset, int glassOffset,
-                int opaqueFaces, int glassFaces,
+        MeshGpu(LodVoxelMesher.Mesh mesh, int opaqueOffset, int waterOffset,
+                int opaqueFaces, int waterFaces, int glassFaces, boolean drawGlass,
                 double minX, double minY, double minZ,
                 double maxX, double maxY, double maxZ) {
             this.mesh = mesh;
             this.opaqueOffset = opaqueOffset;
-            this.glassOffset = glassOffset;
+            this.waterOffset = waterOffset;
             this.opaqueFaces = opaqueFaces;
+            this.waterFaces = waterFaces;
             this.glassFaces = glassFaces;
+            this.glassDrawFaces = waterFaces + (drawGlass ? glassFaces : 0);
             this.aabb = new AABB(minX, minY, minZ, maxX, maxY, maxZ);
         }
     }
@@ -1813,7 +1822,7 @@ public final class Dx12LodRenderer {
                     if (gpu.opaqueFaces > 0) {
                         this.voxelOpaqueDraws.add(gpu);
                     }
-                    if (gpu.glassFaces > 0) {
+                    if (gpu.glassDrawFaces > 0) {
                         this.voxelGlassDraws.add(gpu);
                     }
                 }
@@ -2165,7 +2174,7 @@ public final class Dx12LodRenderer {
                     // 不透明面的深度是有效的，遮罩能精确让原版赢，留它们只作为
                     // 原版偶尔漏 section 时的地面兜底。
                     this.voxelSelectedGpu.add(new MeshGpu(mesh, 0, 0,
-                        mesh.opaqueFaces(), innerChunk ? 0 : mesh.glassFaces(),
+                        mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), !innerChunk,
                         worldChunkX * 16.0, minBuildY, worldChunkZ * 16.0,
                         worldChunkX * 16.0 + 16.0, maxBuildY, worldChunkZ * 16.0 + 16.0));
                 }
@@ -2247,7 +2256,7 @@ public final class Dx12LodRenderer {
                     int superWorldX = (camSuperX + dx) * 64;
                     int superWorldZ = (camSuperZ + dz) * 64;
                     this.voxelSelectedGpu.add(new MeshGpu(mesh, 0, 0,
-                        mesh.opaqueFaces(), mesh.glassFaces(),
+                        mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), true,
                         superWorldX, minBuildY, superWorldZ,
                         superWorldX + 64.0, maxBuildY, superWorldZ + 64.0));
                 }
@@ -2346,7 +2355,7 @@ public final class Dx12LodRenderer {
                     // 理论到不了这里（重排后总量一定装得下）；真的越界就丢掉这一块，
                     // 绝不再 clearVoxelCover 把整片 LOD 清空。
                     gpu.opaqueOffset = -1;
-                    gpu.glassOffset = -1;
+                    gpu.waterOffset = -1;
                     continue;
                 }
                 this.voxelMeshOffsets.put(gpu.mesh, at);
@@ -2354,7 +2363,7 @@ public final class Dx12LodRenderer {
                 offset = at;
             }
             gpu.opaqueOffset = offset;
-            gpu.glassOffset = offset + gpu.opaqueFaces * 4;
+            gpu.waterOffset = offset + gpu.opaqueFaces * 4;
             totalOpaque += gpu.opaqueFaces;
             totalVertices = Math.max(totalVertices, offset + countVerts);
         }
@@ -2519,14 +2528,14 @@ public final class Dx12LodRenderer {
         int farFaces = 0;
         for (MeshGpu gpu : this.voxelDrawnGpu) {
             untexturedFaces += gpu.mesh.untexturedFaces();
-            glassFaces += gpu.glassFaces;
+            glassFaces += gpu.glassDrawFaces;
             // 近圈是按区块（16 宽）建的，远景是 4×4 区块超块（64 宽）。
             if (gpu.aabb.maxX - gpu.aabb.minX <= 16.5) {
                 nearMeshes++;
-                nearFaces += gpu.opaqueFaces + gpu.glassFaces;
+                nearFaces += gpu.opaqueFaces + gpu.glassDrawFaces;
             } else {
                 farMeshes++;
-                farFaces += gpu.opaqueFaces + gpu.glassFaces;
+                farFaces += gpu.opaqueFaces + gpu.glassDrawFaces;
             }
         }
         LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
@@ -2692,10 +2701,10 @@ public final class Dx12LodRenderer {
         for (int i = 0; i < draws.size(); i++) {
             MeshGpu g = draws.get(i);
             int offset = (base + i * 5) * 4;
-            data.putInt(offset, (opaque ? g.opaqueFaces : g.glassFaces) * 6);
+            data.putInt(offset, (opaque ? g.opaqueFaces : g.glassDrawFaces) * 6);
             data.putInt(offset + 4, 1);
             data.putInt(offset + 8, 0);
-            data.putInt(offset + 12, opaque ? g.opaqueOffset : g.glassOffset);
+            data.putInt(offset + 12, opaque ? g.opaqueOffset : g.waterOffset);
             data.putInt(offset + 16, 0);
         }
         return base;
@@ -2917,8 +2926,8 @@ public final class Dx12LodRenderer {
             data.putFloat(offset + 28, 0.0f); // boxMax.w 填充
             data.putInt(offset + 32, gpu.opaqueOffset);
             data.putInt(offset + 36, gpu.opaqueFaces * 6);
-            data.putInt(offset + 40, gpu.glassOffset);
-            data.putInt(offset + 44, gpu.glassFaces * 6);
+            data.putInt(offset + 40, gpu.waterOffset);
+            data.putInt(offset + 44, gpu.glassDrawFaces * 6);
             offset += VOXEL_CULL_ENTRY_STRIDE;
         }
         this.voxelCullEntryCount = count;

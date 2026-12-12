@@ -316,7 +316,7 @@ class LodVoxelMesherTest {
         }
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(builder.build(), 0, 0, 0, 0, 0);
         assertTrue(mesh.opaqueFaces() >= 1, "结构要进网格");
-        assertTrue(mesh.glassFaces() >= 1, "悬空结构下方必须补出水面，否则能直接看到天空");
+        assertTrue(mesh.waterFaces() >= 1, "悬空结构下方必须补出水面，否则能直接看到天空");
         assertTrue(facesOnPlane(mesh, 65.0f) >= 1, "水面应画在水方块顶面 y=65");
     }
 

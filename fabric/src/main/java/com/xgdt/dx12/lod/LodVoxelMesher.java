@@ -58,20 +58,22 @@ public final class LodVoxelMesher {
     }
 
     /**
-     * 建网结果：顶点字节（4 顶点 × 32B / 面）、总面数与不透明面数。
+     * 建网结果：顶点字节（4 顶点 × 32B / 面）、总面数与分段面数。
      *
-     * <p>顶点缓冲按「不透明面在前、玻璃面在后」排列：渲染端先用不透明管线画
-     * {@code [0, opaqueFaces)}，高度场之后再用混合管线画剩下的玻璃面，避免玻璃写深度
-     * 把后面的地形挡掉。
+     * <p>顶点缓冲按「不透明面 → 水面 → 玻璃面」排列。水面和玻璃分开，是为了让
+     * 原版视距方阵内的兜底只画水、不画玻璃：玻璃不写深度，覆盖遮罩挡不住它，
+     * 叠在原版玻璃上就是一条条拉长的透明板；水面则即使叠一层也只是稍暗，
+     * 原版漏 section 时还能把水池补上。
      */
-    public record Mesh(byte[] vertices, int faces, int opaqueFaces, int untexturedFaces) {
-        public static final Mesh EMPTY = new Mesh(new byte[0], 0, 0, 0);
+    public record Mesh(byte[] vertices, int faces, int opaqueFaces, int waterFaces,
+                       int untexturedFaces) {
+        public static final Mesh EMPTY = new Mesh(new byte[0], 0, 0, 0, 0);
         /** 区块数据不可用（未生成 / 未保存 / 读盘失败）。和「空气区块」不是一回事。 */
-        public static final Mesh UNAVAILABLE = new Mesh(new byte[0], -1, -1, 0);
+        public static final Mesh UNAVAILABLE = new Mesh(new byte[0], -1, -1, 0, 0);
 
-        /** 玻璃面数。 */
+        /** 玻璃面数（不含水面）。 */
         public int glassFaces() {
-            return this.faces - this.opaqueFaces;
+            return this.faces - this.opaqueFaces - this.waterFaces;
         }
     }
 
@@ -350,6 +352,7 @@ public final class LodVoxelMesher {
         }
 
         Emitter opaqueOut = new Emitter();
+        Emitter waterOut = new Emitter();
         Emitter glassOut = new Emitter();
         // 探针统计：没有 sprite 矩形的面（真·没贴图），用于区分 mip 糊和缺 UV。
         int untexturedFaces = 0;
@@ -523,48 +526,50 @@ public final class LodVoxelMesher {
                         float spanV = height * (float) size;
                         float u = width;
                         float v = height;
+                        // 四角 AO：合并后的矩形只算 4 个角的接触阴影，不改变面数。
+                        float[] ao = faceAo(grid, gridW, cellsY, dir, cx, cy, cz, width, height);
                         switch (dir) {
                             case 0 -> { // DOWN
                                 float x0 = baseX + i * (float) size;
                                 float z0 = baseZ + j * (float) size;
                                 float y = minY + s * (float) size;
                                 emitFace(out, dir, x0, y, z0, x0 + spanU, y, z0 + spanV,
-                                    u, v, color, alpha, rect);
+                                    u, v, color, alpha, rect, ao);
                             }
                             case 1 -> { // UP
                                 float x0 = baseX + i * (float) size;
                                 float z0 = baseZ + j * (float) size;
                                 float y = minY + (s + 1) * (float) size;
                                 emitFace(out, dir, x0, y, z0, x0 + spanU, y, z0 + spanV,
-                                    u, v, color, alpha, rect);
+                                    u, v, color, alpha, rect, ao);
                             }
                             case 2 -> { // NORTH
                                 float x0 = baseX + i * (float) size;
                                 float y0 = minY + j * (float) size;
                                 float z = baseZ + s * (float) size;
                                 emitFace(out, dir, x0, y0, z, x0 + spanU, y0 + spanV, z,
-                                    u, v, color, alpha, rect);
+                                    u, v, color, alpha, rect, ao);
                             }
                             case 3 -> { // SOUTH
                                 float x0 = baseX + i * (float) size;
                                 float y0 = minY + j * (float) size;
                                 float z = baseZ + (s + 1) * (float) size;
                                 emitFace(out, dir, x0, y0, z, x0 + spanU, y0 + spanV, z,
-                                    u, v, color, alpha, rect);
+                                    u, v, color, alpha, rect, ao);
                             }
                             case 4 -> { // WEST
                                 float z0 = baseZ + i * (float) size;
                                 float y0 = minY + j * (float) size;
                                 float x = baseX + s * (float) size;
                                 emitFace(out, dir, x, y0, z0, x, y0 + spanV, z0 + spanU,
-                                    u, v, color, alpha, rect);
+                                    u, v, color, alpha, rect, ao);
                             }
                             default -> { // EAST
                                 float z0 = baseZ + i * (float) size;
                                 float y0 = minY + j * (float) size;
                                 float x = baseX + (s + 1) * (float) size;
                                 emitFace(out, dir, x, y0, z0, x, y0 + spanV, z0 + spanU,
-                                    u, v, color, alpha, rect);
+                                    u, v, color, alpha, rect, ao);
                             }
                         }
                     }
@@ -623,21 +628,24 @@ public final class LodVoxelMesher {
                 if (waterRect == null) {
                     untexturedFaces++;
                 }
-                emitFace(glassOut, 1, x0, y, z0, x1, y, z1, w, h, waterColor, 0, waterRect);
+                emitFace(waterOut, 1, x0, y, z0, x1, y, z1, w, h, waterColor, 0, waterRect, null);
             }
         }
 
         int opaqueFaces = opaqueOut.faces;
-        int totalFaces = opaqueFaces + glassOut.faces;
+        int waterFaces = waterOut.faces;
+        int totalFaces = opaqueFaces + waterFaces + glassOut.faces;
         if (totalFaces == 0) {
             return Mesh.EMPTY;
         }
         int opaqueBytes = opaqueOut.vertex * VERTEX_STRIDE;
+        int waterBytes = waterOut.vertex * VERTEX_STRIDE;
         int glassBytes = glassOut.vertex * VERTEX_STRIDE;
-        byte[] vertices = new byte[opaqueBytes + glassBytes];
+        byte[] vertices = new byte[opaqueBytes + waterBytes + glassBytes];
         System.arraycopy(opaqueOut.out.array(), 0, vertices, 0, opaqueBytes);
-        System.arraycopy(glassOut.out.array(), 0, vertices, opaqueBytes, glassBytes);
-        return new Mesh(vertices, totalFaces, opaqueFaces, untexturedFaces);
+        System.arraycopy(waterOut.out.array(), 0, vertices, opaqueBytes, waterBytes);
+        System.arraycopy(glassOut.out.array(), 0, vertices, opaqueBytes + waterBytes, glassBytes);
+        return new Mesh(vertices, totalFaces, opaqueFaces, waterFaces, untexturedFaces);
     }
 
     /** 玻璃/玻璃板：和 {@link LodRegionCache} 的实心分类保持一致。 */
@@ -785,49 +793,121 @@ public final class LodVoxelMesher {
     private static void emitFace(Emitter e, int dir,
                                  float x0, float y0, float z0,
                                  float x1, float y1, float z1,
-                                 float u, float v, int color, int alpha, float[] rect) {
+                                 float u, float v, int color, int alpha, float[] rect,
+                                 float[] ao) {
         e.ensure(4);
         int o = e.vertex;
+        int c0 = shade(color, ao, 0);
+        int c1 = shade(color, ao, 1);
+        int c2 = shade(color, ao, 2);
+        int c3 = shade(color, ao, 3);
         switch (dir) {
             case 0 -> { // DOWN
-                putAtlas(e.out, o, x0, y0, z0, color, alpha, 0, 0, rect);
-                putAtlas(e.out, o + 1, x1, y0, z0, color, alpha, u, 0, rect);
-                putAtlas(e.out, o + 2, x1, y0, z1, color, alpha, u, v, rect);
-                putAtlas(e.out, o + 3, x0, y0, z1, color, alpha, 0, v, rect);
+                putAtlas(e.out, o, x0, y0, z0, c0, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x1, y0, z0, c1, alpha, u, 0, rect);
+                putAtlas(e.out, o + 2, x1, y0, z1, c2, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x0, y0, z1, c3, alpha, 0, v, rect);
             }
             case 1 -> { // UP
-                putAtlas(e.out, o, x0, y1, z0, color, alpha, 0, 0, rect);
-                putAtlas(e.out, o + 1, x0, y1, z1, color, alpha, 0, v, rect);
-                putAtlas(e.out, o + 2, x1, y1, z1, color, alpha, u, v, rect);
-                putAtlas(e.out, o + 3, x1, y1, z0, color, alpha, u, 0, rect);
+                putAtlas(e.out, o, x0, y1, z0, c0, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x0, y1, z1, c3, alpha, 0, v, rect);
+                putAtlas(e.out, o + 2, x1, y1, z1, c2, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x1, y1, z0, c1, alpha, u, 0, rect);
             }
             case 2 -> { // NORTH
-                putAtlas(e.out, o, x0, y0, z0, color, alpha, 0, 0, rect);
-                putAtlas(e.out, o + 1, x1, y0, z0, color, alpha, u, 0, rect);
-                putAtlas(e.out, o + 2, x1, y1, z0, color, alpha, u, v, rect);
-                putAtlas(e.out, o + 3, x0, y1, z0, color, alpha, 0, v, rect);
+                putAtlas(e.out, o, x0, y0, z0, c0, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x1, y0, z0, c1, alpha, u, 0, rect);
+                putAtlas(e.out, o + 2, x1, y1, z0, c2, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x0, y1, z0, c3, alpha, 0, v, rect);
             }
             case 3 -> { // SOUTH
-                putAtlas(e.out, o, x0, y0, z1, color, alpha, 0, 0, rect);
-                putAtlas(e.out, o + 1, x0, y1, z1, color, alpha, 0, v, rect);
-                putAtlas(e.out, o + 2, x1, y1, z1, color, alpha, u, v, rect);
-                putAtlas(e.out, o + 3, x1, y0, z1, color, alpha, u, 0, rect);
+                putAtlas(e.out, o, x0, y0, z1, c0, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x0, y1, z1, c3, alpha, 0, v, rect);
+                putAtlas(e.out, o + 2, x1, y1, z1, c2, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x1, y0, z1, c1, alpha, u, 0, rect);
             }
             case 4 -> { // WEST
-                putAtlas(e.out, o, x0, y0, z0, color, alpha, 0, 0, rect);
-                putAtlas(e.out, o + 1, x0, y1, z0, color, alpha, 0, v, rect);
-                putAtlas(e.out, o + 2, x0, y1, z1, color, alpha, u, v, rect);
-                putAtlas(e.out, o + 3, x0, y0, z1, color, alpha, u, 0, rect);
+                putAtlas(e.out, o, x0, y0, z0, c0, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x0, y1, z0, c3, alpha, 0, v, rect);
+                putAtlas(e.out, o + 2, x0, y1, z1, c2, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x0, y0, z1, c1, alpha, u, 0, rect);
             }
             default -> { // EAST
-                putAtlas(e.out, o, x1, y0, z0, color, alpha, 0, 0, rect);
-                putAtlas(e.out, o + 1, x1, y0, z1, color, alpha, 0, v, rect);
-                putAtlas(e.out, o + 2, x1, y1, z1, color, alpha, u, v, rect);
-                putAtlas(e.out, o + 3, x1, y1, z0, color, alpha, u, 0, rect);
+                putAtlas(e.out, o, x1, y0, z0, c0, alpha, 0, 0, rect);
+                putAtlas(e.out, o + 1, x1, y0, z1, c1, alpha, 0, v, rect);
+                putAtlas(e.out, o + 2, x1, y1, z1, c2, alpha, u, v, rect);
+                putAtlas(e.out, o + 3, x1, y1, z0, c3, alpha, u, 0, rect);
             }
         }
         e.vertex += 4;
         e.faces++;
+    }
+
+    /**
+     * 四角环境光遮蔽（AO）。远景没有 Voxy 的逐方块光照数据，但只看几何也能拿到
+     * 接触阴影：每个角取「面外侧一层」的三个邻居——两个边邻居 + 对角邻居，
+     * 两个边邻居都被挡住最暗，全空最亮。
+     *
+     * <p>AO 只改顶点色亮度、不改 alpha（alpha 还是材质标记），所以水面/玻璃的
+     * 渲染分支不受影响；贪心合并也照旧（AO 在合并后的矩形四角上算，不参与 key）。
+     */
+    private static float[] faceAo(long[] grid, int gridW, int cellsY, int dir,
+                                  int cx, int cy, int cz, int width, int height) {
+        float[] out = new float[4];
+        // 水平面：u=x, v=z；南北面：u=x, v=y；东西面：u=z, v=y。
+        int uMin = dir >= 4 ? cz : cx;
+        int vMin = dir <= 1 ? cz : cy;
+        int uMax = uMin + width - 1;
+        int vMax = vMin + height - 1;
+        for (int k = 0; k < 4; k++) {
+            boolean maxU = (k == 1 || k == 2);
+            boolean maxV = (k >= 2);
+            int bu = maxU ? uMax : uMin;
+            int bv = maxV ? vMax : vMin;
+            int du = maxU ? 1 : -1;
+            int dv = maxV ? 1 : -1;
+            boolean s1 = aoSolid(grid, gridW, cellsY, dir, cx, cy, cz, bu + du, bv);
+            boolean s2 = aoSolid(grid, gridW, cellsY, dir, cx, cy, cz, bu, bv + dv);
+            boolean co = aoSolid(grid, gridW, cellsY, dir, cx, cy, cz, bu + du, bv + dv);
+            int level = (s1 && s2) ? 0 : 3 - (s1 ? 1 : 0) - (s2 ? 1 : 0) - (co ? 1 : 0);
+            out[k] = 0.55f + level * 0.15f;
+        }
+        return out;
+    }
+
+    /** AO 采样：{@code (u,v)} 是面平面内的格坐标，映射回外侧一层的世界格。 */
+    private static boolean aoSolid(long[] grid, int gridW, int cellsY, int dir,
+                                   int cx, int cy, int cz, int u, int v) {
+        int x;
+        int y;
+        int z;
+        switch (dir) {
+            case 0 -> { x = u; y = cy - 1; z = v; }
+            case 1 -> { x = u; y = cy + 1; z = v; }
+            case 2 -> { x = u; y = v; z = cz - 1; }
+            case 3 -> { x = u; y = v; z = cz + 1; }
+            case 4 -> { x = cx - 1; y = v; z = u; }
+            default -> { x = cx + 1; y = v; z = u; }
+        }
+        if (y < 0 || y >= cellsY || x < -1 || x > gridW - 2 || z < -1 || z > gridW - 2) {
+            return false;
+        }
+        return grid[cellIndex(x, y, z, gridW)] != -1L;
+    }
+
+    /** 把 AO 乘进顶点 RGB；{@code ao == null} 表示不遮蔽。 */
+    private static int shade(int color, float[] ao, int corner) {
+        if (ao == null) {
+            return color;
+        }
+        float f = ao[corner];
+        if (f >= 0.999f) {
+            return color;
+        }
+        int r = Math.round(((color >> 16) & 0xFF) * f);
+        int g = Math.round(((color >> 8) & 0xFF) * f);
+        int b = Math.round((color & 0xFF) * f);
+        return (Math.min(255, r) << 16) | (Math.min(255, g) << 8) | Math.min(255, b);
     }
 
     // ------------------------------------------------------------------
