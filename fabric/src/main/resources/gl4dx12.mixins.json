@@ -19,6 +19,7 @@
         "CameraUpdateDebugMixin",
         "CameraFarPlaneMixin",
         "FogRendererUpdateDebugMixin",
+        "FogRendererLodMixin",
         "SectionRenderDispatcherGetSliceDebugMixin",
         "SectionRenderDispatcherRtGeometryMixin",
         "MinecraftRenderFrameProfMixin",

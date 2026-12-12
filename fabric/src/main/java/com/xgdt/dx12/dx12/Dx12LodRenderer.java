@@ -1724,9 +1724,13 @@ public final class Dx12LodRenderer {
         // 上留下一条天空蓝带。LodFogRange 负责取较小值，这里再做每帧 8 格的缓动，
         // 避免环数一跳雾墙就整体前后跳一下。
         float fogTarget = LodFogRange.far(this.voxelCoverRadius, geomRadius);
-        if (this.voxelFogRadius <= 0.0f || fogTarget < this.voxelFogRadius) {
-            // 覆盖缩小（或刚开始加载）时立刻收回：雾比几何远就会露边。
+        if (this.voxelFogRadius <= 0.0f) {
             this.voxelFogRadius = fogTarget;
+        } else if (fogTarget < this.voxelFogRadius) {
+            // 覆盖变小时每帧最多收 16 格，不再一帧跳到新值：后台补网格的瞬间
+            // 覆盖算小了一次，雾就整段收进来、下一帧又推回去，看起来像远景被
+            // 重新加载。慢慢收能把这种瞬态抹平；真正的边界仍在几帧内对齐。
+            this.voxelFogRadius = Math.max(fogTarget, this.voxelFogRadius - 16.0f);
         } else {
             // 覆盖变大时缓慢外扩，避免雾墙整段跳出去。
             this.voxelFogRadius = Math.min(fogTarget, this.voxelFogRadius + 8.0f);
@@ -2003,12 +2007,11 @@ public final class Dx12LodRenderer {
         int camChunkZ = Math.floorDiv(cameraBlockZ >> 4, VOXEL_CENTER_SNAP_CHUNKS)
             * VOXEL_CENTER_SNAP_CHUNKS;
         boolean moved = camChunkX != this.voxelBuiltChunkX || camChunkZ != this.voxelBuiltChunkZ;
-        if (moved) {
-            // 换中心后请求窗口重新从「已画完整环」起步，避免一次性把新中心周围
-            // 所有环都塞进队列；请求前沿本身仍会在后台空闲时继续向前爬。
-            this.voxelRequestRing = 0;
-            this.voxelFarRequestRing = 0;
-        }
+        // 换中心时不要把请求前沿清零。清零后 requestFar 会从 nearSuperRadius+4 重新
+        // 一圈圈爬，这期间远景循环只“考虑”内圈十几环，覆盖半径会从 2048 瞬间掉到
+        // 576、雾跟着收进来，看起来就是整片远景重新加载一遍；等前沿爬回来又恢复。
+        // 请求前沿只是「后台已经排到第几环」，换中心后同一环号仍然有效（世界方块
+        // 没变，绝大多数网格都命中缓存），保持它才能让远处一直有人画。
         boolean stale = completed != this.voxelBuiltCompleted || voxelRadius != this.voxelBuiltRadius;
         // 请求前沿还没推到目标半径时必须继续推进。注意这里用独立的请求前沿，
         // 不再用「完整环」：某一块永久缺失时完整环会卡住，但请求仍要继续。
@@ -2165,9 +2168,13 @@ public final class Dx12LodRenderer {
         }
         this.voxelFarRequestRing = requestFar;
         // P1：远景同样不再整环回滚，缺的超块单独跳过。
-        boolean farRingsComplete = true;
+        // 覆盖半径取「最外侧 90% 完整的环」，而不是「从内圈起第一个缺口」：
+        // 换中心时新进入内环的个别超块还没建好，若按第一个缺口算，覆盖会瞬间
+        // 从 2048 掉到 576，雾跟着收进来——看起来就是远景整片重新加载。取最外侧
+        // 完整环时，内环一两个临时缺口不影响雾，外缘缺块最多让覆盖少 64 格。
         for (int d = nearSuperRadius; d < requestFar; d++) {
-            boolean ringComplete = true;
+            int ringCells = 0;
+            int ringDrawn = 0;
             boolean budgetHit = false;
             // 远景超块精度策略见 LodRingQuality.superShift：高画质 512~1088 用
             // 2 方块、1088 外用 4 方块。这里以前误写成 shift2/3（=4/8 方块），
@@ -2187,17 +2194,19 @@ public final class Dx12LodRenderer {
                         && dz >= -nearSuperRadius && dz < nearSuperRadius) {
                         continue;
                     }
+                    ringCells++;
                     LodVoxelMesher.Mesh mesh = cache.getRegion(camSuperX + dx,
                         camSuperZ + dz, 4, shift);
                     if (mesh == null || mesh == LodVoxelMesher.Mesh.UNAVAILABLE) {
-                        ringComplete = false;
                         continue;
                     }
+                    ringDrawn++;
                     if (mesh.faces() == 0) {
                         continue;
                     }
                     if (totalFaces + mesh.faces() > maxFaces) {
                         budgetHit = true;
+                        ringDrawn--;
                         continue;
                     }
                     if (count == selected.length) {
@@ -2215,13 +2224,8 @@ public final class Dx12LodRenderer {
                         superWorldX + 64.0, maxBuildY, superWorldZ + 64.0));
                 }
             }
-            if (farRingsComplete) {
-                if (ringComplete && !budgetHit) {
-                    farOuterRing = d + 1;
-                } else {
-                    // 只停止「连续完整环」计数，本环和更外圈已经建好的超块照常保留。
-                    farRingsComplete = false;
-                }
+            if (!budgetHit && ringCells > 0 && ringDrawn * 10 >= ringCells * 9) {
+                farOuterRing = d + 1;
             }
         }
         // P1：删掉「新覆盖比旧覆盖小就继续用旧几何」的整环回滚。现在每一块都独立

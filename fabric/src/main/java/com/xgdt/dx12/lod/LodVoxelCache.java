@@ -28,13 +28,15 @@ public final class LodVoxelCache {
     private static final Logger LOGGER = LoggerFactory.getLogger("Dx12LodCache");
 
     /**
-     * 已建好网格的区块上限。体素铺到 1024 方块约需 16641 块（近处大、远处小，
-     * 平均每块几十 KB）；日志里 20000 仍会频繁淘汰/重建（完成数涨到 33000），
-     * 36000 覆盖「当前位置 + 移动前的旧位置」，避免一边建一边丢导致每帧重拷贝。
-     * 现在内圈也参与建网，且同一个区块会因 LOD 档位变化出现多个 shift 变体，
-     * 提高到 60000，避免运行中把仍在显示的网格淘汰后反复重建。
+     * 已建好网格的区块上限。
+     *
+     * <p>当前可见集合约 4087 个近区块（16×64 方阵）+ 3713 个远景超块；同一个区块
+     * 移动中会留下 shift0/shift1 两个变体，再加一次换中心前的旧位置，约 1.6 万。
+     * 留到 2.4 万足够覆盖「当前 + 上一位置」，又不会像以前 6 万那样在长距离飞行
+     * 后把几 GB 顶点字节全留在堆里（F3 里 20GB 堆被吃满、分配速率 244MB/s）。
+     * LRU 淘汰的只会是已离开视野的旧网格，不会淘汰正在画的那一批。
      */
-    private static final int MAX_MESHES = 60000;
+    private static final int MAX_MESHES = 24000;
     /** 确认读不到数据的区块上限，避免反复重读同一个未生成的区块。 */
     private static final int MAX_MISSING = 32768;
     /** 后台建网线程数。CPU 有 20 线程，3 条太慢：远景一圈圈长出来要几十秒。 */
@@ -52,11 +54,11 @@ public final class LodVoxelCache {
     }
 
     /**
-     * 远景超级块网格上限。2048 半径约 4225 个 4×4 区块超块；现在远景按距离
-     * 有 shift 2/3/4 三种档位，同一个超块移动中会留下不同档位的缓存，
-     * 8192 会被打满并开始淘汰正在显示的远景 → 远处反复重建/闪洞。提高到 16384。
+     * 远景超级块网格上限。2048 半径约 3713 个 4×4 区块超块；按距离有 shift1/2
+     * 两种档位，同一个超块移动中会留下两个变体。1 万可以放下「当前 + 上一位置」，
+     * 同时避免旧变体无限堆积。
      */
-    private static final int MAX_REGION_MESHES = 16384;
+    private static final int MAX_REGION_MESHES = 10000;
 
     private final Map<Key, LodVoxelMesher.Mesh> ready = Collections.synchronizedMap(
         new LinkedHashMap<Key, LodVoxelMesher.Mesh>(1024, 0.75f, true) {
