@@ -43,28 +43,58 @@ import net.minecraft.util.Mth;
  * 固定显示当前实际后端。
  */
 public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
-    // ---- 尺寸 ----
-    private static final int TOP_BAR_HEIGHT = 28;
-    private static final int ROW_HEIGHT = 21;
-    private static final int CONTROL_RIGHT_PADDING = 6;
-    private static final int SLIDER_WIDTH = 90;
-    private static final int SLIDER_HEIGHT = 10;
-    private static final int SLIDER_THUMB_WIDTH = 4;
-    private static final int VALUE_GAP = 6;
-    private static final int CHECKBOX_SIZE = 10;
+    // ---- 尺寸（玻璃拟态：大圆角 + 充足留白）----
+    private static final int MARGIN = 12;
+    private static final int PANEL_GAP = 10;
+    private static final int PANEL_RADIUS = 20;
+    private static final int PANEL_PADDING = 16;
+    private static final int BRAND_HEIGHT = 48;
+    private static final int NAV_ITEM_HEIGHT = 32;
+    private static final int NAV_ITEM_GAP = 6;
+    private static final int ROW_HEIGHT = 34;
+    private static final int ROW_GAP = 8;
+    private static final int ROW_PITCH = ROW_HEIGHT + ROW_GAP;
+    private static final int ROW_RADIUS = 16;
+    private static final int CONTROL_RIGHT_PADDING = 14;
+    private static final int HEADER_HEIGHT = 46;
+    private static final int SLIDER_WIDTH = 96;
+    private static final int SLIDER_TRACK_HEIGHT = 6;
+    private static final int SLIDER_THUMB_SIZE = 16;
+    private static final int VALUE_GAP = 10;
+    private static final int SWITCH_WIDTH = 40;
+    private static final int SWITCH_HEIGHT = 22;
+    private static final int BUTTON_HEIGHT = 34;
+    private static final int CLOSE_SIZE = 30;
+    private static final int SEARCH_HEIGHT = 30;
 
-    // ---- 配色（RSO 深色主题）----
+    // ---- 动画时长（150ms-300ms，easeOutCubic）----
+    private static final long ANIM_FAST = 160_000_000L;
+    private static final long ANIM_NORMAL = 220_000_000L;
+
+    // ---- 玻璃配色：半透明深色遮罩 + 极低透明度层次 ----
     private static final int TEXT = 0xFFFFFFFF;
-    private static final int TEXT_DIM = 0xFFA0A4A8;
-    private static final int ACCENT = 0xFF4FC3F7;
-    private static final int ROW_BG = 0x40000000;
-    private static final int ROW_BG_HOVER = 0xE0000000;
-    private static final int FIELD_BG = 0x60000000;
-    private static final int FIELD_BORDER = 0x30FFFFFF;
-    private static final int NAV_HOVER = 0x18FFFFFF;
-    private static final int NAV_SELECTED = 0x33FFFFFF;
+    private static final int TEXT_DIM = 0xFF9AA4AF;
+    private static final int TEXT_MUTED = 0xFF6C757E;
+    private static final int ACCENT = 0xFF7CD4FD;
+    private static final int ROW_BG = 0x10FFFFFF;
+    private static final int ROW_BG_HOVER = 0x1FFFFFFF;
+    private static final int PANEL_TOP = 0x5E10161D;
+    private static final int PANEL_BOTTOM = 0x8C090C11;
+    private static final int NAV_TOP = 0x6611171F;
+    private static final int NAV_BOTTOM = 0x990A0D12;
+    private static final int SHADOW = 0x33000000;
+    private static final int FIELD_BG = 0x26FFFFFF;
+    private static final int FIELD_BG_FOCUS = 0x38FFFFFF;
 
     private final List<Row> allRows = new ArrayList<>();
+    /** Tab 切换时内容区的滑动位移动画（0→1，easeOutCubic）。 */
+    private final Anim tabAnim = new Anim();
+    /** 左侧导航每个分组的悬停 / 选中缓动。 */
+    private final Map<Category, Anim> navAnims = new HashMap<>();
+    /** 底部按钮与光影页按钮的悬停缓动。 */
+    private final Anim applyAnim = new Anim();
+    private final Anim doneAnim = new Anim();
+    private final Anim shaderAnim = new Anim();
 
     private Category category = Category.DISPLAY;
     private OptionInstance<Integer> fullscreenResolution;
@@ -106,6 +136,8 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private int contentY;
     private int contentW;
     private int contentH;
+    /** 列表可视区域底边（页脚按钮上方），绘制与命中测试共用。 */
+    private int listBottom;
 
     private int searchX;
     private int searchY;
@@ -557,17 +589,25 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     @Override
     public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float a) {
-        // 背景保持透明：直接使用父类的世界/全景背景，不再额外蒙一层灰色。
+        // 世界/全景背景交给父类；玻璃面板绘制在它之上的 stratum 里。
         super.extractBackground(graphics, mouseX, mouseY, a);
+        // 父类在 menuBackgroundBlurriness >= 1 时已经模糊过一次（一帧只能模糊一次），
+        // 因此只有在它没有模糊时才补一次，保证背景一定是高斯模糊的。
+        if (this.minecraft.options.getMenuBackgroundBlurriness() < 1) {
+            graphics.nextStratum();
+            graphics.blurBeforeThisStratum();
+        }
     }
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float a) {
         this.layout();
 
-        // 仅在顶部栏铺一层半透明底色，整屏保持透明（可看到背后的世界/全景）。
-        graphics.fill(0, 0, this.width, TOP_BAR_HEIGHT, 0x90000000);
-        graphics.fill(0, TOP_BAR_HEIGHT - 1, this.width, TOP_BAR_HEIGHT, 0x30FFFFFF);
+        // 两块玻璃面板：柔和投影 + 半透明渐变遮罩（不再是纯色）。
+        this.drawGlassPanel(graphics, this.navX, this.navY, this.navW, this.navH,
+            NAV_TOP, NAV_BOTTOM);
+        this.drawGlassPanel(graphics, this.contentX, this.contentY, this.contentW,
+            this.contentH, PANEL_TOP, PANEL_BOTTOM);
 
         this.drawTopBar(graphics, mouseX, mouseY);
         this.drawNav(graphics, mouseX, mouseY);
@@ -576,111 +616,133 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     }
 
     private void layout() {
-        this.navW = Mth.clamp(this.width / 6, 104, 170);
-        this.navX = 6;
-        this.navY = TOP_BAR_HEIGHT + 8;
-        this.navH = Math.max(20, this.height - this.navY - 34);
+        this.navW = Mth.clamp(this.width / 6, 140, 200);
+        this.navX = MARGIN;
+        this.navY = MARGIN;
+        this.navH = Math.max(60, this.height - 2 * MARGIN);
 
-        this.searchX = 8;
-        this.searchY = 6;
-        this.searchW = Math.min(170, Math.max(110, this.navW + 14));
-        this.searchH = 16;
+        this.searchX = this.navX + PANEL_PADDING;
+        this.searchW = Math.max(60, this.navW - 2 * PANEL_PADDING);
+        this.searchH = SEARCH_HEIGHT;
+        this.searchY = this.navY + PANEL_PADDING + BRAND_HEIGHT;
 
-        this.closeX = this.width - 22;
-        this.closeY = 7;
+        this.contentX = this.navX + this.navW + PANEL_GAP;
+        this.contentY = MARGIN;
+        this.contentW = Math.max(160, this.width - this.contentX - MARGIN);
+        this.contentH = Math.max(80, this.height - 2 * MARGIN);
+        this.listBottom = this.contentY + this.contentH - PANEL_PADDING - BUTTON_HEIGHT - 14;
 
-        this.contentX = this.navX + this.navW + 14;
-        this.contentY = TOP_BAR_HEIGHT + 4;
-        this.contentW = Math.max(120, this.width - this.contentX - 8);
-        this.contentH = Math.max(40, this.height - this.contentY - 32);
+        this.closeX = this.contentX + this.contentW - PANEL_PADDING - CLOSE_SIZE;
+        this.closeY = this.contentY + PANEL_PADDING - 4;
 
-        this.applyH = 18;
-        this.doneH = 18;
-        this.applyW = this.font.width("Apply") + 18;
-        this.doneW = this.font.width(CommonComponents.GUI_DONE) + 18;
-        this.doneX = this.width - 8 - this.doneW;
-        this.doneY = this.height - 6 - this.doneH;
-        this.applyX = this.doneX - 6 - this.applyW;
+        this.applyH = BUTTON_HEIGHT;
+        this.doneH = BUTTON_HEIGHT;
+        this.applyW = this.font.width("Apply") + 36;
+        this.doneW = this.font.width(CommonComponents.GUI_DONE) + 36;
+        this.doneX = this.contentX + this.contentW - PANEL_PADDING - this.doneW;
+        this.doneY = this.contentY + this.contentH - PANEL_PADDING - this.doneH;
+        this.applyX = this.doneX - PANEL_GAP - this.applyW;
         this.applyY = this.doneY;
 
-        this.shaderButtonW = Math.min(220, this.contentW - 40);
-        this.shaderButtonH = 20;
+        this.shaderButtonW = Math.min(240, this.contentW - 48);
+        this.shaderButtonH = BUTTON_HEIGHT;
         this.shaderButtonX = this.contentX + (this.contentW - this.shaderButtonW) / 2;
-        this.shaderButtonY = this.contentY + 46;
+        this.shaderButtonY = this.contentY + 78;
 
         List<Row> shown = this.shownRows();
         if (this.isSupportPage()) {
-            int visibleHeight = Math.max(0, this.contentY + this.contentH - this.supportListTop());
+            int visible = Math.max(0, this.listBottom - this.supportListTop());
             this.maxScroll = Math.max(0,
-                this.supportEntries().size() * ROW_HEIGHT - visibleHeight);
+                this.supportEntries().size() * ROW_PITCH - ROW_GAP - visible);
         } else if (this.isShaderPage()) {
             this.maxScroll = 0;
         } else {
-            int visibleHeight = Math.max(0, this.contentY + this.contentH - this.rowsTop());
-            this.maxScroll = Math.max(0, shown.size() * ROW_HEIGHT - visibleHeight);
+            int visible = Math.max(0, this.listBottom - this.rowsTop());
+            this.maxScroll = Math.max(0, shown.size() * ROW_PITCH - ROW_GAP - visible);
         }
         this.scroll = Mth.clamp(this.scroll, 0, this.maxScroll);
     }
 
     private void drawTopBar(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
-        // 搜索框
-        graphics.fill(this.searchX, this.searchY, this.searchX + this.searchW,
-            this.searchY + this.searchH, FIELD_BG);
-        graphics.outline(this.searchX, this.searchY, this.searchW, this.searchH,
-            this.searchFocused ? 0x80FFFFFF : FIELD_BORDER);
-        int iconX = this.searchX + 5;
-        int iconY = this.searchY + 5;
-        graphics.outline(iconX, iconY, 7, 7, this.searchFocused ? TEXT : TEXT_DIM);
-        graphics.fill(iconX + 6, iconY + 6, iconX + 10, iconY + 7, TEXT_DIM);
+        // 搜索框：胶囊圆角 + 聚焦光晕（无硬边框）。
+        int radius = this.searchH / 2;
+        if (this.searchFocused) {
+            roundedRect(graphics, this.searchX - 2, this.searchY - 2,
+                this.searchW + 4, this.searchH + 4, radius + 2, alphaMul(ACCENT, 0.22f));
+        }
+        roundedRect(graphics, this.searchX, this.searchY, this.searchW, this.searchH, radius,
+            this.searchFocused ? FIELD_BG_FOCUS : FIELD_BG);
+
+        int iconX = this.searchX + 14;
+        int iconY = this.searchY + this.searchH / 2 - 2;
+        int iconColor = this.searchFocused ? TEXT : TEXT_DIM;
+        roundedRect(graphics, iconX - 4, iconY - 4, 9, 9, 5, iconColor);
+        graphics.fill(iconX + 4, iconY + 4, iconX + 8, iconY + 6, iconColor);
+
         String text = this.search.isEmpty() ? "Search options..." : this.search;
-        int textColor = this.search.isEmpty() ? 0xFF70757A : TEXT;
-        graphics.text(this.font, text, this.searchX + 18, this.searchY + 4, textColor);
+        int textColor = this.search.isEmpty() ? TEXT_MUTED : TEXT;
+        int textY = this.searchY + (this.searchH - this.font.lineHeight) / 2;
+        graphics.text(this.font, text, this.searchX + 26, textY, textColor);
         if (this.searchFocused && (System.currentTimeMillis() / 500L) % 2L == 0L) {
-            int caretX = this.searchX + 18 + this.font.width(text);
-            graphics.fill(caretX, this.searchY + 3, caretX + 1, this.searchY + 13, TEXT);
+            int caretX = this.searchX + 26 + this.font.width(text);
+            graphics.fill(caretX, this.searchY + 8, caretX + 1,
+                this.searchY + this.searchH - 8, TEXT);
         }
 
-        // 右上角：后端名称 + 关闭
+        // 右上角：后端名称 + 圆角关闭按钮。
         Component backend = Component.literal("DirectX 12");
         int backendW = this.font.width(backend);
-        graphics.text(this.font, backend, this.closeX - 10 - backendW, this.searchY + 4, ACCENT);
-        int color = this.isInside(mouseX, mouseY, this.closeX - 3, this.closeY - 2, 14, 14)
-            ? TEXT : TEXT_DIM;
+        int backendY = this.closeY + (CLOSE_SIZE - this.font.lineHeight) / 2;
+        graphics.text(this.font, backend, this.closeX - 12 - backendW, backendY, ACCENT);
+
+        boolean closeHovered = this.isInside(mouseX, mouseY, this.closeX, this.closeY,
+            CLOSE_SIZE, CLOSE_SIZE);
+        roundedRect(graphics, this.closeX, this.closeY, CLOSE_SIZE, CLOSE_SIZE,
+            CLOSE_SIZE / 2, alphaMul(0xFFFFFFFF, closeHovered ? 0.16f : 0.06f));
+        int color = closeHovered ? TEXT : TEXT_DIM;
+        int cx = this.closeX + CLOSE_SIZE / 2;
+        int cy = this.closeY + CLOSE_SIZE / 2;
         for (int i = 0; i < 8; i++) {
-            graphics.fill(this.closeX + i, this.closeY + i, this.closeX + i + 1,
-                this.closeY + i + 1, color);
-            graphics.fill(this.closeX + 7 - i, this.closeY + i, this.closeX + 8 - i,
-                this.closeY + i + 1, color);
+            graphics.fill(cx - 4 + i, cy - 4 + i, cx - 3 + i, cy - 3 + i, color);
+            graphics.fill(cx + 3 - i, cy - 4 + i, cx + 4 - i, cy - 3 + i, color);
         }
     }
 
     private void drawNav(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
-        graphics.fill(this.navX, this.navY, this.navX + this.navW, this.navY + this.navH,
-            0x28000000);
+        int x = this.navX + PANEL_PADDING;
+        int y = this.navY + PANEL_PADDING;
 
-        int x = this.navX + 10;
-        int y = this.navY + 8;
+        // 品牌行：圆角图标 + 名称（无硬分割线，靠留白分层）。
+        roundedRect(graphics, x, y + 2, 24, 24, 8, alphaMul(ACCENT, 0.26f));
+        roundedRect(graphics, x + 7, y + 9, 10, 10, 3, ACCENT);
+        graphics.text(this.font, "DirectXmod", x + 34, y + 3, TEXT);
+        graphics.text(this.font, "26.2", x + 34, y + 14, TEXT_DIM);
+
         boolean chinese = this.isChinese();
-        // 分组图标
-        graphics.fill(x, y + 1, x + 10, y + 11, 0x593F8FD0);
-        graphics.fill(x + 2, y + 3, x + 8, y + 9, ACCENT);
-        graphics.text(this.font, "DirectXmod", x + 15, y + 1, TEXT);
-        graphics.text(this.font, "26.2", x + 15, y + 12, TEXT_DIM);
-        y += 30;
-
+        int itemX = this.navX + 10;
+        int itemW = this.navW - 20;
+        int itemY = this.navItemTop();
         for (Category cat : Category.values()) {
             boolean selected = this.search.isEmpty() && cat == this.category;
-            boolean hovered = this.isInside(mouseX, mouseY, x, y, this.navW - 20, 20);
-            int bg = selected ? NAV_SELECTED : hovered ? NAV_HOVER : 0;
-            if (bg != 0) {
-                graphics.fill(x, y, x + this.navW - 20, y + 20, bg);
-            }
-            if (selected) {
-                graphics.fill(x, y, x + 2, y + 20, ACCENT);
-            }
-            graphics.text(this.font, cat.label(chinese), x + 10, y + 6, selected ? TEXT : TEXT_DIM);
-            y += 22;
+            boolean hovered = this.isInside(mouseX, mouseY, itemX, itemY,
+                itemW, NAV_ITEM_HEIGHT);
+            Anim anim = this.navAnims.computeIfAbsent(cat, key -> new Anim());
+            float hover = anim.target(hovered && !selected ? 1f : 0f, ANIM_FAST);
+            int bg = selected
+                ? alphaMul(ACCENT, 0.16f + 0.06f * hover)
+                : alphaMul(0xFFFFFFFF, 0.045f + 0.05f * hover);
+            // 胶囊卡片：16px 圆角，选中态用极低透明度底色差而非硬竖条。
+            roundedRect(graphics, itemX, itemY, itemW, NAV_ITEM_HEIGHT, 16, bg);
+            int textColor = selected ? ACCENT : lerpColor(TEXT_DIM, TEXT, hover);
+            graphics.text(this.font, cat.label(chinese), itemX + 14,
+                itemY + (NAV_ITEM_HEIGHT - this.font.lineHeight) / 2, textColor);
+            itemY += NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
         }
+    }
+
+    /** 导航第一项的绘制/命中起点（搜索框下方留白 14px）。 */
+    private int navItemTop() {
+        return this.searchY + this.searchH + 14;
     }
 
     /**
@@ -688,83 +750,229 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
      * 否则状态行占位会让点击区域整体偏移。
      */
     private int rowsTop() {
-        int top = this.contentY + 26
-            + (this.options.isRestartRequiredToApplyVideoSettings() ? 12 : 0);
+        int top = this.contentY + HEADER_HEIGHT;
+        if (this.options.isRestartRequiredToApplyVideoSettings()) {
+            top += 14;
+        }
         if (this.showsNgxStatusLine()) {
-            top += 12;
+            top += 14;
         }
         if (this.showsXessStatusLine()) {
-            top += 12;
+            top += 14;
         }
         return top;
     }
 
     private void drawContent(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
+        // Tab 切换：所有子页统一自右侧缓动滑入（easeOutCubic，220ms）。
+        // 首次调用会把动画值初始化为 1（无偏移），之后切 Tab 时由点击逻辑重置为 0。
+        this.tabAnim.target(1f, ANIM_NORMAL);
+        float slide = 1f - this.tabAnim.value();
+        int shift = (int) (slide * 16f);
+        var pose = graphics.pose();
+        pose.pushMatrix();
+        pose.translate(shift, 0f);
+
         if (this.isSupportPage()) {
             this.drawSupportPage(graphics);
+            pose.popMatrix();
             return;
         }
         if (this.isShaderPage()) {
             this.drawShaderPage(graphics, mouseX, mouseY);
+            pose.popMatrix();
             return;
         }
         List<Row> shown = this.shownRows();
         boolean restart = this.options.isRestartRequiredToApplyVideoSettings();
 
+        int titleX = this.contentX + PANEL_PADDING;
         Component title = this.search.isEmpty()
             ? this.category.label(this.isChinese())
             : Component.literal("Search: " + this.search);
-        graphics.centeredText(this.font, title, this.contentX + this.contentW / 2,
-            this.contentY + 4, TEXT);
+        graphics.text(this.font, title, titleX, this.contentY + 20, TEXT);
+
+        int statusY = this.contentY + 34;
         if (restart) {
-            graphics.centeredText(this.font, Component.translatable("options.restartRequired"),
-                this.contentX + this.contentW / 2, this.contentY + 16, 0xFFFFD37A);
+            graphics.text(this.font, Component.translatable("options.restartRequired"),
+                titleX, statusY, 0xFFFFD37A);
+            statusY += 14;
+        }
+        if (this.showsNgxStatusLine()) {
+            graphics.text(this.font, Component.literal(this.ngxStatusLine()),
+                titleX, statusY, TEXT_DIM);
+            statusY += 14;
+        }
+        if (this.showsXessStatusLine()) {
+            graphics.text(this.font, Component.literal(this.xessStatusLine()),
+                titleX, statusY, TEXT_DIM);
         }
 
         int rowTop = this.rowsTop();
-        int statusY = this.contentY + 16 + (restart ? 12 : 0);
-        if (this.showsNgxStatusLine()) {
-            graphics.centeredText(this.font, Component.literal(this.ngxStatusLine()),
-                this.contentX + this.contentW / 2, statusY, TEXT_DIM);
-            statusY += 12;
-        }
-        if (this.showsXessStatusLine()) {
-            graphics.centeredText(this.font, Component.literal(this.xessStatusLine()),
-                this.contentX + this.contentW / 2, statusY, TEXT_DIM);
-        }
-        int rowX = this.contentX;
-        int rowW = this.contentW - 8;
+        int rowX = this.contentX + 12;
+        int rowW = this.contentW - 24;
         int rowRight = rowX + rowW;
 
         graphics.enableScissor(this.contentX, rowTop, this.contentX + this.contentW,
-            this.contentY + this.contentH);
+            this.listBottom);
         for (int i = 0; i < shown.size(); i++) {
             Row row = shown.get(i);
-            int y = rowTop + i * ROW_HEIGHT - this.scroll;
-            if (y + ROW_HEIGHT <= rowTop || y >= this.contentY + this.contentH) {
+            int y = rowTop + i * ROW_PITCH - this.scroll;
+            if (y + ROW_HEIGHT <= rowTop || y >= this.listBottom) {
                 continue;
             }
             boolean hovered = this.isInside(mouseX, mouseY, rowX, Math.max(y, rowTop),
-                rowW, ROW_HEIGHT) && mouseY >= rowTop
-                && mouseY < this.contentY + this.contentH;
+                rowW, ROW_HEIGHT) && mouseY >= rowTop && mouseY < this.listBottom;
             this.drawRow(graphics, row, rowX, y, rowRight, hovered);
         }
         graphics.disableScissor();
 
+        pose.popMatrix();
+
         this.drawScrollBar(graphics, rowTop);
     }
 
-    /** 右侧竖直滚动条（选项列表与 DX 支持页共用）。 */
+    /** 右侧竖直滚动条（选项列表与 DX 支持页共用）：圆角轨道 + 圆角滑块。 */
     private void drawScrollBar(GuiGraphicsExtractor graphics, int barTop) {
         if (this.maxScroll <= 0) {
             return;
         }
-        int barX = this.contentX + this.contentW - 3;
-        int barHeight = Math.max(10, this.contentY + this.contentH - barTop);
-        graphics.fill(barX, barTop, barX + 2, barTop + barHeight, 0x20FFFFFF);
-        int thumbHeight = Math.max(12, barHeight * barHeight / (barHeight + this.maxScroll));
+        int barW = 6;
+        int barX = this.contentX + this.contentW - barW - 6;
+        int barHeight = Math.max(10, this.listBottom - barTop);
+        roundedRect(graphics, barX, barTop, barW, barHeight, barW / 2, 0x1FFFFFFF);
+        int thumbHeight = Math.max(24, barHeight * barHeight / (barHeight + this.maxScroll));
         int thumbY = barTop + (barHeight - thumbHeight) * this.scroll / this.maxScroll;
-        graphics.fill(barX, thumbY, barX + 2, thumbY + thumbHeight, 0x80FFFFFF);
+        roundedRect(graphics, barX, thumbY, barW, thumbHeight, barW / 2, 0x99FFFFFF);
+    }
+
+    // ------------------------------------------------------------------
+    // 玻璃面板 / 圆角 / 缓动 基础绘制
+    // ------------------------------------------------------------------
+
+    /** 一块带柔和投影的玻璃面板（顶部到自身底部的半透明渐变）。 */
+    private void drawGlassPanel(GuiGraphicsExtractor graphics, int x, int y, int w, int h,
+                                int topColor, int bottomColor) {
+        roundedRect(graphics, x - 2, y + 6, w + 4, h, PANEL_RADIUS + 4, SHADOW);
+        roundedGradient(graphics, x, y, w, h, PANEL_RADIUS, topColor, bottomColor);
+    }
+
+    private static void roundedRect(GuiGraphicsExtractor graphics, int x, int y, int w, int h,
+                                    int radius, int color) {
+        roundedGradient(graphics, x, y, w, h, radius, color, color);
+    }
+
+    /**
+     * 行扫描绘制抗锯齿大圆角矩形（可选纵向渐变）。
+     * 每行按圆弧内缩，边缘不足 1px 的列用低 alpha 叠画羽化，避免像素锯齿。
+     */
+    private static void roundedGradient(GuiGraphicsExtractor graphics, int x, int y, int w,
+                                        int h, int radius, int topColor, int bottomColor) {
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        int r = Math.min(radius, Math.min(w / 2, h / 2));
+        float invH = h > 1 ? 1f / (h - 1) : 0f;
+        for (int row = 0; row < h; row++) {
+            int color = topColor == bottomColor
+                ? topColor
+                : lerpColor(topColor, bottomColor, row * invH);
+            float inset = 0f;
+            if (row < r) {
+                float dy = r - (row + 0.5f);
+                inset = r - (float) Math.sqrt(Math.max(0f, (float) r * r - dy * dy));
+            } else if (row >= h - r) {
+                float dy = (row + 0.5f) - (h - r);
+                inset = r - (float) Math.sqrt(Math.max(0f, (float) r * r - dy * dy));
+            }
+            int ix = (int) Math.floor(inset);
+            float frac = inset - ix;
+            int left = x + ix;
+            int right = x + w - ix;
+            if (right <= left) {
+                continue;
+            }
+            if (frac > 0.02f) {
+                float coverage = 1f - frac;
+                graphics.fill(left, y + row, left + 1, y + row + 1, alphaMul(color, coverage));
+                graphics.fill(right - 1, y + row, right, y + row + 1, alphaMul(color, coverage));
+                left += 1;
+                right -= 1;
+            }
+            if (right > left) {
+                graphics.fill(left, y + row, right, y + row + 1, color);
+            }
+        }
+    }
+
+    private static int alphaMul(int color, float factor) {
+        int a = (int) (((color >>> 24) & 0xFF) * Mth.clamp(factor, 0f, 1f));
+        return (a << 24) | (color & 0xFFFFFF);
+    }
+
+    private static int lerpColor(int from, int to, float t) {
+        float f = Mth.clamp(t, 0f, 1f);
+        int a = (int) (((from >>> 24) & 0xFF) + (((to >>> 24) & 0xFF) - ((from >>> 24) & 0xFF)) * f);
+        int r = (int) (((from >> 16) & 0xFF) + (((to >> 16) & 0xFF) - ((from >> 16) & 0xFF)) * f);
+        int g = (int) (((from >> 8) & 0xFF) + (((to >> 8) & 0xFF) - ((from >> 8) & 0xFF)) * f);
+        int b = (int) ((from & 0xFF) + ((to & 0xFF) - (from & 0xFF)) * f);
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    private static float easeOutCubic(float t) {
+        float f = 1f - Mth.clamp(t, 0f, 1f);
+        return 1f - f * f * f;
+    }
+
+    /** 150-300ms 缓动动画值（easeOutCubic），用于 Tab / 悬停 / 滑块等交互。 */
+    private static final class Anim {
+        private float value;
+        private float target;
+        private float from;
+        private long startNanos;
+        private long durationNanos;
+        private boolean initialized;
+
+        /** 设定目标并返回当前缓动值；目标不变时不会重置计时。 */
+        float target(float newTarget, long duration) {
+            this.durationNanos = Math.max(1L, duration);
+            if (!this.initialized) {
+                this.value = newTarget;
+                this.from = newTarget;
+                this.target = newTarget;
+                this.initialized = true;
+                return this.value;
+            }
+            if (Math.abs(newTarget - this.target) > 1e-4f) {
+                this.from = this.value;
+                this.target = newTarget;
+                this.startNanos = System.nanoTime();
+            }
+            return this.value();
+        }
+
+        /** 立刻把当前值设为 target（用于从 0 开始的入场动画）。 */
+        void snap(float value) {
+            this.value = value;
+            this.from = value;
+            this.target = value;
+            this.startNanos = System.nanoTime();
+            this.initialized = true;
+        }
+
+        float value() {
+            if (!this.initialized) {
+                return 0f;
+            }
+            long elapsed = System.nanoTime() - this.startNanos;
+            if (elapsed >= this.durationNanos || this.from == this.target) {
+                this.value = this.target;
+                return this.value;
+            }
+            float t = (float) elapsed / this.durationNanos;
+            this.value = this.from + (this.target - this.from) * easeOutCubic(t);
+            return this.value;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -782,8 +990,8 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private void drawShaderPage(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
         boolean chinese = this.isChinese();
         int centerX = this.contentX + this.contentW / 2;
-        graphics.centeredText(this.font, this.category.label(chinese), centerX,
-            this.contentY + 4, TEXT);
+        int titleX = this.contentX + PANEL_PADDING;
+        graphics.text(this.font, this.category.label(chinese), titleX, this.contentY + 20, TEXT);
 
         ShaderPackManager manager = ShaderPackManager.getInstance();
         ShaderPack pack = manager.activePack();
@@ -794,10 +1002,10 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
             status = (chinese ? "当前光影：" : "Active pack: ") + pack.displayName()
                 + "  (" + pack.manifest().passes().size() + (chinese ? " 个 pass)" : " passes)");
         }
-        graphics.centeredText(this.font, Component.literal(status), centerX,
-            this.contentY + 24, manager.isEnabled() && pack != null ? ACCENT : TEXT_DIM);
+        graphics.text(this.font, Component.literal(status), titleX, this.contentY + 34,
+            manager.isEnabled() && pack != null ? ACCENT : TEXT_DIM);
 
-        this.drawButton(graphics,
+        this.drawButton(graphics, this.shaderAnim,
             chinese ? "打开光影设置…" : "Open Shader Pack Settings...",
             this.shaderButtonX, this.shaderButtonY, this.shaderButtonW, this.shaderButtonH,
             this.isInside(mouseX, mouseY, this.shaderButtonX, this.shaderButtonY,
@@ -856,7 +1064,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     /** 标题 + 结论 + 显卡名占用的高度。 */
     private int supportHeaderHeight() {
         Capabilities caps = this.capabilities();
-        int height = 18;
+        int height = 38;
         height += this.supportHeadlineLines().size() * (this.font.lineHeight + 1);
         if (caps.available && !caps.adapter.isEmpty()) {
             height += this.font.lineHeight + 4;
@@ -913,12 +1121,12 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         Capabilities caps = this.capabilities();
         int centerX = this.contentX + this.contentW / 2;
 
-        graphics.centeredText(this.font, this.category.label(chinese),
-            centerX, this.contentY + 4, TEXT);
+        graphics.text(this.font, this.category.label(chinese),
+            this.contentX + PANEL_PADDING, this.contentY + 20, TEXT);
 
         int color = !caps.available ? 0xFFE05C5C
             : caps.fullySupportsUltimate() ? 0xFF7ED957 : 0xFFFFD37A;
-        int y = this.contentY + 18;
+        int y = this.contentY + 38;
         for (String line : this.supportHeadlineLines()) {
             graphics.centeredText(this.font, Component.literal(line), centerX, y, color);
             y += this.font.lineHeight + 1;
@@ -930,14 +1138,14 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         }
 
         int listTop = this.supportListTop();
-        int listBottom = this.contentY + this.contentH;
-        int rowX = this.contentX;
-        int rowRight = rowX + this.contentW - 8;
+        int listBottom = this.listBottom;
+        int rowX = this.contentX + 12;
+        int rowRight = rowX + this.contentW - 24;
         List<SupportEntry> entries = this.supportEntries();
 
         graphics.enableScissor(this.contentX, listTop, this.contentX + this.contentW, listBottom);
         for (int i = 0; i < entries.size(); i++) {
-            int rowY = listTop + i * ROW_HEIGHT - this.scroll;
+            int rowY = listTop + i * ROW_PITCH - this.scroll;
             if (rowY + ROW_HEIGHT <= listTop || rowY >= listBottom) {
                 continue;
             }
@@ -955,7 +1163,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
             graphics.text(this.font, entry.label(), x + CONTROL_RIGHT_PADDING, textY, TEXT_DIM);
             return;
         }
-        graphics.fill(x, y, rowRight, y + ROW_HEIGHT, ROW_BG);
+        roundedRect(graphics, x, y, rowRight - x, ROW_HEIGHT, ROW_RADIUS, ROW_BG);
         graphics.text(this.font, entry.label(), x + CONTROL_RIGHT_PADDING, textY, TEXT);
 
         int controlRight = rowRight - CONTROL_RIGHT_PADDING;
@@ -1025,11 +1233,14 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private void drawRow(GuiGraphicsExtractor graphics, Row row, int x, int y,
                          int rowRight, boolean hovered) {
         boolean enabled = row.enabled();
-        graphics.fill(x, y, rowRight, y + ROW_HEIGHT,
-            hovered && enabled ? ROW_BG_HOVER : ROW_BG);
+        // 悬停缓动（160ms）：整行底色在极低透明度的两层之间平滑过渡。
+        float hover = row.hoverAnim.target(hovered && enabled ? 1f : 0f, ANIM_FAST);
+        roundedRect(graphics, x, y, rowRight - x, ROW_HEIGHT, ROW_RADIUS,
+            lerpColor(ROW_BG, ROW_BG_HOVER, hover));
+
         int textY = y + (ROW_HEIGHT - this.font.lineHeight) / 2;
         graphics.text(this.font, row.label, x + CONTROL_RIGHT_PADDING, textY,
-            enabled ? TEXT : TEXT_DIM);
+            enabled ? TEXT : TEXT_MUTED);
 
         int controlRight = rowRight - CONTROL_RIGHT_PADDING;
         switch (row.kind) {
@@ -1038,65 +1249,101 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
                 graphics.text(this.font, value, controlRight - this.font.width(value), textY,
                     TEXT_DIM);
             }
-            case BOOLEAN -> this.drawCheckbox(graphics, controlRight, y, (Boolean) row.option.get(),
-                enabled);
+            case BOOLEAN -> this.drawSwitch(graphics, row, controlRight, y, enabled);
             case CYCLE -> {
+                // 值做成胶囊 chip，用极低透明度底色差表达可点击，而非描边。
                 Component value = row.valueText();
-                graphics.text(this.font, value, controlRight - this.font.width(value), textY,
-                    enabled ? TEXT : TEXT_DIM);
+                int vw = this.font.width(value);
+                int chipH = 22;
+                int padX = 10;
+                int chipW = vw + padX * 2;
+                int chipX = controlRight - chipW;
+                int chipY = y + (ROW_HEIGHT - chipH) / 2;
+                int chipBg = enabled
+                    ? alphaMul(0xFFFFFFFF, 0.07f + 0.06f * hover)
+                    : alphaMul(0xFFFFFFFF, 0.04f);
+                roundedRect(graphics, chipX, chipY, chipW, chipH, chipH / 2, chipBg);
+                graphics.text(this.font, value, chipX + padX, textY,
+                    enabled ? TEXT : TEXT_MUTED);
             }
-            case SLIDER -> {
-                boolean showSlider = enabled
-                    && (hovered || this.draggingRow == row);
-                Component value = row.valueText();
-                int valueW = this.font.width(value);
-                if (showSlider) {
-                    int valueX = controlRight - valueW;
-                    graphics.text(this.font, value, valueX, textY, TEXT);
-                    int sliderX = valueX - VALUE_GAP - SLIDER_WIDTH;
-                    int trackY = y + ROW_HEIGHT / 2;
-                    graphics.fill(sliderX, trackY, sliderX + SLIDER_WIDTH, trackY + 1, 0x66FFFFFF);
-                    int thumbX = sliderX
-                        + (int) (row.sliderFraction() * SLIDER_WIDTH) - SLIDER_THUMB_WIDTH / 2;
-                    graphics.fill(thumbX, trackY - SLIDER_HEIGHT / 2,
-                        thumbX + SLIDER_THUMB_WIDTH, trackY + SLIDER_HEIGHT / 2, TEXT);
-                } else {
-                    graphics.text(this.font, value, controlRight - valueW, textY,
-                        enabled ? TEXT : TEXT_DIM);
-                }
-            }
+            case SLIDER -> this.drawSlider(graphics, row, controlRight, y, textY, hover,
+                enabled);
         }
     }
 
-    private void drawCheckbox(GuiGraphicsExtractor graphics, int controlRight, int rowY,
-                              boolean checked, boolean enabled) {
-        int x = controlRight - CHECKBOX_SIZE;
-        int y = rowY + (ROW_HEIGHT - CHECKBOX_SIZE) / 2;
-        // 复用 Reese's Sodium Options 的小方框样式：外圈实心描边 + 中间留缝，
-        // 选中时中心再实心填充。比此前 1px 描边在深色背景上清晰得多。
-        int color = enabled ? ACCENT : 0xFF6A7078;
-        graphics.fill(x, y, x + CHECKBOX_SIZE, y + CHECKBOX_SIZE, color);
-        graphics.fill(x + 2, y + 2, x + CHECKBOX_SIZE - 2, y + CHECKBOX_SIZE - 2,
-            0xFF14171A);
-        if (checked) {
-            graphics.fill(x + 3, y + 3, x + CHECKBOX_SIZE - 3, y + CHECKBOX_SIZE - 3, color);
+    /** 滑块：圆角轨道 + 圆角填充 + 圆形 thumb；悬停时整体提亮（缓动），不再瞬间闪现。 */
+    private void drawSlider(GuiGraphicsExtractor graphics, Row row, int controlRight, int rowY,
+                            int textY, float hover, boolean enabled) {
+        Component value = row.valueText();
+        int valueW = this.font.width(value);
+        int valueX = controlRight - valueW;
+        graphics.text(this.font, value, valueX, textY, enabled ? TEXT : TEXT_MUTED);
+
+        int sliderX = valueX - VALUE_GAP - SLIDER_WIDTH;
+        int trackY = rowY + (ROW_HEIGHT - SLIDER_TRACK_HEIGHT) / 2;
+        float frac = Mth.clamp((float) row.sliderFraction(), 0f, 1f);
+
+        int trackColor = enabled ? lerpColor(0x33FFFFFF, 0x5CFFFFFF, hover) : 0x22FFFFFF;
+        roundedRect(graphics, sliderX, trackY, SLIDER_WIDTH, SLIDER_TRACK_HEIGHT,
+            SLIDER_TRACK_HEIGHT / 2, trackColor);
+
+        int fillW = (int) (frac * SLIDER_WIDTH);
+        if (fillW > 0) {
+            int fillColor = enabled
+                ? lerpColor(alphaMul(ACCENT, 0.6f), ACCENT, hover)
+                : alphaMul(ACCENT, 0.35f);
+            roundedRect(graphics, sliderX, trackY,
+                Math.max(SLIDER_TRACK_HEIGHT, fillW), SLIDER_TRACK_HEIGHT,
+                SLIDER_TRACK_HEIGHT / 2, fillColor);
         }
+
+        int travel = SLIDER_WIDTH - SLIDER_THUMB_SIZE;
+        int thumbX = sliderX + (int) (frac * travel);
+        int thumbY = rowY + (ROW_HEIGHT - SLIDER_THUMB_SIZE) / 2;
+        int thumbColor = enabled
+            ? lerpColor(alphaMul(TEXT, 0.78f), TEXT, hover)
+            : alphaMul(TEXT, 0.5f);
+        roundedRect(graphics, thumbX, thumbY, SLIDER_THUMB_SIZE, SLIDER_THUMB_SIZE,
+            SLIDER_THUMB_SIZE / 2, thumbColor);
+    }
+
+    /** 开关：胶囊轨道 + 圆形 knob，选中时 knob 缓动滑向右侧。 */
+    private void drawSwitch(GuiGraphicsExtractor graphics, Row row, int controlRight, int rowY,
+                            boolean enabled) {
+        boolean checked = (Boolean) row.option.get();
+        float t = row.switchAnim.target(checked ? 1f : 0f, ANIM_FAST);
+        int x = controlRight - SWITCH_WIDTH;
+        int y = rowY + (ROW_HEIGHT - SWITCH_HEIGHT) / 2;
+        int trackColor = enabled
+            ? lerpColor(0x33FFFFFF, ACCENT, t)
+            : alphaMul(0xFFFFFFFF, 0.08f);
+        roundedRect(graphics, x, y, SWITCH_WIDTH, SWITCH_HEIGHT, SWITCH_HEIGHT / 2, trackColor);
+
+        int knob = SWITCH_HEIGHT - 6;
+        int travel = SWITCH_WIDTH - knob - 6;
+        int knobX = x + 3 + (int) (t * travel);
+        roundedRect(graphics, knobX, y + 3, knob, knob, knob / 2,
+            enabled ? TEXT : alphaMul(TEXT, 0.55f));
     }
 
     private void drawFooter(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
-        this.drawButton(graphics, "Apply", this.applyX, this.applyY, this.applyW, this.applyH,
+        this.drawButton(graphics, this.applyAnim, "Apply", this.applyX, this.applyY,
+            this.applyW, this.applyH,
             this.isInside(mouseX, mouseY, this.applyX, this.applyY, this.applyW, this.applyH));
-        this.drawButton(graphics, CommonComponents.GUI_DONE.getString(), this.doneX, this.doneY,
-            this.doneW, this.doneH,
+        this.drawButton(graphics, this.doneAnim, CommonComponents.GUI_DONE.getString(),
+            this.doneX, this.doneY, this.doneW, this.doneH,
             this.isInside(mouseX, mouseY, this.doneX, this.doneY, this.doneW, this.doneH));
     }
 
-    private void drawButton(GuiGraphicsExtractor graphics, String label, int x, int y, int w,
-                            int h, boolean hovered) {
-        graphics.fill(x, y, x + w, y + h, hovered ? 0xE0000000 : 0x60000000);
-        graphics.outline(x, y, w, h, hovered ? 0x60FFFFFF : 0x30FFFFFF);
+    private void drawButton(GuiGraphicsExtractor graphics, Anim anim, String label, int x,
+                            int y, int w, int h, boolean hovered) {
+        float hover = anim.target(hovered ? 1f : 0f, ANIM_FAST);
+        int radius = Math.min(PANEL_RADIUS, h / 2);
+        int bg = lerpColor(alphaMul(0xFFFFFFFF, 0.10f + 0.05f * hover), ACCENT, hover);
+        roundedRect(graphics, x, y, w, h, radius, bg);
+        int textColor = lerpColor(TEXT, 0xFF0A0F14, hover);
         graphics.centeredText(this.font, label, x + w / 2,
-            y + (h - this.font.lineHeight) / 2, TEXT);
+            y + (h - this.font.lineHeight) / 2, textColor);
     }
 
     // ------------------------------------------------------------------
@@ -1116,7 +1363,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         }
         this.searchFocused = false;
 
-        if (this.isInside(mx, my, this.closeX - 3, this.closeY - 2, 14, 14)) {
+        if (this.isInside(mx, my, this.closeX, this.closeY, CLOSE_SIZE, CLOSE_SIZE)) {
             this.onClose();
             return true;
         }
@@ -1131,18 +1378,26 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
         // 左侧导航
         int navItemX = this.navX + 10;
-        int navItemY = this.navY + 8 + 30;
-        if (this.search.isEmpty() && mx >= navItemX && mx < navItemX + this.navW - 20) {
+        int navItemW = this.navW - 20;
+        int navItemY = this.navItemTop();
+        if (this.search.isEmpty()
+            && mx >= navItemX && mx < navItemX + navItemW) {
             for (Category cat : Category.values()) {
-                if (my >= navItemY && my < navItemY + 20) {
+                if (my >= navItemY && my < navItemY + NAV_ITEM_HEIGHT) {
+                    if (cat != this.category) {
+                        // 内容区从右侧缓动滑入（220ms）。
+                        this.tabAnim.snap(0f);
+                        this.tabAnim.target(1f, ANIM_NORMAL);
+                    }
                     this.category = cat;
                     this.scroll = 0;
+                    this.playClick();
                     if (cat == Category.SHADERS) {
                         this.minecraft.setScreenAndShow(new Dx12ShaderPackScreen(this));
                     }
                     return true;
                 }
-                navItemY += 22;
+                navItemY += NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
             }
         }
 
@@ -1201,7 +1456,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     public boolean mouseScrolled(double x, double y, double scrollX, double scrollY) {
         if (x >= this.contentX && x < this.contentX + this.contentW
             && y >= this.contentY && y < this.contentY + this.contentH) {
-            this.scroll = Mth.clamp(this.scroll - (int) Math.signum(scrollY) * ROW_HEIGHT,
+            this.scroll = Mth.clamp(this.scroll - (int) Math.signum(scrollY) * ROW_PITCH,
                 0, this.maxScroll);
             return true;
         }
@@ -1258,13 +1513,15 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     private Row rowAt(double mouseX, double mouseY) {
         int rowTop = this.rowsTop();
-        if (mouseX < this.contentX || mouseX >= this.contentX + this.contentW
-            || mouseY < rowTop || mouseY >= this.contentY + this.contentH) {
+        int rowX = this.contentX + 12;
+        int rowW = this.contentW - 24;
+        if (mouseX < rowX || mouseX >= rowX + rowW
+            || mouseY < rowTop || mouseY >= this.listBottom) {
             return null;
         }
         List<Row> shown = this.shownRows();
         for (int i = 0; i < shown.size(); i++) {
-            int y = rowTop + i * ROW_HEIGHT - this.scroll;
+            int y = rowTop + i * ROW_PITCH - this.scroll;
             if (mouseY >= y && mouseY < y + ROW_HEIGHT) {
                 return shown.get(i);
             }
@@ -1290,6 +1547,10 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
         private AbstractWidget probe;
         private Object probeValue;
+        /** 悬停缓动（行底色）。 */
+        private final Anim hoverAnim = new Anim();
+        /** 开关 knob 的位置缓动。 */
+        private final Anim switchAnim = new Anim();
 
         private Row(OptionInstance<?> option, Category category) {
             this.option = option;
@@ -1397,7 +1658,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
         private int sliderX() {
             int controlRight = Dx12VideoSettingsScreen.this.contentX
-                + Dx12VideoSettingsScreen.this.contentW - 8 - CONTROL_RIGHT_PADDING;
+                + Dx12VideoSettingsScreen.this.contentW - 12 - CONTROL_RIGHT_PADDING;
             int valueW = Dx12VideoSettingsScreen.this.font.width(this.valueText());
             return controlRight - valueW - VALUE_GAP - SLIDER_WIDTH;
         }
