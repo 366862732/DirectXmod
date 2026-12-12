@@ -1265,8 +1265,6 @@ public final class Dx12LodRenderer {
     private int voxelBuiltChunkX = Integer.MIN_VALUE;
     private int voxelBuiltChunkZ = Integer.MIN_VALUE;
     private int voxelFrames;
-    /** 内圈实时体素快照的重建时间（纳秒），按区块 key。 */
-    private final Map<Long, Long> liveInnerBuildNanos = new HashMap<>();
     /** 内圈实时快照的轮询游标，保证每帧最多建一块但不会总饿死同一块。 */
     private int liveInnerCursor;
     /** 体素连续铺满的半径（方块）；0 表示没有可用的体素几何。高度场从它外缘接上。 */
@@ -1903,7 +1901,6 @@ public final class Dx12LodRenderer {
         int side = 2 * renderDistance + 1;
         int perimeter = fullSquare ? side * side : 8 * renderDistance;
         LodRegionCache cache = LodRegionCache.getInstance();
-        long now = System.nanoTime();
         for (int n = 0; n < perimeter; n++) {
             int index = (this.liveInnerCursor + n) % perimeter;
             int dx;
@@ -1922,17 +1919,15 @@ public final class Dx12LodRenderer {
             if (chunk == null) {
                 continue;
             }
-            long key = ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
-            boolean hasLive = cache.liveVoxel(chunkX, chunkZ) != null;
-            Long last = this.liveInnerBuildNanos.get(key);
-            boolean stale = last == null || now - last > 500_000_000L;
-            // 已建过快照的区块不再重复抽取；只有区块仍未保存且快照过期时才刷新，
-            // 这样在边界放/拆方块能反映到 LOD 重叠带，又不会每帧重建。
-            if (hasLive && !(chunk.isUnsaved() && stale)) {
+            // 只补「还没有快照」的区块，不再每 0.5 秒重抽一遍“未保存”的区块。
+            // 以前那个轮询会让站立不动时也有几十块/秒的快照 + 网格重建、整份
+            // 顶点选择重拼（F3 分配速率飙到 GB/s）。方阵内的编辑本来由原版
+            // 实时绘制，LOD 只是原版漏 section 时的兜底；区块保存时
+            // LodRegionCache.invalidate 会清掉快照，下一次走到这里自然重建。
+            if (cache.liveVoxel(chunkX, chunkZ) != null) {
                 continue;
             }
             cache.putLive(chunkX, chunkZ, cache.buildLiveVoxel(chunk));
-            this.liveInnerBuildNanos.put(key, now);
             this.liveInnerCursor = (index + 1) % perimeter;
             return; // 每帧最多建一块
         }
@@ -2156,8 +2151,17 @@ public final class Dx12LodRenderer {
                     }
                     selected[count++] = mesh;
                     totalFaces += mesh.faces();
+                    // 原版方阵内只画不透明面，玻璃/水让原版自己画。
+                    //
+                    // 覆盖遮罩靠“原版深度 > 0”来丢弃 LOD 像素，而这个深度对
+                    // 半透明方块是无效的（玻璃/水不写深度）。方阵内的 LOD 玻璃
+                    // 因此不会被遮罩挡住，会和原版玻璃叠加：双层 alpha + 两套
+                    // 不同 shift 的 UV，近处整面玻璃看起来就是一条条被拉长、
+                    // 重复的透明板（Voxy 不在原版视距内画 LOD 半透明，正是为此）。
+                    // 不透明面的深度是有效的，遮罩能精确让原版赢，留它们只作为
+                    // 原版偶尔漏 section 时的地面兜底。
                     this.voxelSelectedGpu.add(new MeshGpu(mesh, 0, 0,
-                        mesh.opaqueFaces(), mesh.glassFaces(),
+                        mesh.opaqueFaces(), innerChunk ? 0 : mesh.glassFaces(),
                         worldChunkX * 16.0, minBuildY, worldChunkZ * 16.0,
                         worldChunkX * 16.0 + 16.0, maxBuildY, worldChunkZ * 16.0 + 16.0));
                 }

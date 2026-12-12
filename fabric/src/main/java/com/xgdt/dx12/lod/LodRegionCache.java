@@ -1179,6 +1179,9 @@ public final class LodRegionCache {
         this.columns.remove(key);
         this.missing.remove(key);
         this.decodedVoxels.remove(key);
+        // 实时快照也要一起失效：否则 {@code refreshLiveInnerChunks} 看到快照存在
+        // 就不再重建，刚保存的编辑会永远停在旧内容上。
+        this.liveVoxels.remove(key);
         if (this.store != null) {
             this.store.remove(key);
         }
