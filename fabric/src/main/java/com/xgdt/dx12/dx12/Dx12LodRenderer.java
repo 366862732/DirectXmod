@@ -1250,15 +1250,17 @@ public final class Dx12LodRenderer {
         final int opaqueFaces;
         final int waterFaces;
         final int glassFaces;
+        final int paneFaces;
         /**
          * 混合管线实际要画的面数，从 {@link #waterOffset} 起：
-         * 普通区块是「水 + 玻璃」，原版方阵内是「水」（玻璃留给原版）。
+         * 普通区块是「水 + 整块玻璃 + 玻璃板」，原版方阵内是「水 + 整块玻璃」
+         * （玻璃板留给原版，避免薄片模型和 LOD 整格错位）。
          */
         final int glassDrawFaces;
         final AABB aabb;
 
         MeshGpu(LodVoxelMesher.Mesh mesh, int opaqueOffset, int waterOffset,
-                int opaqueFaces, int waterFaces, int glassFaces, boolean drawGlass,
+                int opaqueFaces, int waterFaces, int glassFaces, int paneFaces, boolean drawPane,
                 double minX, double minY, double minZ,
                 double maxX, double maxY, double maxZ) {
             this.mesh = mesh;
@@ -1267,7 +1269,8 @@ public final class Dx12LodRenderer {
             this.opaqueFaces = opaqueFaces;
             this.waterFaces = waterFaces;
             this.glassFaces = glassFaces;
-            this.glassDrawFaces = waterFaces + (drawGlass ? glassFaces : 0);
+            this.paneFaces = paneFaces;
+            this.glassDrawFaces = waterFaces + glassFaces + (drawPane ? paneFaces : 0);
             this.aabb = new AABB(minX, minY, minZ, maxX, maxY, maxZ);
         }
     }
@@ -2174,7 +2177,8 @@ public final class Dx12LodRenderer {
                     // 不透明面的深度是有效的，遮罩能精确让原版赢，留它们只作为
                     // 原版偶尔漏 section 时的地面兜底。
                     this.voxelSelectedGpu.add(new MeshGpu(mesh, 0, 0,
-                        mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), !innerChunk,
+                        mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), mesh.paneFaces(),
+                        !innerChunk,
                         worldChunkX * 16.0, minBuildY, worldChunkZ * 16.0,
                         worldChunkX * 16.0 + 16.0, maxBuildY, worldChunkZ * 16.0 + 16.0));
                 }
@@ -2256,7 +2260,8 @@ public final class Dx12LodRenderer {
                     int superWorldX = (camSuperX + dx) * 64;
                     int superWorldZ = (camSuperZ + dz) * 64;
                     this.voxelSelectedGpu.add(new MeshGpu(mesh, 0, 0,
-                        mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), true,
+                        mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), mesh.paneFaces(),
+                        true,
                         superWorldX, minBuildY, superWorldZ,
                         superWorldX + 64.0, maxBuildY, superWorldZ + 64.0));
                 }

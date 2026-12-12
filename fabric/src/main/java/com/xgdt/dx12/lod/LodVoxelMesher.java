@@ -66,15 +66,10 @@ public final class LodVoxelMesher {
      * 原版漏 section 时还能把水池补上。
      */
     public record Mesh(byte[] vertices, int faces, int opaqueFaces, int waterFaces,
-                       int untexturedFaces) {
-        public static final Mesh EMPTY = new Mesh(new byte[0], 0, 0, 0, 0);
+                       int glassFaces, int paneFaces, int untexturedFaces) {
+        public static final Mesh EMPTY = new Mesh(new byte[0], 0, 0, 0, 0, 0, 0);
         /** 区块数据不可用（未生成 / 未保存 / 读盘失败）。和「空气区块」不是一回事。 */
-        public static final Mesh UNAVAILABLE = new Mesh(new byte[0], -1, -1, 0, 0);
-
-        /** 玻璃面数（不含水面）。 */
-        public int glassFaces() {
-            return this.faces - this.opaqueFaces - this.waterFaces;
-        }
+        public static final Mesh UNAVAILABLE = new Mesh(new byte[0], -1, -1, 0, 0, 0, 0);
     }
 
     /** 顶点 alpha 标记：128/255 = 玻璃（半透明），0 = 水体，255 = 不透明。 */
@@ -354,6 +349,10 @@ public final class LodVoxelMesher {
         Emitter opaqueOut = new Emitter();
         Emitter waterOut = new Emitter();
         Emitter glassOut = new Emitter();
+        // 玻璃板和整块玻璃分开：玻璃板在 LOD 里是「整格方块」而不是原版薄片，
+        // 画在原版方阵内会和原版薄片错位、叠成一条条拉长的透明板；整块玻璃的
+        // 形状和原版一致，叠一层只是略暗，可以用来补玻璃屋顶。
+        Emitter paneOut = new Emitter();
         // 探针统计：没有 sprite 矩形的面（真·没贴图），用于区分 mip 糊和缺 UV。
         int untexturedFaces = 0;
         long[] mask = new long[cells * cellsY];
@@ -517,7 +516,8 @@ public final class LodVoxelMesher {
                         // 水在 sampleCell 里已被跳过，不在这里发面：海水面在步骤 5
                         // 单独成层并写进透明段（半透明水面）。这里只有玻璃进透明段，
                         // 其余不透明方块进不透明段。
-                        Emitter out = glass ? glassOut : opaqueOut;
+                        Emitter out = isGlassPaneName(name) ? paneOut
+                            : glass ? glassOut : opaqueOut;
                         // 几何跨度和 UV 跨度都按 LOD 格算：一格铺一张贴图。
                         // 和 Voxy 的 quad_util.glsl 一致：uv 以「LOD 单位」为单位，
                         // quadSizeAddin = faceSize + quadSize - 1，fragment 里 modf(uv)
@@ -634,23 +634,34 @@ public final class LodVoxelMesher {
 
         int opaqueFaces = opaqueOut.faces;
         int waterFaces = waterOut.faces;
-        int totalFaces = opaqueFaces + waterFaces + glassOut.faces;
+        int glassFaces = glassOut.faces;
+        int paneFaces = paneOut.faces;
+        int totalFaces = opaqueFaces + waterFaces + glassFaces + paneFaces;
         if (totalFaces == 0) {
             return Mesh.EMPTY;
         }
         int opaqueBytes = opaqueOut.vertex * VERTEX_STRIDE;
         int waterBytes = waterOut.vertex * VERTEX_STRIDE;
         int glassBytes = glassOut.vertex * VERTEX_STRIDE;
-        byte[] vertices = new byte[opaqueBytes + waterBytes + glassBytes];
+        int paneBytes = paneOut.vertex * VERTEX_STRIDE;
+        byte[] vertices = new byte[opaqueBytes + waterBytes + glassBytes + paneBytes];
         System.arraycopy(opaqueOut.out.array(), 0, vertices, 0, opaqueBytes);
         System.arraycopy(waterOut.out.array(), 0, vertices, opaqueBytes, waterBytes);
         System.arraycopy(glassOut.out.array(), 0, vertices, opaqueBytes + waterBytes, glassBytes);
-        return new Mesh(vertices, totalFaces, opaqueFaces, waterFaces, untexturedFaces);
+        System.arraycopy(paneOut.out.array(), 0, vertices,
+            opaqueBytes + waterBytes + glassBytes, paneBytes);
+        return new Mesh(vertices, totalFaces, opaqueFaces, waterFaces, glassFaces, paneFaces,
+            untexturedFaces);
     }
 
     /** 玻璃/玻璃板：和 {@link LodRegionCache} 的实心分类保持一致。 */
     static boolean isGlassName(String name) {
         return name != null && (name.endsWith("glass") || name.endsWith("glass_pane"));
+    }
+
+    /** 玻璃板（薄片模型）：远景里按整格处理，但原版方阵内不画，避免和薄片错位。 */
+    static boolean isGlassPaneName(String name) {
+        return name != null && name.endsWith("glass_pane");
     }
 
     /** 顶点缓冲 + 计数器。贪心合并后每个矩形 4 个顶点，索引由渲染端静态生成。 */
