@@ -14,14 +14,14 @@ import org.junit.jupiter.api.Test;
 class LodRingQualityTest {
 
     @Test
-    void highQualityKeepsTwoBlocksThrough1408() {
-        // 512~1408（环 8~21）：2 方块，和 512 以内整个 1 方块近圈接得上。
-        for (int ring = 8; ring <= 21; ring++) {
+    void highQualityKeepsTwoBlocksThrough1536() {
+        // 512~1536（环 8~23）：2 方块，和 512 以内整个 1 方块近圈接得上。
+        for (int ring = 8; ring <= 23; ring++) {
             assertEquals(1, LodRingQuality.superShift(ring, 2),
                 "环 " + ring + "（" + (ring * 64) + " 方块）应为 2 方块精度");
         }
-        // 1408 外（环 22+）：4 方块，接近 Voxy 的 1540 分界。
-        assertEquals(2, LodRingQuality.superShift(22, 2));
+        // 1536 外（环 24+）：4 方块，基本对上 Voxy 的 1540 分界。
+        assertEquals(2, LodRingQuality.superShift(24, 2));
         assertEquals(2, LodRingQuality.superShift(25, 2));
         assertEquals(2, LodRingQuality.superShift(31, 2));
     }

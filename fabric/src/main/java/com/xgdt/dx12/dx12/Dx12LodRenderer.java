@@ -1116,17 +1116,19 @@ public final class Dx12LodRenderer {
      *
      * <p>真实存档离线全量统计（720 方块内 8264 个区块）：
      * shift0 平均 533 面、shift1 226、shift2 117、shift3 64。
-     * quality=2 现在是「近圈 512 全 1 方块、远景 2 方块到 1408、以外 4 方块」，
+     * quality=2 现在是「近圈 512 全 1 方块、远景 2 方块到 1536、以外 4 方块」，
      * 城市存档近圈约 390 万面、远景约 600 万面，合计约 1000 万面 / 4000 万顶点，
      * 上限 4800 万顶点留出约 17% 余量，避免外圈被预算截断、也避免常驻缓冲
      * 一有新区块就触发整份重排。
      */
     // 海床也进网格后，2 方块远景 + 水下地形让峰值面数升到约 700~800 万面
     // （2800~3200 万顶点）。28M 会打满、外圈被整圈跳过（地平线露天空），提到 34M。
-    // 现在近圈整个 512 都用 1 方块、远景 2 方块到 1408，面数约 9.8~10M
-    // （3900~4000 万顶点）；44M 只剩不到 10% 余量，换中心时的瞬态新网格会
-    // 触发整份重排。提到 48M（约 1.5GB/槽，三槽 4.6GB）留出约 8M 顶点余量。
-    private static final int VOXEL_MAX_VERTICES = 48_000_000;
+    // 现在近圈整个 512 都用 1 方块、远景 2 方块到 1536，实测面数约 11.6M
+    // （4500 万顶点）；48M 只剩不到 7% 余量，换中心时马上开始整份重排
+    // （日志里 重排=1..5）。提到 56M；同时槽位从 3 收到 2——重排已经不频繁
+    // （几秒一次），两槽轮换足够让 GPU 读完上一份，内存反而从 4.6GB 降到
+    // 56M×32B×2 ≈ 3.6GB，比 48M×3 更省。
+    private static final int VOXEL_MAX_VERTICES = 56_000_000;
     /**
      * 有新区块建好时，最多每隔这么多帧重拼一次顶点缓冲（相机跨区块时不受此限）。
      * 32 帧在 60FPS 下接近半秒，远景补细节是一跳一跳的；8 帧让补网几乎连续，
@@ -1150,12 +1152,15 @@ public final class Dx12LodRenderer {
     /**
      * 体素顶点缓冲槽位数。
      *
-     * <p>命令列表三帧在飞：写第 N 帧的顶点数据时，第 N-1、N-2 帧的 GPU 命令可能
+     * <p>命令列表几帧在飞：写第 N 帧的顶点数据时，第 N-1、N-2 帧的 GPU 命令可能
      * 还在读同一块 UPLOAD 缓冲。单缓冲原地重写会让在飞帧读到写了一半的顶点，
-     * 表现就是整片体素地形撕裂/闪烁。这里按高度场同样的三槽轮换，写入的槽位
-     * 至少三帧内不会被 GPU 引用。
+     * 表现就是整片体素地形撕裂/闪烁。
+     *
+     * <p>只有「整份重排」才切换槽位，而重排现在通常间隔数秒；写另一槽时，当前槽
+     * 仍由 GPU 读取，两槽轮换足够安全（被写的槽上次使用至少是一次重排之前）。
+     * 两槽 × 56M × 32B ≈ 3.6GB，比原来三槽 × 48M 的 4.6GB 更省内存。
      */
-    private static final int VOXEL_VERTEX_SLOTS = 3;
+    private static final int VOXEL_VERTEX_SLOTS = 2;
     /** 体素顶点缓冲（CPU 映射写入），按帧轮换。 */
     private final Dx12GpuBuffer[] voxelVertexBuffers = new Dx12GpuBuffer[VOXEL_VERTEX_SLOTS];
     private final GpuBufferSlice.MappedView[] voxelVertexViews =
@@ -2199,8 +2204,8 @@ public final class Dx12LodRenderer {
             int ringCells = 0;
             int ringDrawn = 0;
             boolean budgetHit = false;
-            // 远景超块精度策略见 LodRingQuality.superShift：高画质 512~1088 用
-            // 2 方块、1088 外用 4 方块。这里以前误写成 shift2/3（=4/8 方块），
+            // 远景超块精度策略见 LodRingQuality.superShift：高画质 512~1536 用
+            // 2 方块、1536 外用 4 方块。这里以前误写成 shift2/3（=4/8 方块），
             // 远景山体和树林被量化成一堆 4~8 方块宽的「平板台阶」——从高处看
             // 就是严重的几何混叠/锯齿。
             int shift = LodRingQuality.superShift(d, quality);
@@ -2312,7 +2317,8 @@ public final class Dx12LodRenderer {
         if (this.voxelPersistentUsed + newVerts > VOXEL_MAX_VERTICES) {
             // 整份重排：所有顶点都要重写。切到下一个顶点槽位再写，绝不能覆盖
             // GPU 可能还在读的当前槽位 —— 同一块 UPLOAD 缓冲边写边读会撕裂，
-            // 表现就是整片地形闪烁。三个槽位轮换，等写回旧槽位时至少隔了两次重排。
+            // 表现就是整片地形闪烁。两槽轮换：写另一槽时当前槽仍由 GPU 读取；
+            // 被写的槽上次使用至少隔了一次重排（通常几秒前），足够安全。
             this.voxelVertexSlot = (this.voxelVertexSlot + 1) % VOXEL_VERTEX_SLOTS;
             this.voxelRelayoutCount++;
             this.voxelMeshOffsets.clear();
@@ -2448,20 +2454,20 @@ public final class Dx12LodRenderer {
      * shift1 228、shift2 118、shift3 63。旧布局平均 195 面/块，最远 8 方块一格，
      * 在 720 方块处一格约 10 像素，截图里就是明显的「大方块台阶」。Voxy 靠屏幕
      * 空间阈值让高精度层级一直延伸到很远；这里用 quality=2 把 1 方块精度保持到
-     * 近圈上限 512，512 以外交给远景超块（LodRingQuality：512~1408 用 2 方块、
-     * 1408 外 4 方块）。
+     * 近圈上限 512，512 以外交给远景超块（LodRingQuality：512~1536 用 2 方块、
+     * 1536 外 4 方块）。
      *
      * <p>Voxy 的 64px 细分规则换算到 1080p 大约是「1 格到 770m、2 格到 1540m、
      * 4 格到 3km」。之前我们 320 就切 2 格、1088 就切 4 格，远景方块明显比近处
-     * 大。现在把 1 格铺满整个 512 近圈、2 格推到 1408，尽量接近 Voxy 的过渡位置；
-     * 面数额外约 2.5M，顶点上限同步提到 48M 留出换中心时的余量。
+     * 大。现在把 1 格铺满整个 512 近圈、2 格推到 1536，基本对上 Voxy 的过渡位置；
+     * 面数额外约 2.8M，顶点上限同步提到 56M 留出换中心时的余量。
      */
     private static int voxelShiftForRing(int ringRadius, int quality) {
         int full;
         int medium;
         int coarse;
         if (quality >= 2) {
-            // 高画质：整个近圈 1 方块；远景超块从 512 起 2 方块到 1408，再往 4 方块。
+            // 高画质：整个近圈 1 方块；远景超块从 512 起 2 方块到 1536，再往 4 方块。
             full = VOXEL_NEAR_RADIUS_HQ;
             medium = VOXEL_NEAR_RADIUS_HQ;
             coarse = VOXEL_NEAR_RADIUS_HQ;
