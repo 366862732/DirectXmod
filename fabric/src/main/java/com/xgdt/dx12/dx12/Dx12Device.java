@@ -7,10 +7,10 @@ import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
-import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
-import com.mojang.renderpearl.api.pipeline.SpvModule;
-import com.mojang.blaze3d.pipeline.ShaderSource;
+import com.mojang.renderpearl.backend.api.SpvModule;
+import com.mojang.renderpearl.api.pipeline.ShaderSource;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
@@ -27,8 +27,8 @@ import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
-import com.mojang.blaze3d.vertex.VertexFormat;
-import com.mojang.blaze3d.vertex.VertexFormatElement;
+import com.mojang.renderpearl.api.vertex.VertexFormat;
+import com.mojang.renderpearl.api.vertex.VertexFormatElement;
 import com.mojang.renderpearl.util.ShaderCompileException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -224,7 +224,7 @@ public class Dx12Device implements GpuDeviceBackend {
 
     @Override
     public GpuSurfaceBackend createSurface(long windowHandle,
-        java.util.function.BooleanSupplier isWindowVisible, boolean vsync) {
+        java.util.function.BooleanSupplier isWindowVisible) {
         int windowProperties = SDLVideo.SDL_GetWindowProperties(windowHandle);
         long hwnd = SDLProperties.SDL_GetPointerProperty(windowProperties,
             SDLVideo.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0L);
@@ -287,17 +287,17 @@ public class Dx12Device implements GpuDeviceBackend {
      */
     @Override
     public BackendRenderPipeline.Pending compilePipeline(
-        CompiledRenderPipeline.CreateInfo info) {
+        BackendRenderPipeline.CreateInfo info) {
         // SPIR-V 的 ByteBuffer 归 PipelineBuilder 的 SpvModule 所有，finishCompile 可能
         // 晚于 SpvModule.close() 执行。必须在此时同步拷贝出 SPIR-V 字节。
         Dx12IntermediaryShaderModule vertex = Dx12IntermediaryShaderModule.INVALID;
         Dx12IntermediaryShaderModule fragment = Dx12IntermediaryShaderModule.INVALID;
         try {
-            for (SpvModule module : info.shaders()) {
-                if (module.type() == ShaderType.VERTEX) {
-                    vertex = fromSpvModule(module);
-                } else if (module.type() == ShaderType.FRAGMENT) {
-                    fragment = fromSpvModule(module);
+            for (BackendRenderPipeline.CreateInfo.Shader shader : info.shaders()) {
+                if (shader.module().type() == ShaderType.VERTEX) {
+                    vertex = fromSpvModule(shader.name(), shader.module());
+                } else if (shader.module().type() == ShaderType.FRAGMENT) {
+                    fragment = fromSpvModule(shader.name(), shader.module());
                 }
             }
         } catch (ShaderCompileException e) {
@@ -309,7 +309,7 @@ public class Dx12Device implements GpuDeviceBackend {
     }
 
     private Dx12CompiledRenderPipeline compileCreateInfoPipeline(
-        CompiledRenderPipeline.CreateInfo info,
+        BackendRenderPipeline.CreateInfo info,
         Dx12IntermediaryShaderModule vertexShader,
         Dx12IntermediaryShaderModule fragmentShader) {
         try {
@@ -319,11 +319,8 @@ public class Dx12Device implements GpuDeviceBackend {
                 return new Dx12CompiledRenderPipeline(info, 0L, vertexShader, fragmentShader, "", "");
             }
             List<Dx12BindGroupEntry> entries = new ArrayList<>();
-            List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms =
-                new ArrayList<>(info.uniforms());
-            uniforms.sort(java.util.Comparator.comparingInt(
-                CompiledRenderPipeline.CreateInfo.Uniform::binding));
-            for (CompiledRenderPipeline.CreateInfo.Uniform uniform : uniforms) {
+            for (com.mojang.renderpearl.api.pipeline.BindGroupLayout.UniformDescription uniform
+                : info.uniforms()) {
                 Dx12BindGroupEntry.Type type = switch (uniform.type()) {
                     case UNIFORM_BUFFER -> Dx12BindGroupEntry.Type.UNIFORM_BUFFER;
                     case TEXEL_BUFFER -> Dx12BindGroupEntry.Type.TEXEL_BUFFER;
@@ -350,7 +347,7 @@ public class Dx12Device implements GpuDeviceBackend {
         }
     }
 
-    private static Dx12IntermediaryShaderModule fromSpvModule(SpvModule module)
+    private static Dx12IntermediaryShaderModule fromSpvModule(String name, SpvModule module)
         throws ShaderCompileException {
         // PipelineBuilder 会先调用 reflect()，spv() 的 position 可能已经被推进到末尾；
         // 这里显式 rewind 并重新拷贝，避免把空 buffer 交给 spvc。
@@ -360,7 +357,7 @@ public class Dx12Device implements GpuDeviceBackend {
         copy.put(spv);
         copy.flip();
         copy.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        return Dx12IntermediaryShaderModule.createFromSpirv(module.name(), copy);
+        return Dx12IntermediaryShaderModule.createFromSpirv(name, copy);
     }
 
     @Override
@@ -606,16 +603,16 @@ public class Dx12Device implements GpuDeviceBackend {
     }
 
     /** 26.4 CreateInfo 路径：attribBindings 已经带 location / bufferSlot / format。 */
-    private static List<int[]> buildVertexInputElements(CompiledRenderPipeline.CreateInfo info) {
+    private static List<int[]> buildVertexInputElements(BackendRenderPipeline.CreateInfo info) {
         List<int[]> elements = new ArrayList<>();
-        List<CompiledRenderPipeline.CreateInfo.AttribBinding> attribBindings =
+        List<BackendRenderPipeline.CreateInfo.AttribBinding> attribBindings =
             new ArrayList<>(info.attribBindings());
         attribBindings.sort(java.util.Comparator.comparingInt(
-            CompiledRenderPipeline.CreateInfo.AttribBinding::location));
-        for (CompiledRenderPipeline.CreateInfo.AttribBinding binding : attribBindings) {
+            BackendRenderPipeline.CreateInfo.AttribBinding::location));
+        for (BackendRenderPipeline.CreateInfo.AttribBinding binding : attribBindings) {
             int stride = 0;
             int stepRate = 0;
-            for (CompiledRenderPipeline.CreateInfo.VertexBuffer buffer : info.vertexBuffers()) {
+            for (BackendRenderPipeline.CreateInfo.VertexBuffer buffer : info.vertexBuffers()) {
                 if (buffer.bufferSlot() == binding.bufferSlot()) {
                     stride = buffer.stride();
                     stepRate = buffer.stepRate();
@@ -631,17 +628,10 @@ public class Dx12Device implements GpuDeviceBackend {
     }
 
     /** 从 RenderPassLayout 的 color attachment 取目标格式（26.4 的 ColorTargetState 已不带格式）。 */
-    private static GpuFormat createInfoColorFormat(CompiledRenderPipeline.CreateInfo info, int index) {
-        var subpass = info.subpass();
-        if (subpass != null) {
-            var formats = subpass.renderPassLayout().attachmentFormats();
-            var colors = subpass.colorAttachments();
-            if (index >= 0 && index < colors.size()) {
-                int attachment = colors.getByte(index);
-                if (attachment >= 0 && attachment < formats.size()) {
-                    return formats.get(attachment);
-                }
-            }
+    private static GpuFormat createInfoColorFormat(BackendRenderPipeline.CreateInfo info, int index) {
+        List<ColorTargetState> targets = info.colorTargetStates();
+        if (index >= 0 && index < targets.size() && targets.get(index) != null) {
+            return targets.get(index).format();
         }
         return GpuFormat.RGBA8_UNORM;
     }
@@ -657,7 +647,7 @@ public class Dx12Device implements GpuDeviceBackend {
     }
 
     private static ByteBuffer buildNativeDesc(Dx12CompiledShader compiled,
-        CompiledRenderPipeline.CreateInfo info, List<Dx12BindGroupEntry> entries, boolean flipY) {
+        BackendRenderPipeline.CreateInfo info, List<Dx12BindGroupEntry> entries, boolean flipY) {
         return buildNativeDesc(compiled, info.name(), info.colorTargetStates(),
             index -> createInfoColorFormat(info, index), info.depthStencilState(), info.cull(),
             info.primitiveTopology(), info.polygonMode(),
@@ -857,7 +847,7 @@ public class Dx12Device implements GpuDeviceBackend {
             "DX12",       // backendName
             timestampPeriod,
             new DeviceLimits(16, 256, 16384, Long.MAX_VALUE, 4096, 4096, 65536),
-            new DeviceFeatures(true, true, true, false, false, true, true, true, true),
+            new DeviceFeatures(true, true, false, false, true, true, true, true),
             Set.of(),
             new HintsAndWorkarounds(false, false, false, false),
             DeviceType.DISCRETE  // heuristic; refine via DXGI adapter info

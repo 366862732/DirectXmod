@@ -6,8 +6,8 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.device.GpuDebugOptions;
-import com.mojang.blaze3d.pipeline.ShaderSource;
-import com.mojang.blaze3d.pipeline.ShaderSource.CachedIncludeSource;
+import com.mojang.renderpearl.api.pipeline.ShaderSource;
+import com.mojang.renderpearl.api.pipeline.ShaderSource.CachedIncludeSource;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.device.BackendCreationException;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
@@ -26,7 +26,7 @@ import java.util.Locale;
 import java.util.OptionalDouble;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
-import net.minecraft.client.renderer.pipeline.RenderPipelines;
+import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.resources.Identifier;
 import org.lwjgl.sdl.SDLError;
 import org.lwjgl.sdl.SDLVideo;
@@ -77,8 +77,7 @@ public class Dx12Backend implements GpuBackend {
     }
 
     @Override
-    public GpuDevice createDevice(String backendName, int adapterIndex,
-        GpuDebugOptions debugOptions) throws BackendCreationException {
+    public GpuDevice createDevice(GpuDebugOptions debugOptions) throws BackendCreationException {
         // P6: createDevice returns a real, live GpuDevice. The game then drives
         // the full vanilla render flow through our backend (RenderSystem
         // initRenderer, surface, per-frame render passes, present) with no
@@ -108,7 +107,7 @@ public class Dx12Backend implements GpuBackend {
             pushDlssConfig();
             // XeSS 超分配置（与 DLSS 超分互斥，原生侧优先 DLSS）。
             pushXessConfig();
-            return new FrontendGpuDevice(device, debugOptions);
+            return new FrontendGpuDevice(device);
         } catch (Throwable t) {
             LOGGER.error("[dx12] D3D12 self-test failed", t);
             throw new BackendCreationException(
@@ -495,13 +494,9 @@ public class Dx12Backend implements GpuBackend {
         for (String name : names) {
             Dx12CompiledRenderPipeline pipeline = (Dx12CompiledRenderPipeline) switch (name) {
                 case "pipeline/gui" -> device.precompilePipeline(
-                    RenderPipelines.gui(new RenderPipelines.GuiParameters(
-                        net.minecraft.client.renderer.pipeline.variant.GuiRenderPipelineVariant.DEFAULT)),
-                    EMBEDDED_SHADER_SOURCE);
+                    RenderPipelines.GUI, EMBEDDED_SHADER_SOURCE);
                 default -> device.precompilePipeline(
-                    RenderPipelines.gui(new RenderPipelines.GuiParameters(
-                        net.minecraft.client.renderer.pipeline.variant.GuiRenderPipelineVariant.TEXTURED)),
-                    EMBEDDED_SHADER_SOURCE);
+                    RenderPipelines.GUI_TEXTURED, EMBEDDED_SHADER_SOURCE);
             };
             if (!pipeline.isValid()) {
                 throw new IllegalStateException("native pipeline compile failed for " + name);

@@ -2,11 +2,12 @@ package com.xgdt.dx12.dx12;
 
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
+import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.UniformType;
-import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
-import com.mojang.blaze3d.vertex.VertexFormat;
-import com.mojang.blaze3d.vertex.VertexFormatElement;
+import com.mojang.renderpearl.api.vertex.VertexFormat;
+import com.mojang.renderpearl.api.vertex.VertexFormatElement;
 import com.mojang.renderpearl.util.ShaderCompileException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -181,15 +182,15 @@ public class Dx12ShaderCompiler implements AutoCloseable {
      * 26.4 正常路径：SPIR-V 已由原版前端编译，CreateInfo 里已经是最终 binding 顺序，
      * 这里只做 rebind + HLSL 交叉编译。
      */
-    public Dx12CompiledShader compile(CompiledRenderPipeline.CreateInfo createInfo,
+    public Dx12CompiledShader compile(BackendRenderPipeline.CreateInfo createInfo,
         Dx12IntermediaryShaderModule vertex, Dx12IntermediaryShaderModule fragment,
         List<Dx12BindGroupEntry> entries, boolean flipY) throws ShaderCompileException {
         List<String> vertexInputNames = new ArrayList<>();
-        List<CompiledRenderPipeline.CreateInfo.AttribBinding> attribBindings =
+        List<BackendRenderPipeline.CreateInfo.AttribBinding> attribBindings =
             new ArrayList<>(createInfo.attribBindings());
         attribBindings.sort(java.util.Comparator.comparingInt(
-            CompiledRenderPipeline.CreateInfo.AttribBinding::location));
-        for (CompiledRenderPipeline.CreateInfo.AttribBinding binding : attribBindings) {
+            BackendRenderPipeline.CreateInfo.AttribBinding::location));
+        for (BackendRenderPipeline.CreateInfo.AttribBinding binding : attribBindings) {
             String name = vertex.inputNameAtLocation(binding.location());
             if (name != null) {
                 vertexInputNames.add(name);
@@ -458,8 +459,7 @@ public class Dx12ShaderCompiler implements AutoCloseable {
                     uniformDescription.get().gpuFormat()));
                 continue;
             }
-            if (uniformType != UniformType.COMBINED_IMAGE_SAMPLER
-                && uniformType != UniformType.INPUT_ATTACHMENT) {
+            if (uniformType != UniformType.COMBINED_IMAGE_SAMPLER) {
                 System.err.printf("[dx12-java] addToBindGroup: sampler '%s' not found in %s%n",
                     name, pipeline.getLocation());
                 throw new ShaderCompileException("Unable to find shader defined uniform (" + name + ")");

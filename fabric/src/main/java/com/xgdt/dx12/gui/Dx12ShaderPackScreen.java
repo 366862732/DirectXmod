@@ -110,14 +110,14 @@ public class Dx12ShaderPackScreen extends Screen {
     // ------------------------------------------------------------------
 
     @Override
-    public void extractBackground(GuiGraphicsExtractor graphics) {
-        super.extractBackground(graphics);
+    public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
+                                  float a) {
+        super.extractBackground(graphics, mouseX, mouseY, a);
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics) {
-        int mouseX = graphics.mouseX();
-        int mouseY = graphics.mouseY();
+    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
+                                   float a) {
         this.layout();
 
         graphics.fill(0, 0, this.width, TOP_BAR_HEIGHT, 0x90000000);
@@ -422,7 +422,7 @@ public class Dx12ShaderPackScreen extends Screen {
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
         double mx = event.x();
         double my = event.y();
-        if (!event.isLeftMouse()) {
+        if (event.button() != 0) {
             return super.mouseClicked(event, doubleClick);
         }
         if (this.isInside(mx, my, this.closeX - 3, this.closeY - 2, 14, 14)) {
@@ -513,7 +513,7 @@ public class Dx12ShaderPackScreen extends Screen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
-        if (this.draggingSetting >= 0 && event.isLeftMouse()
+        if (this.draggingSetting >= 0 && event.button() == 0
             && this.draggingSetting < this.settings.size()) {
             this.applySlider(this.settings.get(this.draggingSetting), event.x());
             return true;
@@ -595,7 +595,7 @@ public class Dx12ShaderPackScreen extends Screen {
     private void playClick() {
         this.minecraft.getSoundManager().play(
             net.minecraft.client.resources.sounds.SimpleSoundInstance.forUI(
-                net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F, 1.0F));
+                net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F));
     }
 
     private boolean isInside(double mx, double my, int x, int y, int w, int h) {

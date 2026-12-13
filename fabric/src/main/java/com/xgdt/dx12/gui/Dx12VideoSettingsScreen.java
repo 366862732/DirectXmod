@@ -588,9 +588,10 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     // ------------------------------------------------------------------
 
     @Override
-    public void extractBackground(GuiGraphicsExtractor graphics) {
+    public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
+                                  float a) {
         // 世界/全景背景交给父类；玻璃面板绘制在它之上的 stratum 里。
-        super.extractBackground(graphics);
+        super.extractBackground(graphics, mouseX, mouseY, a);
         // 父类在 menuBackgroundBlurriness >= 1 时已经模糊过一次（一帧只能模糊一次），
         // 因此只有在它没有模糊时才补一次，保证背景一定是高斯模糊的。
         if (this.minecraft.options.getMenuBackgroundBlurriness() < 1) {
@@ -600,9 +601,8 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics) {
-        int mouseX = graphics.mouseX();
-        int mouseY = graphics.mouseY();
+    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
+                                   float a) {
         this.layout();
 
         // 两块玻璃面板：柔和投影 + 半透明渐变遮罩（不再是纯色）。
@@ -1356,7 +1356,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
         double mx = event.x();
         double my = event.y();
-        if (!event.isLeftMouse()) {
+        if (event.button() != 0) {
             return super.mouseClicked(event, doubleClick);
         }
         if (this.isInside(mx, my, this.searchX, this.searchY, this.searchW, this.searchH)) {
@@ -1437,7 +1437,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
-        if (this.draggingRow != null && event.isLeftMouse()) {
+        if (this.draggingRow != null && event.button() == 0) {
             this.draggingRow.setValueFromMouse(event.x());
             return true;
         }
@@ -1538,7 +1538,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private void playClick() {
         this.minecraft.getSoundManager().play(
             net.minecraft.client.resources.sounds.SimpleSoundInstance.forUI(
-                net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F, 1.0F));
+                net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F));
     }
 
     private final class Row {

@@ -5,7 +5,7 @@ import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
-import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -22,8 +22,8 @@ import org.jspecify.annotations.Nullable;
  * {@link com.mojang.renderpearl.api.device.GpuDevice#compilePipeline} 交给后端；
  * 因此本类同时支持两种来源：
  * <ul>
- *   <li>{@link CompiledRenderPipeline.CreateInfo}（正常游戏路径）；</li>
- *   <li>旧的 {@link RenderPipeline} + {@link com.mojang.blaze3d.pipeline.ShaderSource}
+ *   <li>{@link BackendRenderPipeline.CreateInfo}（正常游戏路径）；</li>
+ *   <li>旧的 {@link RenderPipeline} + {@link com.mojang.renderpearl.api.pipeline.ShaderSource}
  *       路径（仅 DX12 后端自检使用）。</li>
  * </ul>
  */
@@ -31,7 +31,7 @@ import org.jspecify.annotations.Nullable;
 public final class Dx12CompiledRenderPipeline
     implements CompiledRenderPipeline, BackendRenderPipeline, AutoCloseable {
     private final @Nullable RenderPipeline info;
-    private final CompiledRenderPipeline.@Nullable CreateInfo createInfo;
+    private final BackendRenderPipeline.@Nullable CreateInfo createInfo;
     private final String name;
     private final long handle;                 // native Dx12Pipeline*
     private final Dx12IntermediaryShaderModule vertexShader;  // 用于 buildBindings() 推导
@@ -58,7 +58,7 @@ public final class Dx12CompiledRenderPipeline
     }
 
     /** 26.4 正常路径：SPIR-V 已由原版前端编译好，这里只负责后端 PSO。 */
-    public Dx12CompiledRenderPipeline(CompiledRenderPipeline.CreateInfo createInfo, long handle,
+    public Dx12CompiledRenderPipeline(BackendRenderPipeline.CreateInfo createInfo, long handle,
         Dx12IntermediaryShaderModule vertexShader,
         Dx12IntermediaryShaderModule fragmentShader,
         String vertexHlsl, String fragmentHlsl) {
@@ -76,7 +76,7 @@ public final class Dx12CompiledRenderPipeline
         return this.info;
     }
 
-    public CompiledRenderPipeline.@Nullable CreateInfo createInfo() {
+    public BackendRenderPipeline.@Nullable CreateInfo createInfo() {
         return this.createInfo;
     }
 
@@ -98,14 +98,14 @@ public final class Dx12CompiledRenderPipeline
     /** 管线是否声明了深度附件（不是 pass 是否有深度附件）。 */
     public int vertexStride(int slot) {
         if (this.info != null) {
-            List<com.mojang.blaze3d.vertex.VertexFormat> bindings = this.info.getVertexFormatBindings();
+            List<com.mojang.renderpearl.api.vertex.VertexFormat> bindings = this.info.getVertexFormatBindings();
             if (slot >= 0 && slot < bindings.size() && bindings.get(slot) != null) {
                 return bindings.get(slot).getVertexSize();
             }
             return 0;
         }
         if (this.createInfo != null) {
-            for (CompiledRenderPipeline.CreateInfo.VertexBuffer buffer : this.createInfo.vertexBuffers()) {
+            for (BackendRenderPipeline.CreateInfo.VertexBuffer buffer : this.createInfo.vertexBuffers()) {
                 if (buffer.bufferSlot() == slot) {
                     return buffer.stride();
                 }
@@ -119,18 +119,9 @@ public final class Dx12CompiledRenderPipeline
      * 旧自检路径没有 layout，按主窗口/图集最常用的 RGBA8 处理。
      */
     public GpuFormat colorFormat(int index) {
-        if (this.createInfo != null) {
-            var subpass = this.createInfo.subpass();
-            if (subpass != null) {
-                var formats = subpass.renderPassLayout().attachmentFormats();
-                var colors = subpass.colorAttachments();
-                if (index >= 0 && index < colors.size()) {
-                    int attachment = colors.getByte(index);
-                    if (attachment >= 0 && attachment < formats.size()) {
-                        return formats.get(attachment);
-                    }
-                }
-            }
+        List<com.mojang.renderpearl.api.pipeline.ColorTargetState> targets = this.colorTargetStates();
+        if (index >= 0 && index < targets.size() && targets.get(index) != null) {
+            return targets.get(index).format();
         }
         return GpuFormat.RGBA8_UNORM;
     }
@@ -164,13 +155,10 @@ public final class Dx12CompiledRenderPipeline
 
     /** 新路径：CreateInfo uniforms 已经是最终 binding 顺序。 */
     private static List<Dx12BindGroupEntry> buildBindingsFromCreateInfo(
-        CompiledRenderPipeline.CreateInfo createInfo) {
+        BackendRenderPipeline.CreateInfo createInfo) {
         List<Dx12BindGroupEntry> entries = new ArrayList<>();
-        List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms =
-            new ArrayList<>(createInfo.uniforms());
-        uniforms.sort(java.util.Comparator.comparingInt(
-            CompiledRenderPipeline.CreateInfo.Uniform::binding));
-        for (CompiledRenderPipeline.CreateInfo.Uniform uniform : uniforms) {
+        for (com.mojang.renderpearl.api.pipeline.BindGroupLayout.UniformDescription uniform
+            : createInfo.uniforms()) {
             Dx12BindGroupEntry.Type type = switch (uniform.type()) {
                 case UNIFORM_BUFFER -> Dx12BindGroupEntry.Type.UNIFORM_BUFFER;
                 case TEXEL_BUFFER -> Dx12BindGroupEntry.Type.TEXEL_BUFFER;
@@ -218,18 +206,15 @@ public final class Dx12CompiledRenderPipeline
         return entries;
     }
 
-    /** 前端 setUniform(int, ...) 传的是 uniform 的 binding 编号，不是列表下标。 */
-    public @Nullable String uniformName(int binding) {
+    /** 26.3 的 uniformIndices 就是 CreateInfo.uniforms() 的列表下标。 */
+    public @Nullable String uniformName(int index) {
         if (this.createInfo != null) {
-            for (CompiledRenderPipeline.CreateInfo.Uniform uniform : this.createInfo.uniforms()) {
-                if (uniform.binding() == binding) {
-                    return uniform.name();
-                }
-            }
-            return null;
+            List<com.mojang.renderpearl.api.pipeline.BindGroupLayout.UniformDescription> uniforms =
+                this.createInfo.uniforms();
+            return index >= 0 && index < uniforms.size() ? uniforms.get(index).name() : null;
         }
         List<Dx12BindGroupEntry> bindings = this.buildBindings();
-        return binding >= 0 && binding < bindings.size() ? bindings.get(binding).name() : null;
+        return index >= 0 && index < bindings.size() ? bindings.get(index).name() : null;
     }
 
     public boolean isValid() {

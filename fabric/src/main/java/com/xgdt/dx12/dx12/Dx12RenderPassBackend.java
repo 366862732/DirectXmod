@@ -3,7 +3,7 @@ package com.xgdt.dx12.dx12;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPass.RenderArea;
@@ -121,7 +121,6 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
         return this.renderArea != null ? this.renderArea.height() : this.outputHeight;
     }
 
-    @Override
     public void nextSubpass() {
         // DX12 后端目前每条管线只使用 subpass 0；layout 的子 pass 由前端保证一致。
     }
@@ -131,7 +130,6 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
         // 原生层尚未提供 root constants 通道；vanilla 管线当前不使用 push constants。
     }
 
-    @Override
     public void setViewport(int x, int y, int width, int height) {
         // D3D12 的 viewport 在全屏 pass 内固定为输出区域，当前不需要逐 draw 变更。
     }

@@ -17,16 +17,14 @@ public class ChunkSectionsToRenderProfMixin {
 
     @Inject(method = "renderGroup", at = @At("HEAD"), remap = false)
     private void dx12_profRenderGroupHead(ChunkSectionLayerGroup group, RenderPass pass,
-        GpuSampler sampler, GpuTextureView textureView,
-        ChunkSectionsToRender.ImprovedFogTextures fogTextures, boolean first, boolean second,
+        GpuSampler sampler, GpuTextureView textureView, boolean translucent,
         CallbackInfo ci) {
         Dx12RenderProf.begin(Dx12RenderProf.RENDER_GROUP);
     }
 
     @Inject(method = "renderGroup", at = @At("RETURN"), remap = false)
     private void dx12_profRenderGroupReturn(ChunkSectionLayerGroup group, RenderPass pass,
-        GpuSampler sampler, GpuTextureView textureView,
-        ChunkSectionsToRender.ImprovedFogTextures fogTextures, boolean first, boolean second,
+        GpuSampler sampler, GpuTextureView textureView, boolean translucent,
         CallbackInfo ci) {
         Dx12RenderProf.end(Dx12RenderProf.RENDER_GROUP);
     }

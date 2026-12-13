@@ -76,8 +76,7 @@ public final class Dx12RtScene {
             skipMissing.incrementAndGet();
             return;
         }
-        // 26.4 的 ChunkSectionLayer 不再暴露 VertexFormat；CompiledSectionMesh 用 baked 布局。
-        int stride = layer.vertexBufferBakedFaceSize() / 4;
+        int stride = layer.vertexFormat().getVertexSize();
         if (stride <= 0) {
             skipSmall.incrementAndGet();
             return;

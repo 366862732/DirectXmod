@@ -5132,7 +5132,7 @@ public final class Dx12LodRenderer {
     private long ensureVoxelAtlasView(Dx12CommandEncoderBackend encoder, Minecraft minecraft) {
         try {
             TextureAtlas atlas = minecraft.getAtlasManager().getAtlasOrThrow(AtlasIds.BLOCKS);
-            GpuTexture source = atlas.getTexture().texture();
+            GpuTexture source = atlas.getTexture();
             if (source == null) {
                 return 0L;
             }

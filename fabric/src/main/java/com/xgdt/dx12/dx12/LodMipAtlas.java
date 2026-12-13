@@ -62,7 +62,7 @@ final class LodMipAtlas {
      * 必须凑满 {@link #MIP_LEVELS}（mip0..4）才复用。
      */
     static Result ensure(CommandEncoderBackend encoder, TextureAtlas atlas) {
-        GpuTexture source = atlas.getTexture().texture();
+        GpuTexture source = atlas.getTexture();
         if (source == null) {
             return null;
         }

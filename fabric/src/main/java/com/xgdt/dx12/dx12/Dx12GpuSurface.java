@@ -53,7 +53,6 @@ public class Dx12GpuSurface implements GpuSurfaceBackend {
         }
     }
 
-    @Override
     public boolean isDXGI() {
         return true;
     }

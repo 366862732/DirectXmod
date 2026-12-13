@@ -239,29 +239,18 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
 
     @Override
     public RenderPassBackend createRenderPass(RenderPassDescriptor descriptor) {
-        // 26.4：color/depth 统一在 attachments() 列表里，通过格式区分深度附件。
-        List<RenderPassDescriptor.Attachment> attachments = descriptor.attachments();
-        List<RenderPassDescriptor.Attachment> colorAttachments = new ArrayList<>();
-        RenderPassDescriptor.Attachment depthAttachment = null;
-        for (RenderPassDescriptor.Attachment attachment : attachments) {
-            if (attachment != null && attachment.textureView() != null
-                && attachment.textureView().texture().getFormat().hasDepthAspect()) {
-                if (depthAttachment == null) {
-                    depthAttachment = attachment;
-                }
-            } else {
-                colorAttachments.add(attachment);
-            }
-        }
+        List<RenderPassDescriptor.Attachment<java.util.Optional<Vector4fc>>> colorAttachments =
+            descriptor.colorAttachments();
         int colorCount = colorAttachments.size();
         long[] colorTextures = new long[colorCount];
         int[] colorMips = new int[colorCount];
         byte[] colorClearFlags = new byte[colorCount];
         float[] clearColors = new float[colorCount * 4];
         for (int i = 0; i < colorCount; ++i) {
-            RenderPassDescriptor.Attachment attachment = colorAttachments.get(i);
-            if (attachment == null || attachment.textureView() == null) {
-                colorTextures[i] = 0L;  // unused color attachment
+            RenderPassDescriptor.Attachment<java.util.Optional<Vector4fc>> attachment =
+                colorAttachments.get(i);
+            if (attachment == null) {
+                colorTextures[i] = 0L;  // withUnusedColorAttachment
                 continue;
             }
             GpuTextureView view = attachment.textureView();
@@ -272,8 +261,8 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             if (view instanceof Dx12GpuTextureView dx12View) {
                 colorMips[i] = dx12View.baseMip();
             }
-            if (attachment.clearValue() != null) {
-                Vector4fc color = attachment.clearValue().color();
+            if (attachment.clearValue().isPresent()) {
+                Vector4fc color = attachment.clearValue().get();
                 colorClearFlags[i] = 1;
                 clearColors[i * 4] = color.x();
                 clearColors[i * 4 + 1] = color.y();
@@ -286,15 +275,17 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         int depthMip = 0;
         byte depthClearFlag = 0;
         double depthClearValue = 0.0;
-        if (depthAttachment != null && depthAttachment.textureView() != null) {
+        RenderPassDescriptor.Attachment<java.util.OptionalDouble> depthAttachment =
+            descriptor.depthAttachment();
+        if (depthAttachment != null) {
             GpuTextureView depthView = depthAttachment.textureView();
             depthTexture = ((Dx12GpuTexture) depthView.texture()).handle();
             if (depthView instanceof Dx12GpuTextureView dx12View) {
                 depthMip = dx12View.baseMip();
             }
-            if (depthAttachment.clearValue() != null) {
+            if (depthAttachment.clearValue().isPresent()) {
                 depthClearFlag = 1;
-                depthClearValue = depthAttachment.clearValue().depth();
+                depthClearValue = depthAttachment.clearValue().getAsDouble();
             }
         }
 
@@ -418,9 +409,10 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         Dx12Native.dx12ClearDepthTexture(this.ctx, textureHandle(depthTexture), clearDepth);
     }
 
+    @Override
     public void clearColorAndDepthTextures(GpuTexture colorTexture, Vector4fc clearColor,
         GpuTexture depthTexture, double clearDepth, int regionX, int regionY,
-        int regionWidth, int regionHeight) {
+        int regionWidth, int regionHeight, int mipLevel) {
         // P33：确保命令列表已打开
         this.ensureListOpen();
         // P3b fix：GuiItemAtlas 槽位 STALE 重绘前只清该槽位矩形区域。原实现忽略
@@ -440,7 +432,6 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         Dx12Native.dx12ClearDepthTexture(this.ctx, textureHandle(depthTexture), clearDepth);
     }
 
-    @Override
     public void clearStencilTexture(GpuTexture depthTexture, byte clearStencil) {
         // 原生层目前只暴露深度 clear；模板缓冲未在 vanilla 路径中使用。
         this.ensureListOpen();
@@ -513,19 +504,19 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             destinationX, destinationY, copyWidth, copyHeight);
     }
 
-    @Override
     public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset,
         int mipLevel, int x, int y, int width, int height) {
         this.copyTextureToBuffer(source, destination, offset, null, mipLevel, x, y, width, height);
     }
 
-    /** 兼容旧调用（DX12 自检）；26.4 接口已移除回调，截图路径改用 fence。 */
+    @Override
     public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset,
         Runnable callback, int mipLevel) {
         this.copyTextureToBuffer(source, destination, offset, callback, mipLevel,
             0, 0, source.getWidth(mipLevel), source.getHeight(mipLevel));
     }
 
+    @Override
     public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset,
         Runnable callback, int mipLevel, int x, int y, int width, int height) {
         // P33：确保命令列表已打开
