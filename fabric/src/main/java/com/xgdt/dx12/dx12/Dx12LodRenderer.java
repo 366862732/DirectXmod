@@ -1339,18 +1339,34 @@ public final class Dx12LodRenderer {
      * 两槽 × 56M × 32B ≈ 3.6GB，比原来三槽 × 48M 的 4.6GB 更省内存。
      */
     private static final int VOXEL_VERTEX_SLOTS = 2;
-    /** 体素顶点缓冲（CPU 映射写入），按帧轮换。 */
+    /**
+     * 体素顶点缓冲：<b>DEFAULT（显存）堆</b>，按槽位轮换。
+     *
+     * <p>以前放在 UPLOAD（系统内存）堆直接映射写入。写入确实方便，但 GPU 每帧
+     * 要读的 2000 万+ 顶点就全部走 PCIe：城市远景 36fps 时约 26GB/s，正好把
+     * PCIe 4.0 x16 打满。现象是帧时间和「画出来的顶点数」严格成正比，怎么剔除
+     * 都只是线性改善。放到显存后带宽从 ~25GB/s 变成 ~500GB/s。
+     */
     private final Dx12GpuBuffer[] voxelVertexBuffers = new Dx12GpuBuffer[VOXEL_VERTEX_SLOTS];
-    private final GpuBufferSlice.MappedView[] voxelVertexViews =
-        new GpuBufferSlice.MappedView[VOXEL_VERTEX_SLOTS];
-    private final ByteBuffer[] voxelVertexData = new ByteBuffer[VOXEL_VERTEX_SLOTS];
     private final int[] voxelVertexCapacity = new int[VOXEL_VERTEX_SLOTS];
+    /**
+     * CPU 侧镜像（UPLOAD 堆），按顶点偏移与显存缓冲一一对应。
+     * 上传一个网格 = 写镜像对应区间 + 记一条 CopyBufferRegion。
+     * 整份重排会把 [0, used) 全部重写，所以只需一条大拷贝。
+     */
+    private Dx12GpuBuffer voxelVertexStaging;
+    private GpuBufferSlice.MappedView voxelVertexStagingView;
+    private ByteBuffer voxelVertexStagingData;
     /** 当前正在绘制的顶点槽位；整份重排时轮换，避免覆盖 GPU 在飞的旧数据。 */
     private int voxelVertexSlot;
-    /** 共享静态索引（内容不变，不需要按帧轮换）。 */
+    /** 共享静态索引（显存；内容不变，创建时一次性上传）。 */
     private Dx12GpuBuffer voxelIndexBuffer;
     private GpuBufferSlice.MappedView voxelIndexView;
+    /** 索引缓冲一次性上传的暂存，必须活到拷贝执行完。 */
+    private Dx12GpuBuffer voxelIndexStaging;
     private int voxelIndexCapacity;
+    /** 单条间接绘制最多需要的索引数：2M 索引 = 33 万面，远超任何单个网格。 */
+    private static final int VOXEL_INDEX_CAPACITY = 2_000_000;
     /**
      * CPU→显存上传用的临时 staging（已停用，见 P58 注释）。
      */
@@ -2776,7 +2792,9 @@ public final class Dx12LodRenderer {
             }
         }
         this.voxelUploadScratch.clear();
+        boolean relayout = false;
         if (this.voxelPersistentUsed + newVerts > VOXEL_MAX_VERTICES) {
+            relayout = true;
             // 整份重排：所有顶点都要重写。切到下一个顶点槽位再写，绝不能覆盖
             // GPU 可能还在读的当前槽位 —— 同一块 UPLOAD 缓冲边写边读会撕裂，
             // 表现就是整片地形闪烁。两槽轮换：写另一槽时当前槽仍由 GPU 读取；
@@ -2821,12 +2839,25 @@ public final class Dx12LodRenderer {
             totalVertices = Math.max(totalVertices, offset + countVerts);
         }
         try {
-            for (int slot = 0; slot < VOXEL_VERTEX_SLOTS; slot++) {
-                ensureVoxelBuffers(ctx, slot, totalVertices, totalFaces * 6);
-            }
+            // 只为当前槽位分配（每槽 1.8GB 显存，另一个槽等真正重排时再建）。
+            ensureVoxelBuffers(ctx, this.voxelVertexSlot, totalVertices, totalFaces * 6);
             for (int i = 0; i < this.voxelUploadScratch.size(); i++) {
                 LodVoxelMesher.Mesh mesh = this.voxelUploadScratch.get(i);
-                uploadVoxelMesh(mesh, this.voxelMeshOffsets.get(mesh));
+                int at = this.voxelMeshOffsets.get(mesh);
+                int bytes = stageVoxelMesh(mesh, at);
+                // 增量路径：每块一条小拷贝。整份重排时所有偏移都是连续重写，
+                // 用下面那条覆盖 [0, used) 的大拷贝，避免上万条命令。
+                if (bytes > 0 && !relayout) {
+                    Dx12Native.dx12CopyBuffer(ctx, this.voxelVertexStaging.handle(),
+                        (long) at * VOXEL_VERTEX_STRIDE,
+                        this.voxelVertexBuffers[this.voxelVertexSlot].handle(),
+                        (long) at * VOXEL_VERTEX_STRIDE, bytes);
+                }
+            }
+            if (relayout && !this.voxelUploadScratch.isEmpty()) {
+                long bytes = (long) this.voxelPersistentUsed * VOXEL_VERTEX_STRIDE;
+                Dx12Native.dx12CopyBuffer(ctx, this.voxelVertexStaging.handle(), 0L,
+                    this.voxelVertexBuffers[this.voxelVertexSlot].handle(), 0L, bytes);
             }
         } catch (Throwable t) {
             LOGGER.error("[lod] 体素顶点缓冲创建失败，本帧保留上一份几何", t);
@@ -3155,7 +3186,7 @@ public final class Dx12LodRenderer {
         this.voxelCullEntryCount = 0;
     }
 
-    /** 体素顶点缓冲（CPU 映射，按槽位轮换）与 4 顶点/面的共享静态索引。 */
+    /** 体素顶点缓冲（显存，按槽位轮换）、CPU 镜像与 4 顶点/面的共享静态索引。 */
     private void ensureVoxelBuffers(long ctx, int slot, int vertexCapacity, int indexCapacity) {
         if (this.voxelVertexBuffers[slot] == null || this.voxelVertexBuffers[slot].isClosed()
             || this.voxelVertexCapacity[slot] < VOXEL_MAX_VERTICES) {
@@ -3164,24 +3195,25 @@ public final class Dx12LodRenderer {
             int capacity = VOXEL_MAX_VERTICES;
             closeVoxelVertex(slot);
             long bytes = (long) capacity * VOXEL_VERTEX_STRIDE;
-            Dx12GpuBuffer buffer = new Dx12GpuBuffer(
-                GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_VERTEX, bytes);
-            GpuBufferSlice.MappedView view = buffer.map(0L, bytes, false, true);
-            this.voxelVertexBuffers[slot] = buffer;
-            this.voxelVertexViews[slot] = view;
-            ByteBuffer data = view.data();
-            data.order(ByteOrder.LITTLE_ENDIAN);
-            this.voxelVertexData[slot] = data;
+            this.voxelVertexBuffers[slot] = new Dx12GpuBuffer(GpuBuffer.USAGE_VERTEX, bytes);
             this.voxelVertexCapacity[slot] = capacity;
         }
-        if (this.voxelIndexBuffer == null || this.voxelIndexBuffer.isClosed()
-            || this.voxelIndexCapacity < VOXEL_MAX_VERTICES / 4 * 6) {
-            int capacity = VOXEL_MAX_VERTICES / 4 * 6;
+        if (this.voxelVertexStaging == null || this.voxelVertexStaging.isClosed()) {
+            long bytes = (long) VOXEL_MAX_VERTICES * VOXEL_VERTEX_STRIDE;
+            Dx12GpuBuffer staging = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_WRITE, bytes);
+            GpuBufferSlice.MappedView view = staging.map(0L, bytes, false, true);
+            this.voxelVertexStaging = staging;
+            this.voxelVertexStagingView = view;
+            this.voxelVertexStagingData = view.data().order(ByteOrder.LITTLE_ENDIAN);
+        }
+        if (this.voxelIndexBuffer == null || this.voxelIndexBuffer.isClosed()) {
+            int capacity = VOXEL_INDEX_CAPACITY;
             closeVoxelIndex();
             long bytes = (long) capacity * 4L;
-            Dx12GpuBuffer buffer = new Dx12GpuBuffer(
-                GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_INDEX, bytes);
-            GpuBufferSlice.MappedView view = buffer.map(0L, bytes, false, true);
+            // 显存索引 + 一次性 staging 上传。
+            Dx12GpuBuffer buffer = new Dx12GpuBuffer(GpuBuffer.USAGE_INDEX, bytes);
+            Dx12GpuBuffer staging = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_WRITE, bytes);
+            GpuBufferSlice.MappedView view = staging.map(0L, bytes, false, true);
             IntBuffer indices = view.data().asIntBuffer();
             int quads = capacity / 6;
             for (int k = 0; k < quads; k++) {
@@ -3196,19 +3228,13 @@ public final class Dx12LodRenderer {
             }
             this.voxelIndexBuffer = buffer;
             this.voxelIndexView = view;
+            this.voxelIndexStaging = staging;
             this.voxelIndexCapacity = capacity;
+            Dx12Native.dx12CopyBuffer(ctx, staging.handle(), 0L, buffer.handle(), 0L, bytes);
         }
     }
 
     private void closeVoxelVertex(int slot) {
-        if (this.voxelVertexViews[slot] != null) {
-            try {
-                this.voxelVertexViews[slot].close();
-            } catch (Throwable ignored) {
-            }
-            this.voxelVertexViews[slot] = null;
-        }
-        this.voxelVertexData[slot] = null;
         if (this.voxelVertexBuffers[slot] != null) {
             try {
                 this.voxelVertexBuffers[slot].close();
@@ -3233,6 +3259,13 @@ public final class Dx12LodRenderer {
             } catch (Throwable ignored) {
             }
             this.voxelIndexBuffer = null;
+        }
+        if (this.voxelIndexStaging != null) {
+            try {
+                this.voxelIndexStaging.close();
+            } catch (Throwable ignored) {
+            }
+            this.voxelIndexStaging = null;
         }
         this.voxelIndexCapacity = 0;
     }
@@ -3358,13 +3391,19 @@ public final class Dx12LodRenderer {
      * 整份重排会先切到另一个槽位（见 {@link #updateVoxelMesh}），所以永远
      * 不会写到 GPU 正在读的那一份。
      */
-    private void uploadVoxelMesh(LodVoxelMesher.Mesh mesh, int offset) {
-        ByteBuffer data = this.voxelVertexData[this.voxelVertexSlot];
+    /**
+     * 把网格顶点写进 CPU 镜像（与显存缓冲同偏移）。
+     *
+     * @return 写入字节数；镜像未就绪返回 0
+     */
+    private int stageVoxelMesh(LodVoxelMesher.Mesh mesh, int offset) {
+        ByteBuffer data = this.voxelVertexStagingData;
         if (data == null) {
-            return;
+            return 0;
         }
         data.position(offset * VOXEL_VERTEX_STRIDE);
         data.put(mesh.vertices());
+        return mesh.vertices().length;
     }
 
     private void closeVoxelArgs() {
