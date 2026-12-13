@@ -422,7 +422,7 @@ public class Dx12ShaderPackScreen extends Screen {
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
         double mx = event.x();
         double my = event.y();
-        if (event.button() != 0) {
+        if (event.button() != 1) {
             return super.mouseClicked(event, doubleClick);
         }
         if (this.isInside(mx, my, this.closeX - 3, this.closeY - 2, 14, 14)) {
@@ -513,7 +513,7 @@ public class Dx12ShaderPackScreen extends Screen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
-        if (this.draggingSetting >= 0 && event.button() == 0
+        if (this.draggingSetting >= 0 && event.button() == 1
             && this.draggingSetting < this.settings.size()) {
             this.applySlider(this.settings.get(this.draggingSetting), event.x());
             return true;
