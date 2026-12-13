@@ -12,8 +12,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build gl4dx12 for Minecraft 26.2
+  # ==================== 原生 DX12 DLL ====================
+  native:
+    name: Native DX12 DLL (CMake)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Configure CMake
+        shell: powershell
+        run: |
+          cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release `
+                -DJAVA_HOME="$env:JAVA_HOME"
+
+      - name: Build DLL
+        shell: powershell
+        run: cmake --build native/build --config Release --parallel
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: dx12-native-26.2
+          path: |
+            native/build/bin/Release/*.dll
+            native/build/bin/Release/*.pdb
+          if-no-files-found: error
+
+  # ==================== Fabric jar（带刚编好的 DLL）====================
+  fabric:
+    name: Fabric jar (26.2)
+    needs: native
     runs-on: windows-latest
     defaults:
       run:
@@ -37,6 +75,12 @@ jobs:
         with:
           gradle-version: '9.8.1'
 
+      - name: Download DLL
+        uses: actions/download-artifact@v4
+        with:
+          name: dx12-native-26.2
+          path: fabric/src/main/resources
+
       # 测试里 Dx12DeviceTest 需要真实 D3D12 设备/窗口，runner 上没有 GPU，
       # 所以 CI 只做编译 + 打包，测试留在本机跑。
       - name: Build (compile + jar, tests need a GPU)
@@ -44,11 +88,14 @@ jobs:
 
       - name: Show build stamp
         shell: powershell
+        working-directory: fabric
         run: |
           $jar = Get-ChildItem build/libs/*.jar | Select-Object -First 1
           Write-Host "jar: $($jar.Name) $($jar.Length) bytes"
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = [System.IO.Compression.ZipFile]::OpenRead($jar.FullName)
+          $dll = $zip.Entries | Where-Object { $_.FullName -eq 'dx12_mc.dll' }
+          if ($dll) { Write-Host "dll: dx12_mc.dll $($dll.Length) bytes" }
           $entry = $zip.Entries | Where-Object { $_.FullName -eq 'dx12-build.properties' }
           if ($entry) {
             $reader = New-Object System.IO.StreamReader($entry.Open())
