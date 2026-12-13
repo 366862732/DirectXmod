@@ -48,7 +48,6 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private static final int PANEL_GAP = 10;
     private static final int PANEL_RADIUS = 20;
     private static final int PANEL_PADDING = 16;
-    private static final int BRAND_HEIGHT = 48;
     private static final int NAV_ITEM_HEIGHT = 32;
     private static final int NAV_ITEM_GAP = 6;
     private static final int ROW_HEIGHT = 34;
@@ -68,33 +67,33 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private static final int SEARCH_HEIGHT = 30;
 
     // ---- 动画时长（150ms-300ms，easeOutCubic）----
-    private static final long ANIM_FAST = 160_000_000L;
-    private static final long ANIM_NORMAL = 220_000_000L;
+    private static final long ANIM_FAST = Dx12GlassUi.ANIM_FAST;
+    private static final long ANIM_NORMAL = Dx12GlassUi.ANIM_NORMAL;
 
-    // ---- 玻璃配色：半透明深色遮罩 + 极低透明度层次 ----
-    private static final int TEXT = 0xFFFFFFFF;
-    private static final int TEXT_DIM = 0xFF9AA4AF;
-    private static final int TEXT_MUTED = 0xFF6C757E;
-    private static final int ACCENT = 0xFF7CD4FD;
-    private static final int ROW_BG = 0x10FFFFFF;
-    private static final int ROW_BG_HOVER = 0x1FFFFFFF;
-    private static final int PANEL_TOP = 0x5E10161D;
-    private static final int PANEL_BOTTOM = 0x8C090C11;
-    private static final int NAV_TOP = 0x6611171F;
-    private static final int NAV_BOTTOM = 0x990A0D12;
-    private static final int SHADOW = 0x33000000;
-    private static final int FIELD_BG = 0x26FFFFFF;
-    private static final int FIELD_BG_FOCUS = 0x38FFFFFF;
+    // ---- 玻璃配色：由 Dx12GlassUi 按当前深色 / 浅色主题实时提供 ----
+    private int TEXT;
+    private int TEXT_DIM;
+    private int TEXT_MUTED;
+    private int ACCENT;
+    private int ROW_BG;
+    private int ROW_BG_HOVER;
+    private int PANEL_TOP;
+    private int PANEL_BOTTOM;
+    private int NAV_TOP;
+    private int NAV_BOTTOM;
+    private int SHADOW;
+    private int FIELD_BG;
+    private int FIELD_BG_FOCUS;
 
     private final List<Row> allRows = new ArrayList<>();
     /** Tab 切换时内容区的滑动位移动画（0→1，easeOutCubic）。 */
-    private final Anim tabAnim = new Anim();
+    private final Dx12GlassUi.Anim tabAnim = new Dx12GlassUi.Anim();
     /** 左侧导航每个分组的悬停 / 选中缓动。 */
-    private final Map<Category, Anim> navAnims = new HashMap<>();
+    private final Map<Category, Dx12GlassUi.Anim> navAnims = new HashMap<>();
     /** 底部按钮与光影页按钮的悬停缓动。 */
-    private final Anim applyAnim = new Anim();
-    private final Anim doneAnim = new Anim();
-    private final Anim shaderAnim = new Anim();
+    private final Dx12GlassUi.Anim applyAnim = new Dx12GlassUi.Anim();
+    private final Dx12GlassUi.Anim doneAnim = new Dx12GlassUi.Anim();
+    private final Dx12GlassUi.Anim shaderAnim = new Dx12GlassUi.Anim();
 
     private Category category = Category.DISPLAY;
     private OptionInstance<Integer> fullscreenResolution;
@@ -146,6 +145,9 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     private int closeX;
     private int closeY;
+    /** 右上角主题切换 / 强调色按钮（与关闭按钮同一行）。 */
+    private int themeX;
+    private int accentX;
 
     private int shaderButtonX;
     private int shaderButtonY;
@@ -601,6 +603,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float a) {
+        this.refreshPalette();
         this.layout();
 
         // 两块玻璃面板：柔和投影 + 半透明渐变遮罩（不再是纯色）。
@@ -616,24 +619,32 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     }
 
     private void layout() {
-        this.navW = Mth.clamp(this.width / 6, 140, 200);
-        this.navX = MARGIN;
-        this.navY = MARGIN;
-        this.navH = Math.max(60, this.height - 2 * MARGIN);
+        // 固定设计尺寸 1787x895：屏幕更小时才收缩，并整体居中，不再贴边铺满。
+        int panelW = Math.min(Dx12GlassUi.DESIGN_WIDTH, Math.max(2, this.width - 2 * MARGIN));
+        int panelH = Math.min(Dx12GlassUi.DESIGN_HEIGHT, Math.max(2, this.height - 2 * MARGIN));
+        int panelX = (this.width - panelW) / 2;
+        int panelY = (this.height - panelH) / 2;
+
+        this.navW = Mth.clamp(panelW / 6, 140, 200);
+        this.navX = panelX;
+        this.navY = panelY;
+        this.navH = panelH;
 
         this.searchX = this.navX + PANEL_PADDING;
         this.searchW = Math.max(60, this.navW - 2 * PANEL_PADDING);
         this.searchH = SEARCH_HEIGHT;
-        this.searchY = this.navY + PANEL_PADDING + BRAND_HEIGHT;
+        this.searchY = this.navY + PANEL_PADDING;
 
         this.contentX = this.navX + this.navW + PANEL_GAP;
-        this.contentY = MARGIN;
-        this.contentW = Math.max(160, this.width - this.contentX - MARGIN);
-        this.contentH = Math.max(80, this.height - 2 * MARGIN);
+        this.contentY = panelY;
+        this.contentW = Math.max(160, panelW - this.navW - PANEL_GAP);
+        this.contentH = panelH;
         this.listBottom = this.contentY + this.contentH - PANEL_PADDING - BUTTON_HEIGHT - 14;
 
         this.closeX = this.contentX + this.contentW - PANEL_PADDING - CLOSE_SIZE;
         this.closeY = this.contentY + PANEL_PADDING - 4;
+        this.accentX = this.closeX - CLOSE_SIZE - 8;
+        this.themeX = this.accentX - CLOSE_SIZE - 8;
 
         this.applyH = BUTTON_HEIGHT;
         this.doneH = BUTTON_HEIGHT;
@@ -663,6 +674,23 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         this.scroll = Mth.clamp(this.scroll, 0, this.maxScroll);
     }
 
+    /** 每帧把 Dx12GlassUi 的当前主题配色同步到本界面（支持运行时切换主题与强调色）。 */
+    private void refreshPalette() {
+        this.TEXT = Dx12GlassUi.text();
+        this.TEXT_DIM = Dx12GlassUi.textDim();
+        this.TEXT_MUTED = Dx12GlassUi.textMuted();
+        this.ACCENT = Dx12GlassUi.accent();
+        this.ROW_BG = Dx12GlassUi.rowBg();
+        this.ROW_BG_HOVER = Dx12GlassUi.rowBgHover();
+        this.PANEL_TOP = Dx12GlassUi.panelTop();
+        this.PANEL_BOTTOM = Dx12GlassUi.panelBottom();
+        this.NAV_TOP = Dx12GlassUi.navTop();
+        this.NAV_BOTTOM = Dx12GlassUi.navBottom();
+        this.SHADOW = Dx12GlassUi.shadow();
+        this.FIELD_BG = Dx12GlassUi.fieldBg();
+        this.FIELD_BG_FOCUS = Dx12GlassUi.fieldBgFocus();
+    }
+
     private void drawTopBar(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
         // 搜索框：胶囊圆角 + 聚焦光晕（无硬边框）。
         int radius = this.searchH / 2;
@@ -689,16 +717,19 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
                 this.searchY + this.searchH - 8, TEXT);
         }
 
-        // 右上角：后端名称 + 圆角关闭按钮。
-        Component backend = Component.literal("DirectX 12");
-        int backendW = this.font.width(backend);
-        int backendY = this.closeY + (CLOSE_SIZE - this.font.lineHeight) / 2;
-        graphics.text(this.font, backend, this.closeX - 12 - backendW, backendY, ACCENT);
+        // 右上角：主题切换 + 强调色 + 圆角关闭按钮。
+        boolean themeHovered = this.isInside(mouseX, mouseY, this.themeX, this.closeY,
+            CLOSE_SIZE, CLOSE_SIZE);
+        Dx12GlassUi.drawThemeButton(graphics, this.themeX, this.closeY, CLOSE_SIZE, themeHovered);
+        boolean accentHovered = this.isInside(mouseX, mouseY, this.accentX, this.closeY,
+            CLOSE_SIZE, CLOSE_SIZE);
+        Dx12GlassUi.drawAccentButton(graphics, this.accentX, this.closeY, CLOSE_SIZE,
+            accentHovered);
 
         boolean closeHovered = this.isInside(mouseX, mouseY, this.closeX, this.closeY,
             CLOSE_SIZE, CLOSE_SIZE);
         roundedRect(graphics, this.closeX, this.closeY, CLOSE_SIZE, CLOSE_SIZE,
-            CLOSE_SIZE / 2, alphaMul(0xFFFFFFFF, closeHovered ? 0.16f : 0.06f));
+            CLOSE_SIZE / 2, Dx12GlassUi.onSurface(closeHovered ? 0.16f : 0.06f));
         int color = closeHovered ? TEXT : TEXT_DIM;
         int cx = this.closeX + CLOSE_SIZE / 2;
         int cy = this.closeY + CLOSE_SIZE / 2;
@@ -709,15 +740,6 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     }
 
     private void drawNav(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
-        int x = this.navX + PANEL_PADDING;
-        int y = this.navY + PANEL_PADDING;
-
-        // 品牌行：圆角图标 + 名称（无硬分割线，靠留白分层）。
-        roundedRect(graphics, x, y + 2, 24, 24, 8, alphaMul(ACCENT, 0.26f));
-        roundedRect(graphics, x + 7, y + 9, 10, 10, 3, ACCENT);
-        graphics.text(this.font, "DirectXmod", x + 34, y + 3, TEXT);
-        graphics.text(this.font, "26.2", x + 34, y + 14, TEXT_DIM);
-
         boolean chinese = this.isChinese();
         int itemX = this.navX + 10;
         int itemW = this.navW - 20;
@@ -726,11 +748,12 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
             boolean selected = this.search.isEmpty() && cat == this.category;
             boolean hovered = this.isInside(mouseX, mouseY, itemX, itemY,
                 itemW, NAV_ITEM_HEIGHT);
-            Anim anim = this.navAnims.computeIfAbsent(cat, key -> new Anim());
+            Dx12GlassUi.Anim anim = this.navAnims.computeIfAbsent(cat,
+                key -> new Dx12GlassUi.Anim());
             float hover = anim.target(hovered && !selected ? 1f : 0f, ANIM_FAST);
             int bg = selected
                 ? alphaMul(ACCENT, 0.16f + 0.06f * hover)
-                : alphaMul(0xFFFFFFFF, 0.045f + 0.05f * hover);
+                : Dx12GlassUi.onSurface(0.045f + 0.05f * hover);
             // 胶囊卡片：16px 圆角，选中态用极低透明度底色差而非硬竖条。
             roundedRect(graphics, itemX, itemY, itemW, NAV_ITEM_HEIGHT, 16, bg);
             int textColor = selected ? ACCENT : lerpColor(TEXT_DIM, TEXT, hover);
@@ -840,10 +863,12 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         int barW = 6;
         int barX = this.contentX + this.contentW - barW - 6;
         int barHeight = Math.max(10, this.listBottom - barTop);
-        roundedRect(graphics, barX, barTop, barW, barHeight, barW / 2, 0x1FFFFFFF);
+        roundedRect(graphics, barX, barTop, barW, barHeight, barW / 2,
+            Dx12GlassUi.onSurface(0.12f));
         int thumbHeight = Math.max(24, barHeight * barHeight / (barHeight + this.maxScroll));
         int thumbY = barTop + (barHeight - thumbHeight) * this.scroll / this.maxScroll;
-        roundedRect(graphics, barX, thumbY, barW, thumbHeight, barW / 2, 0x99FFFFFF);
+        roundedRect(graphics, barX, thumbY, barW, thumbHeight, barW / 2,
+            Dx12GlassUi.onSurface(0.6f));
     }
 
     // ------------------------------------------------------------------
@@ -859,120 +884,20 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     private static void roundedRect(GuiGraphicsExtractor graphics, int x, int y, int w, int h,
                                     int radius, int color) {
-        roundedGradient(graphics, x, y, w, h, radius, color, color);
+        Dx12GlassUi.roundedRect(graphics, x, y, w, h, radius, color);
     }
 
-    /**
-     * 行扫描绘制抗锯齿大圆角矩形（可选纵向渐变）。
-     * 每行按圆弧内缩，边缘不足 1px 的列用低 alpha 叠画羽化，避免像素锯齿。
-     */
     private static void roundedGradient(GuiGraphicsExtractor graphics, int x, int y, int w,
                                         int h, int radius, int topColor, int bottomColor) {
-        if (w <= 0 || h <= 0) {
-            return;
-        }
-        int r = Math.min(radius, Math.min(w / 2, h / 2));
-        float invH = h > 1 ? 1f / (h - 1) : 0f;
-        for (int row = 0; row < h; row++) {
-            int color = topColor == bottomColor
-                ? topColor
-                : lerpColor(topColor, bottomColor, row * invH);
-            float inset = 0f;
-            if (row < r) {
-                float dy = r - (row + 0.5f);
-                inset = r - (float) Math.sqrt(Math.max(0f, (float) r * r - dy * dy));
-            } else if (row >= h - r) {
-                float dy = (row + 0.5f) - (h - r);
-                inset = r - (float) Math.sqrt(Math.max(0f, (float) r * r - dy * dy));
-            }
-            int ix = (int) Math.floor(inset);
-            float frac = inset - ix;
-            int left = x + ix;
-            int right = x + w - ix;
-            if (right <= left) {
-                continue;
-            }
-            if (frac > 0.02f) {
-                float coverage = 1f - frac;
-                graphics.fill(left, y + row, left + 1, y + row + 1, alphaMul(color, coverage));
-                graphics.fill(right - 1, y + row, right, y + row + 1, alphaMul(color, coverage));
-                left += 1;
-                right -= 1;
-            }
-            if (right > left) {
-                graphics.fill(left, y + row, right, y + row + 1, color);
-            }
-        }
+        Dx12GlassUi.roundedGradient(graphics, x, y, w, h, radius, topColor, bottomColor);
     }
 
     private static int alphaMul(int color, float factor) {
-        int a = (int) (((color >>> 24) & 0xFF) * Mth.clamp(factor, 0f, 1f));
-        return (a << 24) | (color & 0xFFFFFF);
+        return Dx12GlassUi.alphaMul(color, factor);
     }
 
     private static int lerpColor(int from, int to, float t) {
-        float f = Mth.clamp(t, 0f, 1f);
-        int a = (int) (((from >>> 24) & 0xFF) + (((to >>> 24) & 0xFF) - ((from >>> 24) & 0xFF)) * f);
-        int r = (int) (((from >> 16) & 0xFF) + (((to >> 16) & 0xFF) - ((from >> 16) & 0xFF)) * f);
-        int g = (int) (((from >> 8) & 0xFF) + (((to >> 8) & 0xFF) - ((from >> 8) & 0xFF)) * f);
-        int b = (int) ((from & 0xFF) + ((to & 0xFF) - (from & 0xFF)) * f);
-        return (a << 24) | (r << 16) | (g << 8) | b;
-    }
-
-    private static float easeOutCubic(float t) {
-        float f = 1f - Mth.clamp(t, 0f, 1f);
-        return 1f - f * f * f;
-    }
-
-    /** 150-300ms 缓动动画值（easeOutCubic），用于 Tab / 悬停 / 滑块等交互。 */
-    private static final class Anim {
-        private float value;
-        private float target;
-        private float from;
-        private long startNanos;
-        private long durationNanos;
-        private boolean initialized;
-
-        /** 设定目标并返回当前缓动值；目标不变时不会重置计时。 */
-        float target(float newTarget, long duration) {
-            this.durationNanos = Math.max(1L, duration);
-            if (!this.initialized) {
-                this.value = newTarget;
-                this.from = newTarget;
-                this.target = newTarget;
-                this.initialized = true;
-                return this.value;
-            }
-            if (Math.abs(newTarget - this.target) > 1e-4f) {
-                this.from = this.value;
-                this.target = newTarget;
-                this.startNanos = System.nanoTime();
-            }
-            return this.value();
-        }
-
-        /** 立刻把当前值设为 target（用于从 0 开始的入场动画）。 */
-        void snap(float value) {
-            this.value = value;
-            this.from = value;
-            this.target = value;
-            this.startNanos = System.nanoTime();
-            this.initialized = true;
-        }
-
-        float value() {
-            if (!this.initialized) {
-                return 0f;
-            }
-            long elapsed = System.nanoTime() - this.startNanos;
-            if (elapsed >= this.durationNanos || this.from == this.target) {
-                this.value = this.target;
-                return this.value;
-            }
-            float t = (float) elapsed / this.durationNanos;
-            this.value = this.from + (this.target - this.from) * easeOutCubic(t);
-            return this.value;
-        }
+        return Dx12GlassUi.lerpColor(from, to, t);
     }
 
     // ------------------------------------------------------------------
@@ -1260,8 +1185,8 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
                 int chipX = controlRight - chipW;
                 int chipY = y + (ROW_HEIGHT - chipH) / 2;
                 int chipBg = enabled
-                    ? alphaMul(0xFFFFFFFF, 0.07f + 0.06f * hover)
-                    : alphaMul(0xFFFFFFFF, 0.04f);
+                    ? Dx12GlassUi.onSurface(0.07f + 0.06f * hover)
+                    : Dx12GlassUi.onSurface(0.04f);
                 roundedRect(graphics, chipX, chipY, chipW, chipH, chipH / 2, chipBg);
                 graphics.text(this.font, value, chipX + padX, textY,
                     enabled ? TEXT : TEXT_MUTED);
@@ -1283,7 +1208,9 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         int trackY = rowY + (ROW_HEIGHT - SLIDER_TRACK_HEIGHT) / 2;
         float frac = Mth.clamp((float) row.sliderFraction(), 0f, 1f);
 
-        int trackColor = enabled ? lerpColor(0x33FFFFFF, 0x5CFFFFFF, hover) : 0x22FFFFFF;
+        int trackColor = enabled
+            ? lerpColor(Dx12GlassUi.onSurface(0.2f), Dx12GlassUi.onSurface(0.36f), hover)
+            : Dx12GlassUi.onSurface(0.13f);
         roundedRect(graphics, sliderX, trackY, SLIDER_WIDTH, SLIDER_TRACK_HEIGHT,
             SLIDER_TRACK_HEIGHT / 2, trackColor);
 
@@ -1315,8 +1242,8 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         int x = controlRight - SWITCH_WIDTH;
         int y = rowY + (ROW_HEIGHT - SWITCH_HEIGHT) / 2;
         int trackColor = enabled
-            ? lerpColor(0x33FFFFFF, ACCENT, t)
-            : alphaMul(0xFFFFFFFF, 0.08f);
+            ? lerpColor(Dx12GlassUi.onSurface(0.2f), ACCENT, t)
+            : Dx12GlassUi.onSurface(0.08f);
         roundedRect(graphics, x, y, SWITCH_WIDTH, SWITCH_HEIGHT, SWITCH_HEIGHT / 2, trackColor);
 
         int knob = SWITCH_HEIGHT - 6;
@@ -1335,11 +1262,11 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
             this.isInside(mouseX, mouseY, this.doneX, this.doneY, this.doneW, this.doneH));
     }
 
-    private void drawButton(GuiGraphicsExtractor graphics, Anim anim, String label, int x,
-                            int y, int w, int h, boolean hovered) {
+    private void drawButton(GuiGraphicsExtractor graphics, Dx12GlassUi.Anim anim, String label,
+                            int x, int y, int w, int h, boolean hovered) {
         float hover = anim.target(hovered ? 1f : 0f, ANIM_FAST);
         int radius = Math.min(PANEL_RADIUS, h / 2);
-        int bg = lerpColor(alphaMul(0xFFFFFFFF, 0.10f + 0.05f * hover), ACCENT, hover);
+        int bg = lerpColor(Dx12GlassUi.onSurface(0.10f + 0.05f * hover), ACCENT, hover);
         roundedRect(graphics, x, y, w, h, radius, bg);
         int textColor = lerpColor(TEXT, 0xFF0A0F14, hover);
         graphics.centeredText(this.font, label, x + w / 2,
@@ -1363,6 +1290,16 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         }
         this.searchFocused = false;
 
+        if (this.isInside(mx, my, this.themeX, this.closeY, CLOSE_SIZE, CLOSE_SIZE)) {
+            Dx12GlassUi.toggleTheme();
+            this.playClick();
+            return true;
+        }
+        if (this.isInside(mx, my, this.accentX, this.closeY, CLOSE_SIZE, CLOSE_SIZE)) {
+            Dx12GlassUi.cycleAccent();
+            this.playClick();
+            return true;
+        }
         if (this.isInside(mx, my, this.closeX, this.closeY, CLOSE_SIZE, CLOSE_SIZE)) {
             this.onClose();
             return true;
@@ -1548,9 +1485,9 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         private AbstractWidget probe;
         private Object probeValue;
         /** 悬停缓动（行底色）。 */
-        private final Anim hoverAnim = new Anim();
+        private final Dx12GlassUi.Anim hoverAnim = new Dx12GlassUi.Anim();
         /** 开关 knob 的位置缓动。 */
-        private final Anim switchAnim = new Anim();
+        private final Dx12GlassUi.Anim switchAnim = new Dx12GlassUi.Anim();
 
         private Row(OptionInstance<?> option, Category category) {
             this.option = option;
