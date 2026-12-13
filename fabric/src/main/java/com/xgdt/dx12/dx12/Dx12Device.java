@@ -849,7 +849,9 @@ public class Dx12Device implements GpuDeviceBackend {
             new DeviceLimits(16, 256, 16384, Long.MAX_VALUE, 4096, 4096, 65536),
             new DeviceFeatures(true, true, false, false, true, true, true, true),
             Set.of(),
-            new HintsAndWorkarounds(false, false, false, false),
+            // 26.3 的多 draw 间接地形路径需要 instance buffer（chunkSectionInfos），
+            // D3D12 侧目前不能正确复用；改用逐 chunk 的 DrawSeparate 路径。
+            new HintsAndWorkarounds(true, false, false, false),
             DeviceType.DISCRETE  // heuristic; refine via DXGI adapter info
         );
     }
