@@ -40,6 +40,8 @@ public class Dx12Config {
     private static final String KEY_PROF = "prof";
     /** 体素 LOD 深度遮挡剔除（HZB）开关。 */
     private static final String KEY_HZB = "hzb";
+    /** 近圈 1 方块精度的半径（方块，384..1024）。 */
+    private static final String KEY_LOD_NEAR = "lod_near_detail";
 
     /** LOD 距离滑块的下限（区块）。 */
     public static final int LOD_DISTANCE_MIN = 32;
@@ -93,6 +95,11 @@ public class Dx12Config {
     private int prof = 0;
     /** 体素 LOD 的 GPU 深度遮挡剔除（HZB）：1 = 开启（默认），0 = 关闭回退纯视锥剔除。 */
     private int hzb = 1;
+    /**
+     * 近圈 1 方块精度的半径（方块）。越大，远处越细腻、面数越多；
+     * 几何移进显存后余量很足，默认从 640 提到 768（接近 Voxy 的 770m）。
+     */
+    private int lodNearDetail = 768;
 
     private Dx12Config() {
         configPath = Path.of(System.getProperty("user.dir"), FILE_NAME);
@@ -259,6 +266,15 @@ public class Dx12Config {
         save();
     }
 
+    /** 近圈 1 方块精度的半径（方块）。 */
+    public int getLodNearDetail() { return lodNearDetail; }
+
+    public void setLodNearDetail(int radius) {
+        this.lodNearDetail = Math.max(384, Math.min(1024, radius));
+        props.setProperty(KEY_LOD_NEAR, String.valueOf(this.lodNearDetail));
+        save();
+    }
+
     /** 体素 LOD 的 GPU 深度遮挡剔除（HZB）开关。 */
     public int getHzb() { return hzb; }
 
@@ -370,6 +386,8 @@ public class Dx12Config {
                 lodCache = parseInt(props.getProperty(KEY_LOD_CACHE, "1"), 1) == 1 ? 1 : 0;
                 prof = parseInt(props.getProperty(KEY_PROF, "0"), 0) == 1 ? 1 : 0;
                 hzb = parseInt(props.getProperty(KEY_HZB, "1"), 1) == 1 ? 1 : 0;
+                lodNearDetail = Math.max(384, Math.min(1024,
+                    parseInt(props.getProperty(KEY_LOD_NEAR, "768"), 768)));
                 com.xgdt.dx12.dx12.Dx12RenderProf.ENABLED =
                     com.xgdt.dx12.dx12.Dx12Native.PROF || prof == 1;
                 LOGGER.info("[dx12-wm] Config loaded: aa_mode={} render_scale={} upscale_mode={} frame_gen={} ngx={} dlss_sr={} dlss_quality={} dlss_fg={} xess_sr={} xess_quality={} lod={} lod_distance={} lod_quality={} lod_cache={} hzb={}",
@@ -377,6 +395,7 @@ public class Dx12Config {
                     ngxAppId.isEmpty() && ngxProjectId.isEmpty() ? "builtin" : "configured",
                     dlssSr, dlssQuality, dlssFg, xessSr, xessQuality,
                     lodEnabled, lodDistance, lodQuality, lodCache, hzb);
+                LOGGER.info("[dx12-wm] LOD 近圈精度半径={} 方块", lodNearDetail);
             } else {
                 LOGGER.info("[dx12-wm] No config file found, using defaults");
                 props.setProperty(KEY_AA_MODE, String.valueOf(aaMode));
