@@ -588,9 +588,9 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     // ------------------------------------------------------------------
 
     @Override
-    public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float a) {
+    public void extractBackground(GuiGraphicsExtractor graphics) {
         // 世界/全景背景交给父类；玻璃面板绘制在它之上的 stratum 里。
-        super.extractBackground(graphics, mouseX, mouseY, a);
+        super.extractBackground(graphics);
         // 父类在 menuBackgroundBlurriness >= 1 时已经模糊过一次（一帧只能模糊一次），
         // 因此只有在它没有模糊时才补一次，保证背景一定是高斯模糊的。
         if (this.minecraft.options.getMenuBackgroundBlurriness() < 1) {
@@ -600,7 +600,9 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float a) {
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
+        int mouseX = graphics.mouseX();
+        int mouseY = graphics.mouseY();
         this.layout();
 
         // 两块玻璃面板：柔和投影 + 半透明渐变遮罩（不再是纯色）。
@@ -616,7 +618,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     }
 
     private void layout() {
-        this.navW = Mth.clamp(this.width / 6, 140, 200);
+        this.navW = Math.clamp(this.width / 6, 140, 200);
         this.navX = MARGIN;
         this.navY = MARGIN;
         this.navH = Math.max(60, this.height - 2 * MARGIN);
@@ -660,7 +662,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
             int visible = Math.max(0, this.listBottom - this.rowsTop());
             this.maxScroll = Math.max(0, shown.size() * ROW_PITCH - ROW_GAP - visible);
         }
-        this.scroll = Mth.clamp(this.scroll, 0, this.maxScroll);
+        this.scroll = Math.clamp(this.scroll, 0, this.maxScroll);
     }
 
     private void drawTopBar(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
@@ -906,12 +908,12 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     }
 
     private static int alphaMul(int color, float factor) {
-        int a = (int) (((color >>> 24) & 0xFF) * Mth.clamp(factor, 0f, 1f));
+        int a = (int) (((color >>> 24) & 0xFF) * Math.clamp(factor, 0f, 1f));
         return (a << 24) | (color & 0xFFFFFF);
     }
 
     private static int lerpColor(int from, int to, float t) {
-        float f = Mth.clamp(t, 0f, 1f);
+        float f = Math.clamp(t, 0f, 1f);
         int a = (int) (((from >>> 24) & 0xFF) + (((to >>> 24) & 0xFF) - ((from >>> 24) & 0xFF)) * f);
         int r = (int) (((from >> 16) & 0xFF) + (((to >> 16) & 0xFF) - ((from >> 16) & 0xFF)) * f);
         int g = (int) (((from >> 8) & 0xFF) + (((to >> 8) & 0xFF) - ((from >> 8) & 0xFF)) * f);
@@ -920,7 +922,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     }
 
     private static float easeOutCubic(float t) {
-        float f = 1f - Mth.clamp(t, 0f, 1f);
+        float f = 1f - Math.clamp(t, 0f, 1f);
         return 1f - f * f * f;
     }
 
@@ -1281,7 +1283,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
         int sliderX = valueX - VALUE_GAP - SLIDER_WIDTH;
         int trackY = rowY + (ROW_HEIGHT - SLIDER_TRACK_HEIGHT) / 2;
-        float frac = Mth.clamp((float) row.sliderFraction(), 0f, 1f);
+        float frac = Math.clamp((float) row.sliderFraction(), 0f, 1f);
 
         int trackColor = enabled ? lerpColor(0x33FFFFFF, 0x5CFFFFFF, hover) : 0x22FFFFFF;
         roundedRect(graphics, sliderX, trackY, SLIDER_WIDTH, SLIDER_TRACK_HEIGHT,
@@ -1456,7 +1458,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     public boolean mouseScrolled(double x, double y, double scrollX, double scrollY) {
         if (x >= this.contentX && x < this.contentX + this.contentW
             && y >= this.contentY && y < this.contentY + this.contentH) {
-            this.scroll = Mth.clamp(this.scroll - (int) Math.signum(scrollY) * ROW_PITCH,
+            this.scroll = Math.clamp(this.scroll - (int) Math.signum(scrollY) * ROW_PITCH,
                 0, this.maxScroll);
             return true;
         }
@@ -1536,7 +1538,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private void playClick() {
         this.minecraft.getSoundManager().play(
             net.minecraft.client.resources.sounds.SimpleSoundInstance.forUI(
-                net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F));
+                net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F, 1.0F));
     }
 
     private final class Row {
@@ -1567,9 +1569,6 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
                 return Kind.BOOLEAN;
             }
             OptionInstance.ValueSet<?> values = this.option.values();
-            if (values instanceof OptionInstance.SliderableOrCyclableValueSet<?> set) {
-                return set.createCycleButton() ? Kind.CYCLE : Kind.SLIDER;
-            }
             if (values instanceof OptionInstance.CycleableValueSet<?>) {
                 return Kind.CYCLE;
             }
@@ -1672,7 +1671,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
         @SuppressWarnings({"rawtypes", "unchecked"})
         private void setValueFromMouse(double mouseX) {
-            double fraction = Mth.clamp((mouseX - this.sliderX()) / (double) SLIDER_WIDTH,
+            double fraction = Math.clamp((mouseX - this.sliderX()) / (double) SLIDER_WIDTH,
                 0.0, 1.0);
             OptionInstance.SliderableValueSet values =
                 (OptionInstance.SliderableValueSet) this.option.values();

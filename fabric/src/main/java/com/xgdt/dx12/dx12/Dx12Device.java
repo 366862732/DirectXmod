@@ -9,8 +9,9 @@ import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
-import com.mojang.blaze3d.preprocessor.GlslPreprocessor;
+import com.mojang.renderpearl.api.pipeline.SpvModule;
 import com.mojang.blaze3d.pipeline.ShaderSource;
+import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
 import com.mojang.renderpearl.api.device.DeviceFeatures;
@@ -46,6 +47,7 @@ import net.minecraft.resources.Identifier;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.sdl.SDLProperties;
 import org.lwjgl.sdl.SDLVideo;
+import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -158,7 +160,6 @@ public class Dx12Device implements GpuDeviceBackend {
         return new Dx12GpuSampler(addressModeU, addressModeV, minFilter, magFilter, maxAnisotropy, maxLod);
     }
 
-    @Override
     public GpuTexture createTexture(@Nullable Supplier<String> label, @GpuTexture.Usage int usage,
         GpuFormat format, int width, int height, int depthOrLayers, int mipLevels) {
         String name = label == null ? "" : label.get();
@@ -187,7 +188,6 @@ public class Dx12Device implements GpuDeviceBackend {
         return tex;
     }
 
-    @Override
     public GpuTextureView createTextureView(GpuTexture texture) {
         return this.createTextureView(texture, 0, texture.getMipLevels());
     }
@@ -223,7 +223,8 @@ public class Dx12Device implements GpuDeviceBackend {
     // -----------------------------------------------------------------------
 
     @Override
-    public GpuSurfaceBackend createSurface(long windowHandle) {
+    public GpuSurfaceBackend createSurface(long windowHandle,
+        java.util.function.BooleanSupplier isWindowVisible, boolean vsync) {
         int windowProperties = SDLVideo.SDL_GetWindowProperties(windowHandle);
         long hwnd = SDLProperties.SDL_GetPointerProperty(windowProperties,
             SDLVideo.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0L);
@@ -264,7 +265,6 @@ public class Dx12Device implements GpuDeviceBackend {
             ignored -> this.compilePipeline(pipeline, this.defaultShaderSource, true));
     }
 
-    @Override
     public CompiledRenderPipeline precompilePipeline(RenderPipeline pipeline,
         @Nullable ShaderSource shaderSource) {
         ShaderSource source = shaderSource == null ? this.defaultShaderSource : shaderSource;
@@ -272,7 +272,6 @@ public class Dx12Device implements GpuDeviceBackend {
             ignored -> this.compilePipeline(pipeline, source, false));
     }
 
-    @Override
     public void clearPipelineCache() {
         this.pipelineCache.values().forEach(Dx12CompiledRenderPipeline::close);
         this.pipelineCache.clear();
@@ -282,12 +281,83 @@ public class Dx12Device implements GpuDeviceBackend {
         this.shaderCache.clear();
     }
 
+    /**
+     * 26.4 正常路径：原版 PipelineBuilder 已经把 GLSL 编成 SPIR-V，并给出最终的
+     * vertex buffer / attrib / uniform 布局。这里把 SPIR-V 转成 HLSL 并创建 PSO。
+     */
+    @Override
+    public BackendRenderPipeline.Pending compilePipeline(
+        CompiledRenderPipeline.CreateInfo info) {
+        return () -> this.compileCreateInfoPipeline(info);
+    }
+
+    private Dx12CompiledRenderPipeline compileCreateInfoPipeline(
+        CompiledRenderPipeline.CreateInfo info) {
+        Dx12IntermediaryShaderModule vertexShader = Dx12IntermediaryShaderModule.INVALID;
+        Dx12IntermediaryShaderModule fragmentShader = Dx12IntermediaryShaderModule.INVALID;
+        try {
+            for (SpvModule module : info.shaders()) {
+                if (module.type() == ShaderType.VERTEX) {
+                    vertexShader = fromSpvModule(module);
+                } else if (module.type() == ShaderType.FRAGMENT) {
+                    fragmentShader = fromSpvModule(module);
+                }
+            }
+            if (vertexShader == Dx12IntermediaryShaderModule.INVALID
+                || fragmentShader == Dx12IntermediaryShaderModule.INVALID) {
+                LOGGER.error("[dx12-java] {} COMPILE FAILED: missing vertex/fragment SPIR-V", info.name());
+                return new Dx12CompiledRenderPipeline(info, 0L, vertexShader, fragmentShader, "", "");
+            }
+            List<Dx12BindGroupEntry> entries = new ArrayList<>();
+            List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms =
+                new ArrayList<>(info.uniforms());
+            uniforms.sort(java.util.Comparator.comparingInt(
+                CompiledRenderPipeline.CreateInfo.Uniform::binding));
+            for (CompiledRenderPipeline.CreateInfo.Uniform uniform : uniforms) {
+                Dx12BindGroupEntry.Type type = switch (uniform.type()) {
+                    case UNIFORM_BUFFER -> Dx12BindGroupEntry.Type.UNIFORM_BUFFER;
+                    case TEXEL_BUFFER -> Dx12BindGroupEntry.Type.TEXEL_BUFFER;
+                    default -> Dx12BindGroupEntry.Type.SAMPLED_IMAGE;
+                };
+                entries.add(new Dx12BindGroupEntry(type, uniform.name(),
+                    type == Dx12BindGroupEntry.Type.TEXEL_BUFFER ? uniform.gpuFormat() : null));
+            }
+            Dx12CompiledShader compiled = this.getOrCreateCompiler()
+                .compile(info, vertexShader, fragmentShader, entries, false);
+            ByteBuffer desc = buildNativeDesc(compiled, info, entries, false);
+            long handle = Dx12Native.dx12CreateGraphicsPipeline(desc);
+            if (handle == 0) {
+                LOGGER.error("[dx12-java] {} COMPILE FAILED (native): dx12CreateGraphicsPipeline returned 0",
+                    info.name());
+                return new Dx12CompiledRenderPipeline(info, 0L, vertexShader, fragmentShader, "", "");
+            }
+            LOGGER.info("[dx12-java] {} COMPILE OK (handle={})", info.name(), handle);
+            return new Dx12CompiledRenderPipeline(info, handle, vertexShader, fragmentShader,
+                compiled.vertexHlsl(), compiled.fragmentHlsl());
+        } catch (ShaderCompileException e) {
+            LOGGER.error("[dx12-java] {} COMPILE FAILED (compile): {}", info.name(), e.getMessage());
+            return new Dx12CompiledRenderPipeline(info, 0L, vertexShader, fragmentShader, "", "");
+        }
+    }
+
+    private static Dx12IntermediaryShaderModule fromSpvModule(SpvModule module)
+        throws ShaderCompileException {
+        ByteBuffer spv = module.spv().duplicate();
+        ByteBuffer copy = MemoryUtil.memCalloc(spv.remaining());
+        MemoryUtil.memCopy(spv, copy);
+        return Dx12IntermediaryShaderModule.createFromSpirv(module.name(), copy);
+    }
+
+    @Override
+    public long getTimestampCalibrationOffset() {
+        return 0L;
+    }
+
     @Override
     public GpuQueryPool createTimestampQueryPool(int size) {
         return new Dx12GpuQueryPool(size);
     }
 
-    @Override
     public long getTimestampNow() {
         // The native call needs a command context; keep one lazily for timestamps.
         if (this.timestampCtx == 0) {
@@ -394,18 +464,25 @@ public class Dx12Device implements GpuDeviceBackend {
     private Dx12CompiledRenderPipeline compilePipeline(RenderPipeline pipeline,
         @Nullable ShaderSource shaderSource, boolean flipY) {
         String pipeName = pipeline.getLocation().toString();
+        Identifier vertexId = pipeline.getShaders().get(ShaderType.VERTEX);
+        Identifier fragmentId = pipeline.getShaders().get(ShaderType.FRAGMENT);
+        if (vertexId == null || fragmentId == null) {
+            LOGGER.error("[dx12-java] {} COMPILE FAILED: pipeline has no vertex/fragment shader", pipeName);
+            return new Dx12CompiledRenderPipeline(pipeline, 0L,
+                Dx12IntermediaryShaderModule.INVALID, Dx12IntermediaryShaderModule.INVALID, "", "");
+        }
         Dx12IntermediaryShaderModule vertexShader = this.getOrCompileShader(
-            pipeline.getVertexShader(), ShaderType.VERTEX, pipeline.getShaderDefines(), shaderSource);
+            vertexId, ShaderType.VERTEX, pipeline.getShaderDefines(), shaderSource);
         Dx12IntermediaryShaderModule fragmentShader = this.getOrCompileShader(
-            pipeline.getFragmentShader(), ShaderType.FRAGMENT, pipeline.getShaderDefines(), shaderSource);
+            fragmentId, ShaderType.FRAGMENT, pipeline.getShaderDefines(), shaderSource);
         if (vertexShader == Dx12IntermediaryShaderModule.INVALID) {
             LOGGER.error("[dx12-java] {} COMPILE FAILED (vertex): shader {} invalid",
-                pipeName, pipeline.getVertexShader());
+                pipeName, vertexId);
             return new Dx12CompiledRenderPipeline(pipeline, 0L, vertexShader, fragmentShader, "", "");
         }
         if (fragmentShader == Dx12IntermediaryShaderModule.INVALID) {
             LOGGER.error("[dx12-java] {} COMPILE FAILED (fragment): shader {} invalid",
-                pipeName, pipeline.getFragmentShader());
+                pipeName, fragmentId);
             return new Dx12CompiledRenderPipeline(pipeline, 0L, vertexShader, fragmentShader, "", "");
         }
         try {
@@ -439,7 +516,7 @@ public class Dx12Device implements GpuDeviceBackend {
             LOGGER.error("Couldn't find source for {} shader ({})", key.type(), key.id());
             return Dx12IntermediaryShaderModule.INVALID;
         }
-        String source = shaderSource.get(key.id(), key.type());
+        String source = shaderSource.getShader(key.id(), key.type());
         if (source == null) {
             LOGGER.error("Couldn't find source for {} shader ({})", key.type(), key.id());
             return Dx12IntermediaryShaderModule.INVALID;
@@ -472,13 +549,13 @@ public class Dx12Device implements GpuDeviceBackend {
         List<String> vertexShaderInputs) {
         List<int[]> elements = new ArrayList<>();
         int attribLocation = 0;
-        VertexFormat[] bindings = pipeline.getVertexFormatBindings();
-        if (bindings == null || bindings.length == 0) {
+        List<VertexFormat> bindings = pipeline.getVertexFormatBindings();
+        if (bindings == null || bindings.isEmpty()) {
             LOGGER.warn("[dx12-java] {}: formatBindings={} inputs={}",
-                pipeline.getLocation(), bindings == null ? "null" : bindings.length, vertexShaderInputs);
+                pipeline.getLocation(), bindings == null ? "null" : bindings.size(), vertexShaderInputs);
             if (bindings != null) {
-                for (int i = 0; i < bindings.length; i++) {
-                    VertexFormat fmt = bindings[i];
+                for (int i = 0; i < bindings.size(); i++) {
+                    VertexFormat fmt = bindings.get(i);
                     if (fmt == null) continue;
                     StringBuilder sb = new StringBuilder();
                     for (VertexFormatElement e : fmt.getElements()) {
@@ -490,8 +567,11 @@ public class Dx12Device implements GpuDeviceBackend {
                 }
             }
         }
-        for (int i = 0; i < bindings.length; i++) {
-            VertexFormat format = bindings[i];
+        if (bindings == null) {
+            return elements;
+        }
+        for (int i = 0; i < bindings.size(); i++) {
+            VertexFormat format = bindings.get(i);
             if (format == null) continue;
             int stride = format.getVertexSize();
             int stepRate = format.getStepRate();
@@ -510,18 +590,79 @@ public class Dx12Device implements GpuDeviceBackend {
         return elements;
     }
 
+    /** 26.4 CreateInfo 路径：attribBindings 已经带 location / bufferSlot / format。 */
+    private static List<int[]> buildVertexInputElements(CompiledRenderPipeline.CreateInfo info) {
+        List<int[]> elements = new ArrayList<>();
+        List<CompiledRenderPipeline.CreateInfo.AttribBinding> attribBindings =
+            new ArrayList<>(info.attribBindings());
+        attribBindings.sort(java.util.Comparator.comparingInt(
+            CompiledRenderPipeline.CreateInfo.AttribBinding::location));
+        for (CompiledRenderPipeline.CreateInfo.AttribBinding binding : attribBindings) {
+            int stride = 0;
+            int stepRate = 0;
+            for (CompiledRenderPipeline.CreateInfo.VertexBuffer buffer : info.vertexBuffers()) {
+                if (buffer.bufferSlot() == binding.bufferSlot()) {
+                    stride = buffer.stride();
+                    stepRate = buffer.stepRate();
+                    break;
+                }
+            }
+            elements.add(new int[] {
+                binding.location(), binding.bufferSlot(), binding.format().ordinal(),
+                binding.offset(), stride, stepRate
+            });
+        }
+        return elements;
+    }
+
+    /** 从 RenderPassLayout 的 color attachment 取目标格式（26.4 的 ColorTargetState 已不带格式）。 */
+    private static GpuFormat createInfoColorFormat(CompiledRenderPipeline.CreateInfo info, int index) {
+        var subpass = info.subpass();
+        if (subpass != null) {
+            var formats = subpass.renderPassLayout().attachmentFormats();
+            var colors = subpass.colorAttachments();
+            if (index >= 0 && index < colors.size()) {
+                int attachment = colors.getByte(index);
+                if (attachment >= 0 && attachment < formats.size()) {
+                    return formats.get(attachment);
+                }
+            }
+        }
+        return GpuFormat.RGBA8_UNORM;
+    }
+
+    private static ByteBuffer buildNativeDesc(Dx12CompiledShader compiled,
+        RenderPipeline pipeline, boolean flipY) {
+        return buildNativeDesc(compiled, pipeline.getLocation().toString(),
+            pipeline.getColorTargetStates(), index -> GpuFormat.RGBA8_UNORM,
+            pipeline.getDepthStencilState(), pipeline.isCull(), pipeline.getPrimitiveTopology(),
+            pipeline.getPolygonMode(),
+            buildVertexInputElements(pipeline, compiled.vertexShaderInputs()),
+            compiled.entries(), flipY);
+    }
+
+    private static ByteBuffer buildNativeDesc(Dx12CompiledShader compiled,
+        CompiledRenderPipeline.CreateInfo info, List<Dx12BindGroupEntry> entries, boolean flipY) {
+        return buildNativeDesc(compiled, info.name(), info.colorTargetStates(),
+            index -> createInfoColorFormat(info, index), info.depthStencilState(), info.cull(),
+            info.primitiveTopology(), info.polygonMode(),
+            buildVertexInputElements(info), entries, flipY);
+    }
+
     /**
      * 打包原生层 {@code dx12CreateGraphicsPipeline} 的 desc（little-endian）。
      * 布局见 {@link Dx12Native#dx12CreateGraphicsPipeline} Javadoc。
      */
-    private static ByteBuffer buildNativeDesc(Dx12CompiledShader compiled,
-        RenderPipeline pipeline, boolean flipY) {
+    private static ByteBuffer buildNativeDesc(Dx12CompiledShader compiled, String loc,
+        List<ColorTargetState> colorTargets, java.util.function.IntFunction<GpuFormat> colorFormat,
+        @Nullable DepthStencilState depthState, boolean pipelineCull,
+        com.mojang.renderpearl.api.pipeline.PrimitiveTopology topology,
+        com.mojang.renderpearl.api.pipeline.PolygonMode polygonMode,
+        List<int[]> inputElements, List<Dx12BindGroupEntry> entries, boolean flipY) {
         byte[] vsBytes = compiled.vertexHlsl().getBytes(java.nio.charset.StandardCharsets.UTF_8);
         byte[] psBytes = compiled.fragmentHlsl().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        ColorTargetState[] colorTargets = pipeline.getColorTargetStates();
-        int colorCount = colorTargets == null ? 0 : colorTargets.length;
-        boolean hasDepth = pipeline.getDepthStencilState() != null;
-        List<int[]> inputElements = buildVertexInputElements(pipeline, compiled.vertexShaderInputs());
+        int colorCount = colorTargets == null ? 0 : colorTargets.size();
+        boolean hasDepth = depthState != null;
         List<String> semanticNames = compiled.semanticNames();
         // 补齐：semanticNames 数量可能少于 inputElements（如 gui 管线 HLSL 只有 1 个输入，
         // 但顶点格式有 2 个元素）。多余的元素自动生成 TEXCOORDn 语义。
@@ -529,10 +670,9 @@ public class Dx12Device implements GpuDeviceBackend {
             semanticNames.add("TEXCOORD" + semanticNames.size());
         }
         // P21 diagnóstico: validar que semanticNames e inputElements estão alinhados após BUG-01 fix.
-        System.err.println("[dx12-java] [DIAG] " + pipeline.getLocation()
+        System.err.println("[dx12-java] [DIAG] " + loc
             + " inputElems=" + inputElements.size()
             + " sems=" + java.util.Arrays.toString(semanticNames.toArray()));
-        List<Dx12BindGroupEntry> entries = compiled.entries();
 
         // 计算 semantic names 总字节数
         int semanticCount = semanticNames.size();
@@ -557,16 +697,15 @@ public class Dx12Device implements GpuDeviceBackend {
 
         desc.putInt(colorCount);
         for (int i = 0; i < colorCount; i++) {
-            writeColorTarget(desc, colorTargets[i]);
+            writeColorTarget(desc, colorTargets.get(i), colorFormat.apply(i));
         }
 
         desc.put((byte) (hasDepth ? 1 : 0));
-        String loc = pipeline.getLocation().toString();
         if (hasDepth) {
             // P31：item_cutout 继承自 ITEM_SNIPPET 的 DepthStencilState.DEFAULT（depthTest=NEVER_PASS），
             // 在有深度缓冲的 GUI atlas pass（flipY=true）中使用时，depthFunc=NEVER 导致所有 fragment
             // 深度测试失败 → 物品全黑消失。覆盖为 GREATER_EQUAL。
-            DepthStencilState dss = pipeline.getDepthStencilState();
+            DepthStencilState dss = depthState;
             if (flipY && (loc.contains("/item_cutout") || loc.contains("/item_translucent"))
                     && dss.depthTest() == CompareOp.NEVER_PASS) {
                 dss = new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, dss.writeDepth());
@@ -580,16 +719,16 @@ public class Dx12Device implements GpuDeviceBackend {
         // flipY pass 内所有管线都注入了 Y 翻转（见 Dx12ShaderCompiler），因此必须统一关闭剔除；
         // 仅按管线名匹配会漏掉 entity_solid / entity_translucent / entity_cutout_dissolve 等，
         // 表现为玩家预览人物整体消失或内外翻转。
-        boolean cull = pipeline.isCull();
+        boolean cull = pipelineCull;
         boolean needsCullDisable = loc.contains("animate_sprite") || flipY;
         if (needsCullDisable) {
             cull = false;
             System.err.println("[dx12-java] [P31] cull=false for " + loc + " (flipY=" + flipY + ")");
             System.err.flush();
         }
-        desc.putInt(pipeline.getPrimitiveTopology().ordinal());
+        desc.putInt(topology.ordinal());
         desc.put((byte) (cull ? 1 : 0));
-        desc.putInt(pipeline.getPolygonMode().ordinal());
+        desc.putInt(polygonMode.ordinal());
 
         desc.putInt(inputElements.size());
         for (int[] element : inputElements) {
@@ -630,7 +769,8 @@ public class Dx12Device implements GpuDeviceBackend {
      * 表示该槽位未使用：format=-1（DXGI_FORMAT_UNKNOWN）、无混合、无写入。
      * 布局：format(4) + writeMask(1) + blendEnabled(1) + blend[6]。
      */
-    private static void writeColorTarget(ByteBuffer desc, @Nullable ColorTargetState state) {
+    private static void writeColorTarget(ByteBuffer desc, @Nullable ColorTargetState state,
+        GpuFormat format) {
         if (state == null) {
             desc.putInt(-1);
             desc.put((byte) 0);  // writeMask
@@ -643,7 +783,7 @@ public class Dx12Device implements GpuDeviceBackend {
             desc.put((byte) 0);  // alphaOp
             return;
         }
-        desc.putInt(state.format().ordinal());
+        desc.putInt(format.ordinal());
         desc.put((byte) state.writeMask());
         desc.put((byte) (state.blendFunction().isPresent() ? 1 : 0));
         if (state.blendFunction().isPresent()) {
@@ -709,20 +849,17 @@ public class Dx12Device implements GpuDeviceBackend {
         );
     }
 
-    /** 26.4 删除了 GlslPreprocessor；这里保留旧行为的最小实现，SPIR-V 路径接上后会被替换。 */
-    private static String injectDefines(String source,
-                                        java.util.Map<String, String> defines) {
+    /** 26.4 删除了 GlslPreprocessor；用 ShaderDefines 自带的 #define 指令。 */
+    private static String injectDefines(String source, ShaderDefines defines) {
         if (defines == null || defines.isEmpty()) {
             return source;
         }
-        StringBuilder sb = new StringBuilder();
-        for (java.util.Map.Entry<String, String> e : defines.entrySet()) {
-            sb.append("#define ").append(e.getKey()).append(' ').append(e.getValue()).append('\n');
-        }
+        String directives = defines.asSourceDirectives();
         int versionEnd = source.indexOf('\n');
         if (source.startsWith("#version") && versionEnd > 0) {
-            return source.substring(0, versionEnd + 1) + sb + source.substring(versionEnd + 1);
+            return source.substring(0, versionEnd + 1) + directives
+                + source.substring(versionEnd + 1);
         }
-        return sb + source;
+        return directives + source;
     }
 }

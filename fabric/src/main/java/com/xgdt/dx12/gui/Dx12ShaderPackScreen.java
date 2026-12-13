@@ -110,14 +110,14 @@ public class Dx12ShaderPackScreen extends Screen {
     // ------------------------------------------------------------------
 
     @Override
-    public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
-                                  float a) {
-        super.extractBackground(graphics, mouseX, mouseY, a);
+    public void extractBackground(GuiGraphicsExtractor graphics) {
+        super.extractBackground(graphics);
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
-                                   float a) {
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
+        int mouseX = graphics.mouseX();
+        int mouseY = graphics.mouseY();
         this.layout();
 
         graphics.fill(0, 0, this.width, TOP_BAR_HEIGHT, 0x90000000);
@@ -153,7 +153,7 @@ public class Dx12ShaderPackScreen extends Screen {
         int contentHeight = Math.max(40, this.height - contentTop - footerHeight);
         this.listX = 8;
         this.listY = contentTop;
-        this.listW = Mth.clamp(this.width / 4, 130, 220);
+        this.listW = Math.clamp(this.width / 4, 130, 220);
         this.listH = contentHeight;
 
         this.settingsX = this.listX + this.listW + 8;
@@ -183,13 +183,13 @@ public class Dx12ShaderPackScreen extends Screen {
 
         this.packMaxScroll = Math.max(0,
             (this.packs.size() + 1) * PACK_ROW_HEIGHT - this.listH + 8);
-        this.packScroll = Mth.clamp(this.packScroll, 0, this.packMaxScroll);
+        this.packScroll = Math.clamp(this.packScroll, 0, this.packMaxScroll);
 
         int settingsTop = this.settingsTop();
         this.settingMaxScroll = Math.max(0,
             this.settings.size() * SETTING_ROW_HEIGHT
                 - Math.max(0, this.settingsY + this.settingsH - settingsTop));
-        this.settingScroll = Mth.clamp(this.settingScroll, 0, this.settingMaxScroll);
+        this.settingScroll = Math.clamp(this.settingScroll, 0, this.settingMaxScroll);
     }
 
     /** 右侧设置列表的起点（标题 / 作者 / 描述之下）。 */
@@ -459,7 +459,12 @@ public class Dx12ShaderPackScreen extends Screen {
                 Files.createDirectories(this.manager.directory());
             } catch (Exception ignored) {
             }
-            Util.getPlatform().openPath(this.manager.directory());
+            try {
+                if (java.awt.Desktop.isDesktopSupported()) {
+                    java.awt.Desktop.getDesktop().open(this.manager.directory().toFile());
+                }
+            } catch (Exception ignored) {
+            }
             return true;
         }
 
@@ -530,13 +535,13 @@ public class Dx12ShaderPackScreen extends Screen {
     public boolean mouseScrolled(double x, double y, double scrollX, double scrollY) {
         int delta = (int) Math.signum(scrollY);
         if (this.isInside(x, y, this.listX, this.listY, this.listW, this.listH)) {
-            this.packScroll = Mth.clamp(this.packScroll - delta * PACK_ROW_HEIGHT,
+            this.packScroll = Math.clamp(this.packScroll - delta * PACK_ROW_HEIGHT,
                 0, this.packMaxScroll);
             return true;
         }
         if (this.isInside(x, y, this.settingsX, this.settingsY, this.settingsW,
             this.settingsH)) {
-            this.settingScroll = Mth.clamp(this.settingScroll - delta * SETTING_ROW_HEIGHT,
+            this.settingScroll = Math.clamp(this.settingScroll - delta * SETTING_ROW_HEIGHT,
                 0, this.settingMaxScroll);
             return true;
         }
@@ -566,7 +571,7 @@ public class Dx12ShaderPackScreen extends Screen {
         int rowRight = this.settingsX + this.settingsW - 8 - PADDING;
         int valueW = this.font.width(formatNumber(setting.numericValue()));
         int sliderX = rowRight - valueW - VALUE_GAP - SLIDER_WIDTH;
-        double fraction = Mth.clamp((mouseX - sliderX) / (double) SLIDER_WIDTH, 0.0, 1.0);
+        double fraction = Math.clamp((mouseX - sliderX) / (double) SLIDER_WIDTH, 0.0, 1.0);
         float value = (float) (setting.min() + fraction * (setting.max() - setting.min()));
         this.manager.setSetting(this.manager.activeId(), setting.name(), value);
         this.settings = this.manager.currentSettings();
@@ -576,7 +581,7 @@ public class Dx12ShaderPackScreen extends Screen {
         if (setting.max() <= setting.min()) {
             return 0.0;
         }
-        return Mth.clamp((setting.numericValue() - setting.min())
+        return Math.clamp((setting.numericValue() - setting.min())
             / (setting.max() - setting.min()), 0.0, 1.0);
     }
 
@@ -590,7 +595,7 @@ public class Dx12ShaderPackScreen extends Screen {
     private void playClick() {
         this.minecraft.getSoundManager().play(
             net.minecraft.client.resources.sounds.SimpleSoundInstance.forUI(
-                net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F));
+                net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F, 1.0F));
     }
 
     private boolean isInside(double mx, double my, int x, int y, int w, int h) {

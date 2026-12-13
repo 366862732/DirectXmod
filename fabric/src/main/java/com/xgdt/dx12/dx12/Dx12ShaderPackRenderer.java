@@ -32,6 +32,8 @@ import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.util.Mth;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import org.joml.Vector3fc;
+import org.joml.Vector4fc;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -996,9 +998,9 @@ public final class Dx12ShaderPackRenderer {
         buffer.putFloat(base + 84, sky == null ? 0.0f : sky.starBrightness);
         buffer.putFloat(base + 88, sky == null ? 1.0f : sky.rainBrightness);
         buffer.putFloat(base + 92, sky == null ? 0.0f : sky.skybox.ordinal());
-        putArgb(buffer, base + 96, sky == null ? 0 : sky.skyColor,
+        putArgb(buffer, base + 96, sky == null ? 0 : packRgb(sky.skyColor),
             sky == null ? 0.0f : sky.endFlashIntensity);
-        putArgb(buffer, base + 112, sky == null ? 0 : sky.sunriseAndSunsetColor, 1.0f);
+        putArgb(buffer, base + 112, sky == null ? 0 : packArgb(sky.sunriseAndSunsetColor), 1.0f);
 
         // Misc：视距 / 云层高度 / 月亮角 / 星空角
         buffer.putFloat(base + 128, camera == null ? 256.0f : camera.depthFar);
@@ -1081,18 +1083,18 @@ public final class Dx12ShaderPackRenderer {
         if (entity.isLiving) {
             if (entity.isDeadOrDying) {
                 float duration = Math.min(entity.deathTime, 20.0f);
-                bobStack.mulPose(Axis.ZP.rotationDegrees(40.0f - 8000.0f / (duration + 200.0f)));
+                bobStack.rotateDegrees(Axis.ZP, 40.0f - 8000.0f / (duration + 200.0f));
             }
             float hurt = entity.hurtTime;
             if (hurt >= 0.0f) {
                 hurt /= Math.max(1, entity.hurtDuration);
                 hurt = Mth.sin(hurt * hurt * hurt * hurt * (float) Math.PI);
                 float hurtDir = entity.hurtDir;
-                bobStack.mulPose(Axis.YP.rotationDegrees(-hurtDir));
+                bobStack.rotateDegrees(Axis.YP, -hurtDir);
                 float tilt = (float) ((double) (-hurt) * 14.0
                     * renderState.optionsRenderState.damageTiltStrength);
-                bobStack.mulPose(Axis.ZP.rotationDegrees(tilt));
-                bobStack.mulPose(Axis.YP.rotationDegrees(hurtDir));
+                bobStack.rotateDegrees(Axis.ZP, tilt);
+                bobStack.rotateDegrees(Axis.YP, hurtDir);
             }
         }
 
@@ -1104,9 +1106,9 @@ public final class Dx12ShaderPackRenderer {
                 Mth.sin(walk * (float) Math.PI) * bob * 0.5f,
                 -Math.abs(Mth.cos(walk * (float) Math.PI) * bob),
                 0.0f);
-            bobStack.mulPose(Axis.ZP.rotationDegrees(Mth.sin(walk * (float) Math.PI) * bob * 3.0f));
-            bobStack.mulPose(Axis.XP.rotationDegrees(
-                Math.abs(Mth.cos(walk * (float) Math.PI - 0.2f) * bob) * 5.0f));
+            bobStack.rotateDegrees(Axis.ZP, Mth.sin(walk * (float) Math.PI) * bob * 3.0f);
+            bobStack.rotateDegrees(Axis.XP,
+                Math.abs(Mth.cos(walk * (float) Math.PI - 0.2f) * bob) * 5.0f);
         }
 
         projection.mul(bobStack.last().pose());
@@ -1117,6 +1119,19 @@ public final class Dx12ShaderPackRenderer {
         for (int i = 0; i < 4; i++) {
             buffer.putFloat(offset + i * 4, values != null && i < values.length ? values[i] : 0.0f);
         }
+    }
+
+    /** 26.4 起 SkyRenderState 的颜色是 JOML 向量；打包回旧的 0xRRGGBB 形式。 */
+    private static int packRgb(Vector3fc color) {
+        int r = Math.round(Math.clamp(color.x(), 0.0f, 1.0f) * 255.0f);
+        int g = Math.round(Math.clamp(color.y(), 0.0f, 1.0f) * 255.0f);
+        int b = Math.round(Math.clamp(color.z(), 0.0f, 1.0f) * 255.0f);
+        return (r << 16) | (g << 8) | b;
+    }
+
+    private static int packArgb(Vector4fc color) {
+        int a = Math.round(Math.clamp(color.w(), 0.0f, 1.0f) * 255.0f);
+        return (a << 24) | packRgb(new Vector3f(color.x(), color.y(), color.z()));
     }
 
     /** ARGB32 -> rgb(0..1) + 自定义 alpha。 */

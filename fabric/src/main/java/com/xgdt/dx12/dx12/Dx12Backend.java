@@ -7,13 +7,14 @@ import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.device.GpuDebugOptions;
 import com.mojang.blaze3d.pipeline.ShaderSource;
+import com.mojang.blaze3d.pipeline.ShaderSource.CachedIncludeSource;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.device.BackendCreationException;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.device.GpuBackend;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.device.GpuSurface;
-import com.mojang.renderpearl.api.device.SurfaceException;
+import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
@@ -54,28 +55,35 @@ public class Dx12Backend implements GpuBackend {
     }
 
     @Override
-    public void setWindowHints() {
-        // DX12 needs no GLFW window hints (Vulkan sets NO_API; GL sets its context hints).
+    public void loadLibrary() {
+        // Dx12Native 在静态初始化时自行加载 dx12_mc.dll。
     }
 
     @Override
-
+    public void unloadLibrary() {
+        // 进程退出时由 JVM/OS 回收。
+    }
 
     @Override
-    public GpuDevice createDevice(long window, ShaderSource defaultShaderSource,
-        GpuDebugOptions debugOptions, Runnable criticalShaderLoader) throws BackendCreationException {
+    public long createWindow(String title, int width, int height, long shareContext) {
+        // 26.4 的窗口由 Minecraft 自己创建，后端只需要在 createSurface 时拿句柄。
+        return 0L;
+    }
+
+    @Override
+    public GpuDevice createDevice(String backendName, int adapterIndex,
+        GpuDebugOptions debugOptions) throws BackendCreationException {
         // P6: createDevice returns a real, live GpuDevice. The game then drives
         // the full vanilla render flow through our backend (RenderSystem
         // initRenderer, surface, per-frame render passes, present) with no
         // GL/Vulkan fallback. Self-tests run against the live device; only a
         // failure closes it and rethrows so the game can fall back.
         try {
-            Dx12Device device = new Dx12Device(defaultShaderSource);
+            Dx12Device device = new Dx12Device(null);
             try {
                 selfTestJavaResources(device);
                 selfTestCommandLayer(device);
                 selfTestPipelines(device);
-                selfTestSurface(device, window);
             } catch (Throwable t) {
                 device.close();
                 throw t;
@@ -94,7 +102,7 @@ public class Dx12Backend implements GpuBackend {
             pushDlssConfig();
             // XeSS 超分配置（与 DLSS 超分互斥，原生侧优先 DLSS）。
             pushXessConfig();
-            return new GpuDevice(device, criticalShaderLoader);
+            return new FrontendGpuDevice(device, debugOptions);
         } catch (Throwable t) {
             LOGGER.error("[dx12] D3D12 self-test failed", t);
             throw new BackendCreationException(
@@ -447,16 +455,28 @@ public class Dx12Backend implements GpuBackend {
         """;
 
     /** 自检 shader 源：createDevice 时资源包未加载，用内嵌 GLSL 顶替真实 ShaderSource。 */
-    private static final ShaderSource EMBEDDED_SHADER_SOURCE = (id, type) -> {
-        if (!id.getPath().startsWith("core/")) {
-            return null;
+    private static final ShaderSource EMBEDDED_SHADER_SOURCE = new ShaderSource() {
+        @Override
+        public String getShader(Identifier id, ShaderType type) {
+            if (!id.getPath().startsWith("core/")) {
+                return null;
+            }
+            return switch (id.getPath()) {
+                case "core/gui" -> type == ShaderType.VERTEX ? CORE_GUI_VSH : CORE_GUI_FSH;
+                case "core/position_tex_color" -> type == ShaderType.VERTEX
+                    ? CORE_POSITION_TEX_COLOR_VSH : CORE_POSITION_TEX_COLOR_FSH;
+                default -> null;
+            };
         }
-        return switch (id.getPath()) {
-            case "core/gui" -> type == ShaderType.VERTEX ? CORE_GUI_VSH : CORE_GUI_FSH;
-            case "core/position_tex_color" -> type == ShaderType.VERTEX
-                ? CORE_POSITION_TEX_COLOR_VSH : CORE_POSITION_TEX_COLOR_FSH;
-            default -> null;
-        };
+
+        @Override
+        public CachedIncludeSource getInclude(Identifier id) {
+            return CachedIncludeSource.createError("no includes in embedded self-test source");
+        }
+
+        @Override
+        public void close() {
+        }
     };
 
     /**
@@ -467,9 +487,15 @@ public class Dx12Backend implements GpuBackend {
     private static void selfTestPipelines(Dx12Device device) {
         String[] names = { "pipeline/gui", "pipeline/gui_textured" };
         for (String name : names) {
-            CompiledRenderPipeline pipeline = switch (name) {
-                case "pipeline/gui" -> device.precompilePipeline(RenderPipelines.GUI, EMBEDDED_SHADER_SOURCE);
-                default -> device.precompilePipeline(RenderPipelines.GUI_TEXTURED, EMBEDDED_SHADER_SOURCE);
+            Dx12CompiledRenderPipeline pipeline = (Dx12CompiledRenderPipeline) switch (name) {
+                case "pipeline/gui" -> device.precompilePipeline(
+                    RenderPipelines.gui(new RenderPipelines.GuiParameters(
+                        net.minecraft.client.renderer.pipeline.variant.GuiRenderPipelineVariant.DEFAULT)),
+                    EMBEDDED_SHADER_SOURCE);
+                default -> device.precompilePipeline(
+                    RenderPipelines.gui(new RenderPipelines.GuiParameters(
+                        net.minecraft.client.renderer.pipeline.variant.GuiRenderPipelineVariant.TEXTURED)),
+                    EMBEDDED_SHADER_SOURCE);
             };
             if (!pipeline.isValid()) {
                 throw new IllegalStateException("native pipeline compile failed for " + name);
@@ -478,46 +504,4 @@ public class Dx12Backend implements GpuBackend {
         LOGGER.info("[dx12] Pipeline self-test OK (GLSL->SPIR-V->HLSL->DXBC->PSO for core/gui + core/position_tex_color)");
     }
 
-    /**
-     * P5：创建 DXGI swapchain（绑定真实窗口 HWND）→ 配置 → acquire →
-     * 用纯红色清空 Backbuffer → submit → present。
-     * 首帧会向 MC 真实窗口 present 一次红色，用于验证渲染链路是否打通。
-     * 随后回退不影响游戏（游戏有自己的 surface/lifecycle）。
-     *
-     * 注意：使用 Dx12GpuSurface 而非 GpuSurface 包装类，因为 clearToRed 走
-     * 非 blit 路径（null srcTex = ClearRenderTargetView），绕过了 hasBlittedTexture
-     * 标志，GpuSurface.present() 会因此抛出 IllegalStateException。
-     */
-    private static void selfTestSurface(Dx12Device device, long window) throws SurfaceException {
-        Dx12CommandEncoderBackend encoderBackend = new Dx12CommandEncoderBackend();
-        CommandEncoder encoder = new CommandEncoder(null, device, encoderBackend);
-        Dx12GpuSurface dxSurface = null;
-        try {
-            dxSurface = (Dx12GpuSurface) device.createSurface(window);
-            GpuSurface.PresentMode mode = GpuSurface.PresentMode.getSupportedVsyncMode(
-                dxSurface.supportedPresentModes(), false);
-            dxSurface.configure(new GpuSurface.Configuration(640, 480, mode));
-            dxSurface.acquireNextTexture();
-
-            // 纯红色清空 Backbuffer（null texture = 不做 copy，只做 ClearRenderTargetView）
-            dxSurface.clearToRed(encoderBackend);
-
-            GpuFence fence = encoder.createFence();
-            encoder.submit();
-            // 必须等 GPU 完成 clear 后再销毁 swapchain，否则 backbuffer 在被使用时释放。
-            if (!fence.awaitCompletion(5000L)) {
-                throw new IllegalStateException("surface self-test submit timed out");
-            }
-            fence.close();
-            dxSurface.present();
-            System.err.println("[dx12-java] selfTestSurface: presented GREEN to real window — "
-                + "if you see green, the render pipeline is working!");
-        } finally {
-            if (dxSurface != null) {
-                dxSurface.close();
-            }
-            encoderBackend.close();
-        }
-        LOGGER.info("[dx12] Surface self-test OK (pure green clear + present via JNI on real window)");
-    }
 }

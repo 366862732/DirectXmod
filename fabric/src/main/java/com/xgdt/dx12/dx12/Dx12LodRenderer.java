@@ -1812,9 +1812,9 @@ public final class Dx12LodRenderer {
         long ctx = encoder.nativeHandle();
         Dx12Config config = Dx12Config.getInstance();
         // quality 只决定近处格宽（网格密度），远处按坐标轴分段放宽
-        int quality = Mth.clamp(config.getLodQuality(), 0, 2);
+        int quality = Math.clamp(config.getLodQuality(), 0, 2);
         int base = quality == 0 ? 16 : quality == 1 ? 8 : 4;
-        int radiusBlocks = Mth.clamp(config.getLodDistance() * 16, 256, MAX_RADIUS_BLOCKS);
+        int radiusBlocks = Math.clamp(config.getLodDistance() * 16, 256, MAX_RADIUS_BLOCKS);
         // 几何只铺到雾终点外侧一点：更远的格子被雾完全盖住，铺出去只是白占环数预算。
         int geomRadius = Math.min(radiusBlocks,
             Math.max(256, Math.round(LOD_GEOMETRY_RADIUS_BLOCKS)));
@@ -1997,7 +1997,7 @@ public final class Dx12LodRenderer {
         float zNear = 0.05f;
         // 接缝只跟原版视距绑定：体素覆盖会一圈圈长大，不能让它影响深度映射。
         float seamDistance = Math.max(vanillaInner, zNear * 4.0f);
-        float depthScale = zNear * Mth.clamp((camera.depthFar - seamDistance) / camera.depthFar,
+        float depthScale = zNear * Math.clamp((camera.depthFar - seamDistance) / camera.depthFar,
             0.2f, 1.0f);
         Matrix4f projection = new Matrix4f().setPerspective(
             fovY(camera.projectionMatrix), aspect(camera.projectionMatrix), zNear, far, true);
@@ -2538,7 +2538,7 @@ public final class Dx12LodRenderer {
         int nearSuperRadius = Math.max(1, chunkRadius >> 2);
         int cameraChunkX = cameraBlockX >> 4;
         int cameraChunkZ = cameraBlockZ >> 4;
-        int quality = Mth.clamp(Dx12Config.getInstance().getLodQuality(), 0, 2);
+        int quality = Math.clamp(Dx12Config.getInstance().getLodQuality(), 0, 2);
         // 留 200 万顶点余量给空闲区间碎片：按满 4M 面选完后，free list 里的小段
         // 往往接不上，bump 指针继续增长会再次 BufferOverflow，整帧 LOD 被跳过
         // （画面底部露天空蓝）。3.5M 面上限让常驻缓冲始终留出安全空间。
@@ -4128,7 +4128,7 @@ public final class Dx12LodRenderer {
                     }
                     // 陡坡露岩：坡度越大越接近石头色，悬崖不再是「被拉长的草地」。
                     // 用平滑过渡而不是线性斜坡，相邻格不会一灰一绿地跳变（那就是竖条纹）。
-                    float rock = Mth.clamp((slope - ROCK_SLOPE) / ROCK_SPAN, 0.0f, 1.0f);
+                    float rock = Math.clamp((slope - ROCK_SLOPE) / ROCK_SPAN, 0.0f, 1.0f);
                     rgb = mixColor(rgb, ROCK_COLOR,
                         rock * rock * (3.0f - 2.0f * rock) * ROCK_MAX);
                     // 海平面附近的低平地带带一点沙色，海岸线因此看得出来
@@ -4137,7 +4137,7 @@ public final class Dx12LodRenderer {
                     }
                     // 与 compute 的 ShadeCorner 一致：大格向自然地形色收敛，
                     // 避免彩色城市地图在远景里插值成彩虹条纹。
-                    float farBlend = Mth.clamp((cellWidth(axis, i, j) - 2.0f) / 4.0f,
+                    float farBlend = Math.clamp((cellWidth(axis, i, j) - 2.0f) / 4.0f,
                         0.0f, 1.0f);
                     int natural = 0x6E8B4A;
                     if (height > snowLine) {
@@ -4169,7 +4169,7 @@ public final class Dx12LodRenderer {
         if (rgb < 0 || LodRegionCache.isWater(rgb)) {
             return rgb;
         }
-        float blend = Mth.clamp((cellWidth(axis, i, j) - 6.0f) / 18.0f, 0.0f, 1.0f);
+        float blend = Math.clamp((cellWidth(axis, i, j) - 6.0f) / 18.0f, 0.0f, 1.0f);
         if (blend <= 0.0f) {
             return rgb;
         }
@@ -4799,14 +4799,19 @@ public final class Dx12LodRenderer {
         buffer.putFloat(offset + 92, 0.0f);
 
         SkyRenderState sky = levelState == null ? null : levelState.skyRenderState;
-        int skyColor = sky == null ? 0x8090C0 : sky.skyColor;
+        // 26.4 起 SkyRenderState.skyColor 是 JOML Vector3f（线性 0..1）。
+        float fogR = 0x80 / 255.0f;
+        float fogG = 0x90 / 255.0f;
+        float fogB = 0xC0 / 255.0f;
         // 雾色优先用原版这一帧算好的 camera.fogData.color：它已经把生物群系雾色、
         // 日出日落的橙红混色都算进去了。只取 sky.skyColor 的话，日落时天空是橙的、
         // 远景雾是蓝灰的，地平线上会出现一条硬邦邦的色带（截图里那道橙色/蓝灰分界）。
         // 找不到渲染状态时才退回天空色。
-        float fogR = ((skyColor >> 16) & 0xFF) / 255.0f;
-        float fogG = ((skyColor >> 8) & 0xFF) / 255.0f;
-        float fogB = (skyColor & 0xFF) / 255.0f;
+        if (sky != null) {
+            fogR = sky.skyColor.x();
+            fogG = sky.skyColor.y();
+            fogB = sky.skyColor.z();
+        }
         Vector4f vanillaFog = camera == null || camera.fogData == null ? null : camera.fogData.color;
         if (vanillaFog != null && vanillaFog.w() > 0.0f) {
             fogR = vanillaFog.x();
@@ -4863,10 +4868,9 @@ public final class Dx12LodRenderer {
             return Math.min(1.0f, Math.max(MIN_BRIGHTNESS, lightmap.skyFactor));
         }
         SkyRenderState sky = levelState == null ? null : levelState.skyRenderState;
-        int skyColor = sky == null ? 0x8090C0 : sky.skyColor;
-        float r = ((skyColor >> 16) & 0xFF) / 255.0f;
-        float g = ((skyColor >> 8) & 0xFF) / 255.0f;
-        float b = (skyColor & 0xFF) / 255.0f;
+        float r = sky == null ? 0x80 / 255.0f : sky.skyColor.x();
+        float g = sky == null ? 0x90 / 255.0f : sky.skyColor.y();
+        float b = sky == null ? 0xC0 / 255.0f : sky.skyColor.z();
         float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
         return Math.min(1.0f, Math.max(MIN_BRIGHTNESS, luma));
     }
@@ -5128,7 +5132,7 @@ public final class Dx12LodRenderer {
     private long ensureVoxelAtlasView(Dx12CommandEncoderBackend encoder, Minecraft minecraft) {
         try {
             TextureAtlas atlas = minecraft.getAtlasManager().getAtlasOrThrow(AtlasIds.BLOCKS);
-            GpuTexture source = atlas.getTexture();
+            GpuTexture source = atlas.getTexture().texture();
             if (source == null) {
                 return 0L;
             }

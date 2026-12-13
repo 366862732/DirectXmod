@@ -357,6 +357,20 @@ public record Dx12IntermediaryShaderModule(
         return null;
     }
 
+    /** 返回 SPIR-V 中位于给定 location 的输入变量名（26.4 CreateInfo 路径用）。 */
+    public @Nullable String inputNameAtLocation(int location) {
+        if (this.spirv == null) {
+            return null;
+        }
+        IntBuffer spvAsIntBuffer = this.spirv.asIntBuffer();
+        for (SpvVariable input : this.inputs) {
+            if (spvAsIntBuffer.get(input.locationOffset()) == location) {
+                return input.name();
+            }
+        }
+        return null;
+    }
+
     private @Nullable SpvVariable getInputVariable(String name) {
         for (SpvVariable variable : this.inputs) {
             if (variable.name().equals(name)) {

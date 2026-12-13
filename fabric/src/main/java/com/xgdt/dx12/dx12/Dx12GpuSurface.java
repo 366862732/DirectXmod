@@ -54,6 +54,11 @@ public class Dx12GpuSurface implements GpuSurfaceBackend {
     }
 
     @Override
+    public boolean isDXGI() {
+        return true;
+    }
+
+    @Override
     public void configure(GpuSurface.Configuration config) throws SurfaceException {
         // P48：reconfigure 会 ResizeBuffers，作废任何未完成的推迟 acquire。
         this.acquireDeferred = false;

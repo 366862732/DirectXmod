@@ -239,8 +239,20 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
 
     @Override
     public RenderPassBackend createRenderPass(RenderPassDescriptor descriptor) {
-        List<RenderPassDescriptor.Attachment> colorAttachments =
-            descriptor.colorAttachments();
+        // 26.4：color/depth 统一在 attachments() 列表里，通过格式区分深度附件。
+        List<RenderPassDescriptor.Attachment> attachments = descriptor.attachments();
+        List<RenderPassDescriptor.Attachment> colorAttachments = new ArrayList<>();
+        RenderPassDescriptor.Attachment depthAttachment = null;
+        for (RenderPassDescriptor.Attachment attachment : attachments) {
+            if (attachment != null && attachment.textureView() != null
+                && attachment.textureView().texture().getFormat().hasDepthAspect()) {
+                if (depthAttachment == null) {
+                    depthAttachment = attachment;
+                }
+            } else {
+                colorAttachments.add(attachment);
+            }
+        }
         int colorCount = colorAttachments.size();
         long[] colorTextures = new long[colorCount];
         int[] colorMips = new int[colorCount];
@@ -248,8 +260,8 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         float[] clearColors = new float[colorCount * 4];
         for (int i = 0; i < colorCount; ++i) {
             RenderPassDescriptor.Attachment attachment = colorAttachments.get(i);
-            if (attachment == null) {
-                colorTextures[i] = 0L;  // withUnusedColorAttachment
+            if (attachment == null || attachment.textureView() == null) {
+                colorTextures[i] = 0L;  // unused color attachment
                 continue;
             }
             GpuTextureView view = attachment.textureView();
@@ -260,8 +272,8 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             if (view instanceof Dx12GpuTextureView dx12View) {
                 colorMips[i] = dx12View.baseMip();
             }
-            if (attachment.clearValue().isPresent()) {
-                Vector4fc color = attachment.clearValue().get();
+            if (attachment.clearValue() != null) {
+                Vector4fc color = attachment.clearValue().color();
                 colorClearFlags[i] = 1;
                 clearColors[i * 4] = color.x();
                 clearColors[i * 4 + 1] = color.y();
@@ -274,16 +286,15 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         int depthMip = 0;
         byte depthClearFlag = 0;
         double depthClearValue = 0.0;
-        RenderPassDescriptor.Attachment depthAttachment = descriptor.depthAttachment();
-        if (depthAttachment != null) {
+        if (depthAttachment != null && depthAttachment.textureView() != null) {
             GpuTextureView depthView = depthAttachment.textureView();
             depthTexture = ((Dx12GpuTexture) depthView.texture()).handle();
             if (depthView instanceof Dx12GpuTextureView dx12View) {
                 depthMip = dx12View.baseMip();
             }
-            if (depthAttachment.clearValue().isPresent()) {
+            if (depthAttachment.clearValue() != null) {
                 depthClearFlag = 1;
-                depthClearValue = depthAttachment.clearValue().getAsDouble();
+                depthClearValue = depthAttachment.clearValue().depth();
             }
         }
 
@@ -296,7 +307,8 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             h = area.height();
         } else {
             // Fall back to the first attachment's size (vanilla asserts non-null).
-            if (colorCount > 0) {
+            if (colorCount > 0 && colorAttachments.get(0) != null
+                && colorAttachments.get(0).textureView() != null) {
                 GpuTextureView view = colorAttachments.get(0).textureView();
                 w = view.getWidth(0);
                 h = view.getHeight(0);
@@ -406,7 +418,6 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         Dx12Native.dx12ClearDepthTexture(this.ctx, textureHandle(depthTexture), clearDepth);
     }
 
-    @Override
     public void clearColorAndDepthTextures(GpuTexture colorTexture, Vector4fc clearColor,
         GpuTexture depthTexture, double clearDepth, int regionX, int regionY,
         int regionWidth, int regionHeight) {
@@ -427,6 +438,13 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         // P33：确保命令列表已打开
         this.ensureListOpen();
         Dx12Native.dx12ClearDepthTexture(this.ctx, textureHandle(depthTexture), clearDepth);
+    }
+
+    @Override
+    public void clearStencilTexture(GpuTexture depthTexture, byte clearStencil) {
+        // 原生层目前只暴露深度 clear；模板缓冲未在 vanilla 路径中使用。
+        this.ensureListOpen();
+        Dx12Native.dx12ClearDepthTexture(this.ctx, textureHandle(depthTexture), 0.0);
     }
 
     // -----------------------------------------------------------------------
@@ -497,12 +515,17 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
 
     @Override
     public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset,
+        int mipLevel, int x, int y, int width, int height) {
+        this.copyTextureToBuffer(source, destination, offset, null, mipLevel, x, y, width, height);
+    }
+
+    /** 兼容旧调用（DX12 自检）；26.4 接口已移除回调，截图路径改用 fence。 */
+    public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset,
         Runnable callback, int mipLevel) {
         this.copyTextureToBuffer(source, destination, offset, callback, mipLevel,
             0, 0, source.getWidth(mipLevel), source.getHeight(mipLevel));
     }
 
-    @Override
     public void copyTextureToBuffer(GpuTexture source, GpuBuffer destination, long offset,
         Runnable callback, int mipLevel, int x, int y, int width, int height) {
         // P33：确保命令列表已打开

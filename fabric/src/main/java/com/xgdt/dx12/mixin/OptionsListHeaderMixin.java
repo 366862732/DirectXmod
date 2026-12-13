@@ -25,11 +25,11 @@ public abstract class OptionsListHeaderMixin {
     private StringWidget widget;
 
     @Inject(method = "extractContent", at = @At("HEAD"), cancellable = true)
-    private void gl4dx12$layoutHeader(GuiGraphicsExtractor graphics, int mouseX, int mouseY, boolean hovered,
-                                      float a, CallbackInfo ci) {
+    private void gl4dx12$layoutHeader(GuiGraphicsExtractor graphics, boolean hovered,
+                                      CallbackInfo ci) {
         LayoutElement self = (LayoutElement) (Object) this;
         this.widget.setPosition(self.getX(), self.getY() + 2 + this.paddingTop);
-        this.widget.extractRenderState(graphics, mouseX, mouseY, a);
+        this.widget.extractRenderState(graphics);
         ci.cancel();
     }
 }
