@@ -1356,7 +1356,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
         double mx = event.x();
         double my = event.y();
-        if (event.button() != 0) {
+        if (!event.isLeftMouse()) {
             return super.mouseClicked(event, doubleClick);
         }
         if (this.isInside(mx, my, this.searchX, this.searchY, this.searchW, this.searchH)) {
@@ -1437,7 +1437,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
-        if (this.draggingRow != null && event.button() == 0) {
+        if (this.draggingRow != null && event.isLeftMouse()) {
             this.draggingRow.setValueFromMouse(event.x());
             return true;
         }
