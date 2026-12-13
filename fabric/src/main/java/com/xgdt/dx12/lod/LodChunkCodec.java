@@ -36,8 +36,9 @@ public final class LodChunkCodec {
      *      表现为一个个 16×16 的实心区块被掏空（能透过方块看到后面）。递增
      *      版本让这些旧 payload 全部失效，重新从 region/NBT 解码。
      * <p>v5：调色板带方块形状（半砖/楼梯），旧缓存没有形状表，必须重解。
+     * <p>v6：形状表加入栅栏/墙，v5 的缓存把它们编码成了整格。
      */
-    public static final int VERSION = 5;
+    public static final int VERSION = 6;
 
     /** 固定头字节数：version + reserved + minY + height + topY + paletteSize。 */
     private static final int HEADER = 12;

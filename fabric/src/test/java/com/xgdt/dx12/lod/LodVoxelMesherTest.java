@@ -234,6 +234,39 @@ class LodVoxelMesherTest {
     }
 
     @Test
+    void isolatedFenceAndWallEmitPostsOnly() {
+        // 四周没有邻居 → 只发中间立柱（栅栏 4/16 见方、墙 8/16 见方），6 个面。
+        LodVoxelMesher.Mesh fence = LodVoxelMesher.mesh(
+            new Builder().putShape(5, 64, 5, 0x606060, "minecraft:oak_fence",
+                LodVoxelMesher.SHAPE_FENCE).build(),
+            0, 0, 0, 0, 0);
+        assertEquals(6, fence.faces(), "孤立栅栏只该有立柱的 6 个面");
+
+        LodVoxelMesher.Mesh wall = LodVoxelMesher.mesh(
+            new Builder().putShape(5, 64, 5, 0x808080, "minecraft:cobblestone_wall",
+                LodVoxelMesher.SHAPE_WALL).build(),
+            0, 0, 0, 0, 0);
+        assertEquals(6, wall.faces(), "孤立的墙只该有立柱的 6 个面");
+    }
+
+    @Test
+    void connectedFenceAddsRails() {
+        // 栅栏东侧接一块石头 → 发两根横杆（每根 4 个可见面，内端面被立柱盖掉、
+        // 外端面被实心邻居挡住），加上石头自己的 6 面。
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
+            new Builder()
+                .putShape(5, 64, 5, 0x606060, "minecraft:oak_fence",
+                    LodVoxelMesher.SHAPE_FENCE)
+                .put(6, 64, 5, 0x808080, "minecraft:stone")
+                .build(),
+            0, 0, 0, 0, 0);
+        // 立柱 6 面里，朝东那面被两根横杆裁成 3 条 → 5 + 3 = 8 面；
+        // 每根横杆：内端面被立柱盖掉、外端面被实心邻居挡住 → 4 面，两根 8 面；
+        // 再加上石头自己的 6 面。合计 22。
+        assertEquals(22, mesh.faces(), "栅栏连接后应多出两根横杆的面");
+    }
+
+    @Test
     void singleBlockEmitsSixFaces() {
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
             new Builder().put(5, 64, 5, 0x808080).build(), 0, 0, 0, 0, 0);

@@ -1762,7 +1762,16 @@ public final class LodRegionCache {
      * 真实形状生成几何。
      */
     private static byte shapeForEntry(String name, CompoundTag entry) {
-        if (name == null || (!name.endsWith("_slab") && !name.endsWith("_stairs"))) {
+        if (name == null) {
+            return LodVoxelMesher.SHAPE_CUBE;
+        }
+        if (name.endsWith("_fence")) {
+            return LodVoxelMesher.SHAPE_FENCE;
+        }
+        if (name.endsWith("_wall")) {
+            return LodVoxelMesher.SHAPE_WALL;
+        }
+        if (!name.endsWith("_slab") && !name.endsWith("_stairs")) {
             return LodVoxelMesher.SHAPE_CUBE;
         }
         try {
@@ -1804,6 +1813,12 @@ public final class LodRegionCache {
                     case TOP -> LodVoxelMesher.SHAPE_SLAB_TOP;
                     default -> LodVoxelMesher.SHAPE_CUBE;
                 };
+            }
+            if (block instanceof net.minecraft.world.level.block.FenceBlock) {
+                return LodVoxelMesher.SHAPE_FENCE;
+            }
+            if (block instanceof net.minecraft.world.level.block.WallBlock) {
+                return LodVoxelMesher.SHAPE_WALL;
             }
             if (block instanceof net.minecraft.world.level.block.StairBlock) {
                 int facing = switch (state.getValue(

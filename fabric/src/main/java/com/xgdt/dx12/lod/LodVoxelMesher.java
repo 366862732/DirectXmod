@@ -94,6 +94,19 @@ public final class LodVoxelMesher {
     public static final byte SHAPE_SLAB_TOP = 2;
     /** 楼梯：{@code SHAPE_STAIRS + facing*2 + (top ? 1 : 0)}，facing 0=N 1=S 2=W 3=E。 */
     public static final byte SHAPE_STAIRS = 3;
+    /** 栅栏：中间立柱 + 按邻居连接方向伸出的两根横杆。 */
+    public static final byte SHAPE_FENCE = 11;
+    /** 墙（cobblestone_wall 一类）：中间立柱 + 按邻居连接方向伸出的矮墙臂。 */
+    public static final byte SHAPE_WALL = 12;
+    /** 形状值是否是栅栏/墙（需要按邻居算连接方向）。 */
+    public static boolean isConnectedShape(byte shape) {
+        return shape == SHAPE_FENCE || shape == SHAPE_WALL;
+    }
+    /** 连接方向位：N=1 S=2 W=4 E=8。 */
+    public static final int CONN_NORTH = 1;
+    public static final int CONN_SOUTH = 2;
+    public static final int CONN_WEST = 4;
+    public static final int CONN_EAST = 8;
 
     /** 楼梯形状值（facing 0=N 1=S 2=W 3=E）。 */
     public static byte stairsShape(int facing, boolean top) {
@@ -505,7 +518,26 @@ public final class LodVoxelMesher {
                                 (nx < 0 && cx == 0) || (nx >= cells && cx == cells - 1)
                                 || (nz < 0 && cz == 0) || (nz >= cells && cz == cells - 1))
                                 ? 1 : 0;
-                            emitShape(opaqueOut, dir, shape,
+                            int conn = 0;
+                            if (isConnectedShape(shape)) {
+                                if (solidNeighbor(grid, transparent, cx, cy, cz - 1,
+                                        gridW, cellsY)) {
+                                    conn |= CONN_NORTH;
+                                }
+                                if (solidNeighbor(grid, transparent, cx, cy, cz + 1,
+                                        gridW, cellsY)) {
+                                    conn |= CONN_SOUTH;
+                                }
+                                if (solidNeighbor(grid, transparent, cx - 1, cy, cz,
+                                        gridW, cellsY)) {
+                                    conn |= CONN_WEST;
+                                }
+                                if (solidNeighbor(grid, transparent, cx + 1, cy, cz,
+                                        gridW, cellsY)) {
+                                    conn |= CONN_EAST;
+                                }
+                            }
+                            emitShape(opaqueOut, dir, shape, conn,
                                 baseX + cx * (float) size, minY + cy * (float) size,
                                 baseZ + cz * (float) size, shapeColor, 255,
                                 shapeRect, solidNeighbor && boundaryShape == 0);
@@ -870,12 +902,40 @@ public final class LodVoxelMesher {
      * <p>目前支持半砖和楼梯。楼梯是「整层 + 背面半层」两个盒体，双盒体的接触面
      * 在发面时会被裁掉，不会出现同一平面两个三角形打架。
      */
-    private static float[][] shapeBoxes(byte shape) {
+    private static float[][] shapeBoxes(byte shape, int conn) {
         if (shape == SHAPE_SLAB_BOTTOM) {
             return new float[][]{{0f, 0f, 0f, 1f, 0.5f, 1f}};
         }
         if (shape == SHAPE_SLAB_TOP) {
             return new float[][]{{0f, 0.5f, 0f, 1f, 1f, 1f}};
+        }
+        if (shape == SHAPE_FENCE) {
+            // 立柱 4/16 见方、通高；四个方向各两根横杆（y 6/16~9/16 / 12/16~15/16）。
+            float[] post = {0.375f, 0f, 0.375f, 0.625f, 1f, 0.625f};
+            java.util.ArrayList<float[]> boxes = new java.util.ArrayList<>(9);
+            boxes.add(post);
+            addFenceRails(boxes, conn, 0.375f, 0.5625f);
+            addFenceRails(boxes, conn, 0.75f, 0.9375f);
+            return boxes.toArray(new float[0][]);
+        }
+        if (shape == SHAPE_WALL) {
+            // 立柱 8/16 见方、通高；四个方向各一条 12/16 高的矮墙臂。
+            float[] post = {0.25f, 0f, 0.25f, 0.75f, 1f, 0.75f};
+            java.util.ArrayList<float[]> boxes = new java.util.ArrayList<>(5);
+            boxes.add(post);
+            if ((conn & CONN_NORTH) != 0) {
+                boxes.add(new float[]{0.25f, 0f, 0f, 0.75f, 0.75f, 0.25f});
+            }
+            if ((conn & CONN_SOUTH) != 0) {
+                boxes.add(new float[]{0.25f, 0f, 0.75f, 0.75f, 0.75f, 1f});
+            }
+            if ((conn & CONN_WEST) != 0) {
+                boxes.add(new float[]{0f, 0f, 0.25f, 0.25f, 0.75f, 0.75f});
+            }
+            if ((conn & CONN_EAST) != 0) {
+                boxes.add(new float[]{0.75f, 0f, 0.25f, 1f, 0.75f, 0.75f});
+            }
+            return boxes.toArray(new float[0][]);
         }
         int idx = shape - SHAPE_STAIRS;
         int facing = idx >> 1;
@@ -901,10 +961,10 @@ public final class LodVoxelMesher {
      * 接触面）。{@code hideBoundary} 为真且该面落在格子边界上时整面跳过（被完整
      * 实心邻居挡住）。
      */
-    private static void emitShape(Emitter e, int dir, byte shape,
+    private static void emitShape(Emitter e, int dir, byte shape, int conn,
                                   float ox, float oy, float oz, int color, int alpha,
                                   float[] rect, boolean hideBoundary) {
-        float[][] boxes = shapeBoxes(shape);
+        float[][] boxes = shapeBoxes(shape, conn);
         for (int bi = 0; bi < boxes.length; bi++) {
             float[] b = boxes[bi];
             float plane;
@@ -956,6 +1016,23 @@ public final class LodVoxelMesher {
             for (float[] r : pieces) {
                 emitShapeRect(e, dir, ox, oy, oz, plane, r, color, alpha, rect);
             }
+        }
+    }
+
+    /** 往盒体列表里加一个高度区间上的四方向横杆（栅栏用）。 */
+    private static void addFenceRails(java.util.List<float[]> boxes, int conn,
+                                      float y0, float y1) {
+        if ((conn & CONN_NORTH) != 0) {
+            boxes.add(new float[]{0.375f, y0, 0f, 0.625f, y1, 0.375f});
+        }
+        if ((conn & CONN_SOUTH) != 0) {
+            boxes.add(new float[]{0.375f, y0, 0.625f, 0.625f, y1, 1f});
+        }
+        if ((conn & CONN_WEST) != 0) {
+            boxes.add(new float[]{0f, y0, 0.375f, 0.375f, y1, 0.625f});
+        }
+        if ((conn & CONN_EAST) != 0) {
+            boxes.add(new float[]{0.625f, y0, 0.375f, 1f, y1, 0.625f});
         }
     }
 
