@@ -511,4 +511,250 @@ public class Dx12DeviceTest {
             System.out.println("  Window destroyed");
         }
     }
+
+    // =========================================================================
+    // HZB：深度网格 + 遮挡判定（远景剔除正确性的离线验证）
+    // =========================================================================
+
+    /**
+     * HZB 深度网格：把一张已知的 R32_FLOAT「深度图」压成 128×128 最小深度网格。
+     *
+     * <p>这条链路包含 compute 纹理 SRV 绑定、深度图状态切换、屏幕坐标→网格对齐和
+     * UAV 写回。任何一环坏掉，远景遮挡剔除都会静默失效（永远不剔）或误剔（整片闪洞），
+     * 日志里却一点错都看不到，所以必须在构建期用真实 GPU 跑一遍。
+     */
+    @Test
+    @Order(16)
+    void testHzbGridBuildReadsDepthTexture() throws Exception {
+        final int TEX = 256;
+        final int GRID = 128;
+        final int FORMAT_R32F = 44;
+        final int USAGE_RW = 15; // COPY_DST | COPY_SRC | TEXTURE_BINDING | RENDER_ATTACHMENT
+        final int GRID_BYTES = GRID * GRID * 4;
+        Dx12DeviceContext device = Dx12DeviceContext.create();
+        assertNotNull(device, "Device context must be created");
+        long ctx = Dx12Native.dx12CreateCommandEncoder();
+        assertNotEquals(0L, ctx);
+        long tex = Dx12Native.dx12CreateTexture(USAGE_RW, FORMAT_R32F, TEX, TEX, 1, 1);
+        assertNotEquals(0L, tex);
+        long upload = Dx12Native.dx12CreateBuffer(2, (long) TEX * TEX * 4);
+        long grid = Dx12Native.dx12CreateBuffer(1024, GRID_BYTES);
+        long readback = Dx12Native.dx12CreateBuffer(1, GRID_BYTES);
+        long view = Dx12Native.dx12CreateTextureView(tex, 0, 1);
+        long pipeline = 0L;
+        try {
+            ByteBuffer up = Dx12Native.dx12MapBuffer(upload, 0, (long) TEX * TEX * 4, false, true);
+            assertNotNull(up, "depth upload buffer must be mappable");
+            up.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            for (int y = 0; y < TEX; y++) {
+                for (int x = 0; x < TEX; x++) {
+                    // 左上 64×64 = 天空（0），其余 0.9 = 近处表面。
+                    up.putFloat((y * TEX + x) * 4, (x < 64 && y < 64) ? 0.0f : 0.9f);
+                }
+            }
+            Dx12Native.dx12UnmapBuffer(upload);
+
+            Dx12Native.dx12BeginCommandList(ctx);
+            Dx12Native.dx12WriteToTexture(ctx, upload, 0, TEX, TEX, tex, 0, 0, 0, 0);
+            long fence = Dx12Native.dx12Submit(ctx);
+            assertTrue(Dx12Native.dx12WaitForFence(ctx, fence, 10_000_000_000L), "GPU must finish");
+
+            java.lang.reflect.Field srcField = Class.forName("com.xgdt.dx12.dx12.Dx12LodRenderer")
+                .getDeclaredField("HZB_BUILD_SHADER");
+            srcField.setAccessible(true);
+            String src = (String) srcField.get(null);
+            pipeline = Dx12Native.dx12CreateComputePipeline(
+                src.getBytes(java.nio.charset.StandardCharsets.UTF_8), 1, 1, 4);
+            assertNotEquals(0L, pipeline, "HZB build pipeline must be created");
+
+            Dx12Native.dx12BeginCommandList(ctx);
+            String err = Dx12Native.dx12DispatchCompute(ctx, pipeline,
+                new int[]{TEX, TEX, GRID, 0},
+                new long[]{0L}, new int[]{0}, new int[]{0}, new int[]{0},
+                new long[]{view},
+                new long[]{grid}, new int[]{0}, new int[]{GRID * GRID}, new int[]{4},
+                (GRID + 7) / 8, (GRID + 7) / 8, 1);
+            assertNull(err, "HZB build dispatch failed: " + err);
+            Dx12Native.dx12CopyBuffer(ctx, grid, 0, readback, 0, GRID_BYTES);
+            fence = Dx12Native.dx12Submit(ctx);
+            assertTrue(Dx12Native.dx12WaitForFence(ctx, fence, 10_000_000_000L), "GPU must finish");
+
+            ByteBuffer out = Dx12Native.dx12MapBuffer(readback, 0, GRID_BYTES, true, false);
+            assertNotNull(out, "grid readback must be mappable");
+            out.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            assertEquals(0.0f, out.getFloat(0), 1e-6, "top-left cell must be sky (0)");
+            assertEquals(0.0f, out.getFloat((10 * GRID + 10) * 4), 1e-6,
+                "cell inside the sky quadrant must stay 0");
+            assertEquals(0.0f, out.getFloat((20 * GRID + 20) * 4), 1e-6,
+                "cell inside the sky quadrant must stay 0");
+            assertEquals(0.9f, out.getFloat((32 * GRID + 40) * 4), 1e-6,
+                "first row fully below the sky quadrant must be 0.9");
+            assertEquals(0.9f, out.getFloat((100 * GRID + 100) * 4), 1e-6,
+                "cell in the geometry quadrant must be 0.9");
+            Dx12Native.dx12UnmapBuffer(readback);
+        } finally {
+            if (pipeline != 0L) {
+                Dx12Native.dx12DestroyComputePipeline(pipeline);
+            }
+            Dx12Native.dx12DestroyResource(view);
+            Dx12Native.dx12DestroyResource(readback);
+            Dx12Native.dx12DestroyResource(grid);
+            Dx12Native.dx12DestroyResource(upload);
+            Dx12Native.dx12DestroyResource(tex);
+            Dx12Native.dx12DestroyCommandEncoder(ctx);
+        }
+    }
+
+    /**
+     * 剔除着色器的遮挡判定：同一个远景超块，在「网格全是更近表面」时必须被剔除，
+     * 在表面更远（或天空）时必须保留。直接读计数缓冲，能发现「HZB 永远不剔」这类
+     * 静默失效，也能发现误剔导致的远景闪洞。
+     */
+    @Test
+    @Order(17)
+    void testVoxelCullOcclusionTest() throws Exception {
+        final int GRID = 128;
+        final int GRID_BYTES = GRID * GRID * 4;
+        final int CAP = 16;
+        Dx12DeviceContext device = Dx12DeviceContext.create();
+        assertNotNull(device, "Device context must be created");
+        long ctx = Dx12Native.dx12CreateCommandEncoder();
+        assertNotEquals(0L, ctx);
+        long entries = Dx12Native.dx12CreateBuffer(2, 48L);
+        long gridUpload = Dx12Native.dx12CreateBuffer(2, GRID_BYTES);
+        long grid = Dx12Native.dx12CreateBuffer(1024, GRID_BYTES);
+        long opaqueArgs = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
+        long glassArgs = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
+        long farOpaque = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
+        long farGlass = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
+        long counters = Dx12Native.dx12CreateBuffer(1024, 16L);
+        long readback = Dx12Native.dx12CreateBuffer(1, 16L);
+        long pipeline = 0L;
+        try {
+            // 远景超块：宽 68（含 CULL_MARGIN，和真实条目一致），相机在原点。
+            ByteBuffer e = Dx12Native.dx12MapBuffer(entries, 0, 48L, false, true);
+            assertNotNull(e, "entry buffer must be mappable");
+            e.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            e.putFloat(0, 498f);
+            e.putFloat(4, 100f);
+            e.putFloat(8, 998f);
+            e.putFloat(12, 0f);
+            e.putFloat(16, 566f);
+            e.putFloat(20, 164f);
+            e.putFloat(24, 1066f);
+            e.putFloat(28, 0f);
+            e.putInt(32, 0);  // 不透明 baseVertex
+            e.putInt(36, 6);  // 不透明索引数
+            e.putInt(40, 0);  // 水 baseVertex
+            e.putInt(44, 0);  // 玻璃索引数
+            Dx12Native.dx12UnmapBuffer(entries);
+
+            // 正交投影 + 反向 Z：z_ndc = 1 - z/2048（z=1000 时约 0.512）。
+            org.joml.Matrix4f m = new org.joml.Matrix4f();
+            m.m00(1f / 2000f);
+            m.m11(1f / 2000f);
+            m.m22(-1f / 2048f);
+            m.m32(1f);
+            float[] vp = new float[16];
+            m.get(vp);
+
+            java.lang.reflect.Field srcField = Class.forName("com.xgdt.dx12.dx12.Dx12LodRenderer")
+                .getDeclaredField("VOXEL_CULL_SHADER");
+            srcField.setAccessible(true);
+            String src = (String) srcField.get(null);
+            pipeline = Dx12Native.dx12CreateComputePipeline(
+                src.getBytes(java.nio.charset.StandardCharsets.UTF_8), 2, 5, 28);
+            assertNotEquals(0L, pipeline, "cull pipeline must be created");
+
+            // A：网格 0.9（比超块最近角 0.512 更近）→ 整块被挡住，剔除。
+            assertEquals(0, runCull(ctx, pipeline, entries, gridUpload, grid,
+                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
+                0.9f, 2, 2), "occluded far superblock must be dropped");
+            // B：网格 0.45（比最近角更远）→ 不能剔。
+            assertEquals(1, runCull(ctx, pipeline, entries, gridUpload, grid,
+                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
+                0.45f, 2, 2), "far superblock in front of the grid surface must be kept");
+            // C：网格全 0（天空）→ 不能剔。
+            assertEquals(1, runCull(ctx, pipeline, entries, gridUpload, grid,
+                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
+                0.0f, 2, 2), "sky in the grid must keep the far superblock");
+            // D：near 模式只挑 16 宽区块，这个 68 宽超块不能被算进近圈。
+            assertEquals(0, runCull(ctx, pipeline, entries, gridUpload, grid,
+                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
+                0.9f, 1, 0), "far superblock must not be emitted by the near-ring pass");
+            // E：far 模式不能把它算进近圈计数（近圈玻璃靠这个计数）。
+            assertEquals(0, runCull(ctx, pipeline, entries, gridUpload, grid,
+                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
+                0.9f, 2, 0), "far-ring cull must not touch the near counters");
+        } finally {
+            if (pipeline != 0L) {
+                Dx12Native.dx12DestroyComputePipeline(pipeline);
+            }
+            for (long r : new long[]{readback, counters, farGlass, farOpaque,
+                glassArgs, opaqueArgs, grid, gridUpload, entries}) {
+                Dx12Native.dx12DestroyResource(r);
+            }
+            Dx12Native.dx12DestroyCommandEncoder(ctx);
+        }
+    }
+
+    /**
+     * 跑一次「填网格 → 清计数 → 剔除 dispatch → 回读计数」。
+     *
+     * @return {@code counterIndex} 号计数的值
+     */
+    private static int runCull(long ctx, long pipeline, long entries, long gridUpload,
+                               long grid, long opaqueArgs, long glassArgs, long farOpaque,
+                               long farGlass, long counters, long readback, float[] vp,
+                               float gridValue, int mode, int counterIndex) {
+        final int GRID = 128;
+        final long gridBytes = (long) GRID * GRID * 4L;
+        ByteBuffer up = Dx12Native.dx12MapBuffer(gridUpload, 0, gridBytes, false, true);
+        assertNotNull(up, "grid upload buffer must be mappable");
+        up.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < GRID * GRID; i++) {
+            up.putFloat(i * 4, gridValue);
+        }
+        Dx12Native.dx12UnmapBuffer(gridUpload);
+
+        int[] c = new int[28];
+        for (int i = 0; i < 16; i++) {
+            c[i] = Float.floatToRawIntBits(vp[i]);
+        }
+        c[20] = 1;                 // 条目数
+        c[22] = 16;                // 参数缓冲容量
+        c[24] = GRID;
+        c[25] = GRID;
+        long[] srv = {entries, grid};
+        int[] srvOffsets = {0, 0};
+        int[] srvCounts = {1, GRID * GRID};
+        int[] srvStrides = {48, 4};
+        long[] uav = {opaqueArgs, glassArgs, farOpaque, farGlass, counters};
+        int[] uavOffsets = {0, 0, 0, 0, 0};
+        int[] uavCounts = {16 * 5, 16 * 5, 16 * 5, 16 * 5, 4};
+        int[] uavStrides = {4, 4, 4, 4, 4};
+
+        Dx12Native.dx12BeginCommandList(ctx);
+        Dx12Native.dx12CopyBuffer(ctx, gridUpload, 0, grid, 0, gridBytes);
+        c[21] = 0;                 // 模式 0：清计数
+        c[23] = 3;                 // 两对都清
+        String err = Dx12Native.dx12DispatchCompute(ctx, pipeline, c, srv,
+            srvOffsets, srvCounts, srvStrides, null, uav, uavOffsets, uavCounts,
+            uavStrides, 1, 1, 1);
+        assertNull(err, "counter clear dispatch failed: " + err);
+        c[21] = mode;
+        c[23] = 0;
+        err = Dx12Native.dx12DispatchCompute(ctx, pipeline, c, srv, srvOffsets,
+            srvCounts, srvStrides, null, uav, uavOffsets, uavCounts, uavStrides, 1, 1, 1);
+        assertNull(err, "cull dispatch failed: " + err);
+        Dx12Native.dx12CopyBuffer(ctx, counters, 0, readback, 0, 16L);
+        long fence = Dx12Native.dx12Submit(ctx);
+        assertTrue(Dx12Native.dx12WaitForFence(ctx, fence, 10_000_000_000L), "GPU must finish");
+        ByteBuffer out = Dx12Native.dx12MapBuffer(readback, 0, 16L, true, false);
+        assertNotNull(out, "counter readback must be mappable");
+        out.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int value = out.getInt(counterIndex * 4);
+        Dx12Native.dx12UnmapBuffer(readback);
+        return value;
+    }
 }
