@@ -699,9 +699,9 @@ public final class Dx12LodRenderer {
      * <ul>
      *   <li>0..15  {@code ViewProj}（和体素绘制完全同一份矩阵，只含旋转和投影，不含平移）；</li>
      *   <li>16..18 相机世界坐标 x/y/z；</li>
-     *   <li>19     填充位（{@code CameraPos.w}）；</li>
+     *   <li>19     内圈半径（方块，{@code CameraPos.w}）；</li>
      *   <li>20     区块条目数（{@code Counts.x}）；</li>
-     *   <li>21     模式：0 = 清计数，1 = 只剔近圈，2 = 只剔远景 + HZB，3 = 全部，4 = 只剔远景（{@code Counts.y}）；</li>
+     *   <li>21     模式：0 = 清计数，1 = 全部，2 = 内圈，3 = 外圈，4 = 外圈 + HZB（{@code Counts.y}）；</li>
      *   <li>22     最大命令数 / 参数缓冲容量（{@code Counts.z}）；</li>
      *   <li>23     保留（{@code Counts.w}）；</li>
      *   <li>24..25 深度网格宽/高（{@code Hzb.xy}）；</li>
@@ -761,16 +761,21 @@ public final class Dx12LodRenderer {
         + "    if (i >= Counts.x) return;\n"
         + "    Entry e = Entries[i];\n"
         + "    // 近圈按 16 方块区块建网，远景按 64 方块超块建网；条目 AABB 两侧各\n"
-        + "    // 外扩了 CULL_MARGIN=2，所以按 40 分开两种网格是安全的。\n"
+        + "    // 外扩了 CULL_MARGIN=2，所以按 40 区分「玻璃走哪套参数缓冲」是安全的。\n"
         + "    float widthX = e.boxMax.x - e.boxMin.x;\n"
-        + "    bool isNear = widthX <= 40.0;\n"
-        + "    // 1 = 只画近圈（视锥），2 = 只画远景 + HZB 遮挡，\n"
-        + "    // 3 = 全部（视锥），4 = 只画远景（视锥，HZB 不可用时兜底）。\n"
-        + "    if (Counts.y == 1 && !isNear) return;\n"
-        + "    if (Counts.y == 2 && isNear) return;\n"
-        + "    if (Counts.y == 4 && isNear) return;\n"
-        + "    bool farRing = (Counts.y == 2 || Counts.y == 4);\n"
-        + "    uint counterBase = farRing ? 2u : 0u;\n"
+        + "    bool isFar = widthX > 40.0;\n"
+        + "    // 模式：1 = 全部（视锥）；2 = 内圈（视锥，先画出来当遮挡物）；\n"
+        + "    //       3 = 外圈（视锥，HZB 不可用时兜底）；4 = 外圈 + HZB 遮挡。\n"
+        + "    // 内圈 = 区块中心到相机的水平距离 < CameraPos.w（内圈半径，方块）。\n"
+        + "    // 外圈 = 其余全部（含远景超块）：它们的遮挡判定必须在本帧内圈深度之后。\n"
+        + "    // 近圈内圈才是大头：城市街道里 192 格以外的近圈区块基本都被近处楼挡住，\n"
+        + "    // 只剔远景等于放掉了 600 万面里的 500 多万。\n"
+        + "    float2 dc = (e.boxMin.xz + e.boxMax.xz) * 0.5 - CameraPos.xz;\n"
+        + "    bool inner = length(dc) < CameraPos.w;\n"
+        + "    if (Counts.y == 2 && !inner) return;\n"
+        + "    if ((Counts.y == 3 || Counts.y == 4) && inner) return;\n"
+        + "    bool farOpaque = (Counts.y == 3 || Counts.y == 4);\n"
+        + "    uint baseCounter = farOpaque ? 2u : 0u;\n"
         + "    float3 mn = e.boxMin.xyz - CameraPos.xyz;\n"
         + "    float3 mx = e.boxMax.xyz - CameraPos.xyz;\n"
         + "    // 把 8 个角点都变换到裁剪空间，再取每个分量的 min/max。\n"
@@ -796,10 +801,10 @@ public final class Dx12LodRenderer {
         + "    if (cmax.x + cmax.w < 0.0) return;   // 全在左平面外\n"
         + "    if (cmin.y - cmax.w > 0.0) return;   // 全在上平面外\n"
         + "    if (cmax.y + cmax.w < 0.0) return;   // 全在下平面外\n"
-        + "    // HZB：深度网格来自本帧先画好的近圈几何（反向 Z，0 = 天空/无穷远）。\n"
+        + "    // HZB：深度网格来自本帧先画好的内圈几何（反向 Z，0 = 天空/无穷远）。\n"
         + "    // 只有当区块投影矩形内的「最远表面」仍然比区块最近角更近时，\n"
         + "    // 才说明整块都被更近的几何挡住——保守判定，多画不误剔。\n"
-        + "    if (Counts.y == 2)\n"
+        + "    if (Counts.y == 4)\n"
         + "    {\n"
         + "        // 只有 8 个角全在近平面之前才做遮挡测试：跨相机的区块\n"
         + "        // 投影会翻号，直接放弃（它们本来就在眼前，剔了最显眼）。\n"
@@ -858,11 +863,11 @@ public final class Dx12LodRenderer {
         + "    uint slot;\n"
         + "    if (e.meta.y > 0)\n"
         + "    {\n"
-        + "        InterlockedAdd(Counters[counterBase], 1, slot);\n"
+        + "        InterlockedAdd(Counters[baseCounter], 1, slot);\n"
         + "        if (slot < Counts.z)\n"
         + "        {\n"
         + "            uint o = slot * 5;\n"
-        + "            if (farRing)\n"
+        + "            if (farOpaque)\n"
         + "            {\n"
         + "                FarOpaqueArgs[o] = e.meta.y;\n"
         + "                FarOpaqueArgs[o + 1] = 1;\n"
@@ -882,11 +887,14 @@ public final class Dx12LodRenderer {
         + "    }\n"
         + "    if (e.meta.w > 0)\n"
         + "    {\n"
-        + "        InterlockedAdd(Counters[counterBase + 1], 1, slot);\n"
+        + "        // 玻璃按网格类型分两套（和模式无关）：内圈/外圈两个 pass 都可能\n"
+        + "        // 追加同一批近圈玻璃，计数不清零就能自然累加成完整的一圈。\n"
+        + "        int glassCounter = isFar ? 3 : 1;\n"
+        + "        InterlockedAdd(Counters[glassCounter], 1, slot);\n"
         + "        if (slot < Counts.z)\n"
         + "        {\n"
         + "            uint o = slot * 5;\n"
-        + "            if (farRing)\n"
+        + "            if (isFar)\n"
         + "            {\n"
         + "                FarGlassArgs[o] = e.meta.w;\n"
         + "                FarGlassArgs[o + 1] = 1;\n"
@@ -916,10 +924,16 @@ public final class Dx12LodRenderer {
     private static final int VOXEL_DRAW_ARG_INTS = 5;
     /** 剔除模式，对应 HLSL 里的 Counts.y。 */
     private static final int VOXEL_CULL_MODE_CLEAR = 0;
-    private static final int VOXEL_CULL_MODE_NEAR = 1;
-    private static final int VOXEL_CULL_MODE_FAR_HZB = 2;
-    private static final int VOXEL_CULL_MODE_ALL = 3;
-    private static final int VOXEL_CULL_MODE_FAR = 4;
+    private static final int VOXEL_CULL_MODE_ALL = 1;
+    private static final int VOXEL_CULL_MODE_INNER = 2;
+    private static final int VOXEL_CULL_MODE_REST = 3;
+    private static final int VOXEL_CULL_MODE_REST_HZB = 4;
+    /**
+     * 内圈半径（方块）：水平距离以内的近圈区块先画、不做遮挡剔除，用来生成本帧
+     * 的深度网格；其余全部（近圈外圈 + 远景）再用网格剔除。城市街道里 192 格
+     * 以外的近圈基本都被近处楼挡住，这才是几何量的大头。
+     */
+    private static final float VOXEL_INNER_RADIUS = 192.0f;
 
     /**
      * 深度网格构建着色器：把整张深度图压成 {@code Grid×Grid} 的「每格最小深度」。
@@ -2014,7 +2028,7 @@ public final class Dx12LodRenderer {
             // 传缓存锚点会让玩家离开原点后整片近景被当成“在相机背后”剔掉。
             dispatchVoxelCullClear(ctx, 3);
             dispatchVoxelCull(ctx, voxelViewProj, cameraX, cameraY, cameraZ,
-                hzb ? VOXEL_CULL_MODE_NEAR : VOXEL_CULL_MODE_ALL, 0);
+                hzb ? VOXEL_CULL_MODE_INNER : VOXEL_CULL_MODE_ALL, 0);
             gpuCull = !this.voxelCullFailed;
             if (!gpuCull) {
                 hzb = false;
@@ -2047,40 +2061,55 @@ public final class Dx12LodRenderer {
             }
             // 体素 LOD：顶点坐标是「世界坐标 − 锚点」，所以参考中心传锚点，
             // 和高度场（相对网格中心）用的 uniform 不是同一个槽位。
-            // 这里只画不透明：远景的遮挡剔除需要近圈真实的深度；玻璃不写深度，
-            // 留到远景之后统一画，才不会让远景不透明盖掉水面/玻璃的染色。
+            // 这里有三个限制：
+            //  1. 只画不透明：远景的遮挡剔除需要内圈真实的深度；玻璃不写深度；
+            //  2. 内圈先画（HZB 关闭时就是全部），用它的深度建网格；
+            //  3. 玻璃留到外圈之后统一画，否则外圈不透明会盖掉水面/玻璃的染色。
             drawVoxelRing(ctx, camera, renderState, levelState,
                 color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
                 fogStart, fogEnd, coverageMask, voxelAtlas, gpuCull,
-                true, !hzb, true, !hzb);
+                true, !hzb, true, false);
+            if (!hzb) {
+                // 单 pass：不透明画完就画两套玻璃。
+                drawVoxelRing(ctx, camera, renderState, levelState,
+                    color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
+                    fogStart, fogEnd, coverageMask, voxelAtlas, gpuCull,
+                    true, false, false, true);
+                drawVoxelRing(ctx, camera, renderState, levelState,
+                    color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
+                    fogStart, fogEnd, coverageMask, voxelAtlas, gpuCull,
+                    false, true, false, true);
+            }
         } finally {
             Dx12Native.dx12EndRenderPass(ctx);
         }
 
-        // 远景 pass：HZB 网格必须来自「近圈已经画完」的深度，所以只能拆成两个 pass。
-        // 网格构建失败时用纯视锥模式兜底，绝不能让远景整块消失（那就是闪洞）。
+        // 外圈 pass：HZB 网格必须来自「内圈已经画完」的深度，所以只能拆成两个 pass。
+        // 网格构建失败时用纯视锥模式兜底，绝不能让外圈整块消失（那就是闪洞）。
         if (hzb) {
             boolean grid = buildHzbGrid(ctx, width, height);
             // 只清远景计数：近圈玻璃在第二个 pass 才画，清掉它水就没了。
             dispatchVoxelCullClear(ctx, 2);
             dispatchVoxelCull(ctx, voxelViewProj, cameraX, cameraY, cameraZ,
-                grid ? VOXEL_CULL_MODE_FAR_HZB : VOXEL_CULL_MODE_FAR, 0);
-            boolean farGpu = !this.voxelCullFailed;
+                grid ? VOXEL_CULL_MODE_REST_HZB : VOXEL_CULL_MODE_REST, 0);
+            boolean restGpu = !this.voxelCullFailed;
             Dx12Native.dx12BeginRenderPass(ctx, new long[]{color.handle()}, new int[]{0},
                 new byte[]{0}, null, depth.handle(), 0, (byte) 0, 0.0, 0, 0, width, height);
             try {
-                // 先远景不透明，再所有玻璃（近圈 + 远景）：透明必须在全部不透明之后。
+                // 先外圈不透明，再所有玻璃（近圈 + 远景）：透明必须在全部不透明之后。
+                // 剔除 dispatch 失败时退回 CPU 列表并画「全部」，内圈会重复画一次，
+                // 但同深度同颜色，比留洞好。
                 drawVoxelRing(ctx, camera, renderState, levelState,
                     color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
-                    fogStart, fogEnd, coverageMask, voxelAtlas, farGpu,
-                    false, true, true, false);
+                    fogStart, fogEnd, coverageMask, voxelAtlas, restGpu,
+                    !restGpu, true, true, false);
                 drawVoxelRing(ctx, camera, renderState, levelState,
                     color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
-                    fogStart, fogEnd, coverageMask, voxelAtlas, farGpu,
+                    fogStart, fogEnd, coverageMask, voxelAtlas, restGpu,
                     true, false, false, true);
                 drawVoxelRing(ctx, camera, renderState, levelState,
                     color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
-                    fogStart, fogEnd, coverageMask, voxelAtlas, farGpu,
+                    fogStart, fogEnd, coverageMask, voxelAtlas, restGpu,
                     false, true, false, true);
             } finally {
                 Dx12Native.dx12EndRenderPass(ctx);
@@ -2907,13 +2936,14 @@ public final class Dx12LodRenderer {
                 }
             }
         }
-        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 绘制=近{}/远{} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} HZB={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 绘制=内{}/外{} 玻璃={}/{} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} HZB={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             String.format(java.util.Locale.ROOT, "%.1f", Dx12RenderProf.frameMs()),
             String.format(java.util.Locale.ROOT, "%.2f", this.lodCpuMs),
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
             this.voxelDrawnFarOuterRing, this.voxelFaceCount, glassFaces, untexturedFaces,
             nearMeshes, farMeshes, visNearMeshes, visFarMeshes,
             this.voxelDrawnCommands[0], this.voxelDrawnCommands[2],
+            this.voxelDrawnCommands[1], this.voxelDrawnCommands[3],
             nearFaces, farFaces,
             this.voxelRelayoutCount,
             this.voxelPersistentUsed, VOXEL_MAX_VERTICES,
@@ -3336,7 +3366,8 @@ public final class Dx12LodRenderer {
         c[16] = Float.floatToRawIntBits(cameraX);
         c[17] = Float.floatToRawIntBits(cameraY);
         c[18] = Float.floatToRawIntBits(cameraZ);
-        c[19] = 0;
+        // CameraPos.w 原本是填充位，现在用来传「内圈半径（方块）」。
+        c[19] = Float.floatToRawIntBits(VOXEL_INNER_RADIUS);
         c[20] = this.voxelCullEntryCount;
         c[21] = mode;
         c[22] = this.voxelCullArgsCapacity;

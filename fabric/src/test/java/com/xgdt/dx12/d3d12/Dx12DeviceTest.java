@@ -631,32 +631,8 @@ public class Dx12DeviceTest {
         long readback = Dx12Native.dx12CreateBuffer(1, 16L);
         long pipeline = 0L;
         try {
-            // 远景超块：宽 68（含 CULL_MARGIN，和真实条目一致），相机在原点。
-            ByteBuffer e = Dx12Native.dx12MapBuffer(entries, 0, 48L, false, true);
-            assertNotNull(e, "entry buffer must be mappable");
-            e.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-            e.putFloat(0, 498f);
-            e.putFloat(4, 100f);
-            e.putFloat(8, 998f);
-            e.putFloat(12, 0f);
-            e.putFloat(16, 566f);
-            e.putFloat(20, 164f);
-            e.putFloat(24, 1066f);
-            e.putFloat(28, 0f);
-            e.putInt(32, 0);  // 不透明 baseVertex
-            e.putInt(36, 6);  // 不透明索引数
-            e.putInt(40, 0);  // 水 baseVertex
-            e.putInt(44, 0);  // 玻璃索引数
-            Dx12Native.dx12UnmapBuffer(entries);
-
-            // 正交投影 + 反向 Z：z_ndc = 1 - z/2048（z=1000 时约 0.512）。
-            org.joml.Matrix4f m = new org.joml.Matrix4f();
-            m.m00(1f / 2000f);
-            m.m11(1f / 2000f);
-            m.m22(-1f / 2048f);
-            m.m32(1f);
-            float[] vp = new float[16];
-            m.get(vp);
+            writeEntry(entries, 498f, 100f, 998f, 566f, 164f, 1066f, 6, 0);
+            float[] vp = orthoViewProj();
 
             java.lang.reflect.Field srcField = Class.forName("com.xgdt.dx12.dx12.Dx12LodRenderer")
                 .getDeclaredField("VOXEL_CULL_SHADER");
@@ -666,26 +642,33 @@ public class Dx12DeviceTest {
                 src.getBytes(java.nio.charset.StandardCharsets.UTF_8), 2, 5, 28);
             assertNotEquals(0L, pipeline, "cull pipeline must be created");
 
+            Counters c = new Counters();
             // A：网格 0.9（比超块最近角 0.512 更近）→ 整块被挡住，剔除。
-            assertEquals(0, runCull(ctx, pipeline, entries, gridUpload, grid,
-                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
-                0.9f, 2, 2), "occluded far superblock must be dropped");
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 4, 3, c);
+            assertEquals(0, c.restOpaque, "occluded outer superblock must be dropped");
             // B：网格 0.45（比最近角更远）→ 不能剔。
-            assertEquals(1, runCull(ctx, pipeline, entries, gridUpload, grid,
-                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
-                0.45f, 2, 2), "far superblock in front of the grid surface must be kept");
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.45f, 0.0f, 4, 3, c);
+            assertEquals(1, c.restOpaque,
+                "outer superblock in front of the grid surface must be kept");
             // C：网格全 0（天空）→ 不能剔。
-            assertEquals(1, runCull(ctx, pipeline, entries, gridUpload, grid,
-                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
-                0.0f, 2, 2), "sky in the grid must keep the far superblock");
-            // D：near 模式只挑 16 宽区块，这个 68 宽超块不能被算进近圈。
-            assertEquals(0, runCull(ctx, pipeline, entries, gridUpload, grid,
-                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
-                0.9f, 1, 0), "far superblock must not be emitted by the near-ring pass");
-            // E：far 模式不能把它算进近圈计数（近圈玻璃靠这个计数）。
-            assertEquals(0, runCull(ctx, pipeline, entries, gridUpload, grid,
-                opaqueArgs, glassArgs, farOpaque, farGlass, counters, readback, vp,
-                0.9f, 2, 0), "far-ring cull must not touch the near counters");
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.0f, 0.0f, 4, 3, c);
+            assertEquals(1, c.restOpaque, "sky in the grid must keep the outer superblock");
+            // D：内圈模式只收半径内的区块；半径 0 时这个超块不能被算进内圈。
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 2, 3, c);
+            assertEquals(0, c.innerOpaque, "inner pass must not take blocks outside the radius");
+            // E：外圈模式不能写内圈计数（内圈的绘制命令不依赖它）。
+            assertEquals(0, c.innerOpaque, "outer cull must not touch the inner counter");
+            // F：半径 3000 时超块算内圈；外圈模式必须把它排除。
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 3000.0f, 2, 3, c);
+            assertEquals(1, c.innerOpaque, "inner pass must take blocks inside the radius");
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 3000.0f, 4, 3, c);
+            assertEquals(0, c.restOpaque, "outer pass must skip blocks inside the radius");
         } finally {
             if (pipeline != 0L) {
                 Dx12Native.dx12DestroyComputePipeline(pipeline);
@@ -699,14 +682,123 @@ public class Dx12DeviceTest {
     }
 
     /**
-     * 跑一次「填网格 → 清计数 → 剔除 dispatch → 回读计数」。
-     *
-     * @return {@code counterIndex} 号计数的值
+     * 内圈/外圈拆分与玻璃计数累加：内圈 pass 把近圈玻璃写进同一套计数，
+     * 外圈 pass 只清自己那一对再追加其余玻璃。这里验证：
+     *  1. 近处区块在内圈半径内 → 内圈计数 +1，近圈玻璃 +1；
+     *  2. 外圈 pass 不清近圈计数（清了就是之前水消失的那个 bug）；
+     *  3. 同一区块在半径外时由外圈 pass 收下，玻璃仍然记到近圈玻璃计数。
      */
-    private static int runCull(long ctx, long pipeline, long entries, long gridUpload,
-                               long grid, long opaqueArgs, long glassArgs, long farOpaque,
-                               long farGlass, long counters, long readback, float[] vp,
-                               float gridValue, int mode, int counterIndex) {
+    @Test
+    @Order(18)
+    void testVoxelCullInnerRestSplit() throws Exception {
+        final int GRID = 128;
+        final int GRID_BYTES = GRID * GRID * 4;
+        final int CAP = 16;
+        Dx12DeviceContext device = Dx12DeviceContext.create();
+        assertNotNull(device, "Device context must be created");
+        long ctx = Dx12Native.dx12CreateCommandEncoder();
+        assertNotEquals(0L, ctx);
+        long entries = Dx12Native.dx12CreateBuffer(2, 48L);
+        long gridUpload = Dx12Native.dx12CreateBuffer(2, GRID_BYTES);
+        long grid = Dx12Native.dx12CreateBuffer(1024, GRID_BYTES);
+        long opaqueArgs = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
+        long glassArgs = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
+        long farOpaque = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
+        long farGlass = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
+        long counters = Dx12Native.dx12CreateBuffer(1024, 16L);
+        long readback = Dx12Native.dx12CreateBuffer(1, 16L);
+        long pipeline = 0L;
+        try {
+            // 近圈区块：16 宽（条目外扩后 20 宽），中心距相机约 148 格。
+            writeEntry(entries, 90f, 60f, 100f, 110f, 124f, 120f, 6, 6);
+            float[] vp = orthoViewProj();
+            java.lang.reflect.Field srcField = Class.forName("com.xgdt.dx12.dx12.Dx12LodRenderer")
+                .getDeclaredField("VOXEL_CULL_SHADER");
+            srcField.setAccessible(true);
+            String src = (String) srcField.get(null);
+            pipeline = Dx12Native.dx12CreateComputePipeline(
+                src.getBytes(java.nio.charset.StandardCharsets.UTF_8), 2, 5, 28);
+            assertNotEquals(0L, pipeline);
+
+            Counters c = new Counters();
+            // 半径 192：内圈收下它；随后外圈只清远景对，近圈玻璃计数必须保留。
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 192.0f, 2, 3, c);
+            assertEquals(1, c.innerOpaque, "inner pass must take the block inside 192");
+            assertEquals(1, c.nearGlass, "inner pass must queue its glass");
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 192.0f, 4, 2, c);
+            assertEquals(0, c.restOpaque, "hzb pass must skip blocks inside the radius");
+            assertEquals(1, c.nearGlass,
+                "outer pass must keep the near glass counter written by the inner pass");
+            // 半径 0：同一个区块改由外圈收下，不透明进外圈计数，玻璃仍记近圈。
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 4, 3, c);
+            assertEquals(1, c.restOpaque, "outer pass must take the block when outside the radius");
+            assertEquals(1, c.nearGlass, "near blocks keep using the near glass counter");
+            assertEquals(0, c.farGlass, "a 16-wide block must not go to the far glass counter");
+        } finally {
+            if (pipeline != 0L) {
+                Dx12Native.dx12DestroyComputePipeline(pipeline);
+            }
+            for (long r : new long[]{readback, counters, farGlass, farOpaque,
+                glassArgs, opaqueArgs, grid, gridUpload, entries}) {
+                Dx12Native.dx12DestroyResource(r);
+            }
+            Dx12Native.dx12DestroyCommandEncoder(ctx);
+        }
+    }
+
+    /** 剔除计数的快照（对应分量见 Counters 字段）。 */
+    private static final class Counters {
+        int innerOpaque;
+        int nearGlass;
+        int restOpaque;
+        int farGlass;
+    }
+
+    /** 把一条剔除条目写进 UPLOAD 缓冲（布局必须和 HLSL 的 Entry 完全一致）。 */
+    private static void writeEntry(long entries, float minX, float minY, float minZ,
+                                   float maxX, float maxY, float maxZ,
+                                   int opaqueIndices, int glassIndices) {
+        ByteBuffer e = Dx12Native.dx12MapBuffer(entries, 0, 48L, false, true);
+        assertNotNull(e, "entry buffer must be mappable");
+        e.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        e.putFloat(0, minX);
+        e.putFloat(4, minY);
+        e.putFloat(8, minZ);
+        e.putFloat(12, 0f);
+        e.putFloat(16, maxX);
+        e.putFloat(20, maxY);
+        e.putFloat(24, maxZ);
+        e.putFloat(28, 0f);
+        e.putInt(32, 0);              // 不透明 baseVertex
+        e.putInt(36, opaqueIndices);  // 不透明索引数
+        e.putInt(40, 0);              // 水 baseVertex
+        e.putInt(44, glassIndices);   // 玻璃索引数
+        Dx12Native.dx12UnmapBuffer(entries);
+    }
+
+    /** 正交投影 + 反向 Z：z_ndc = 1 - z/2048，x/y 用 ±2000 映射到 NDC。 */
+    private static float[] orthoViewProj() {
+        org.joml.Matrix4f m = new org.joml.Matrix4f();
+        m.m00(1f / 2000f);
+        m.m11(1f / 2000f);
+        m.m22(-1f / 2048f);
+        m.m32(1f);
+        float[] vp = new float[16];
+        m.get(vp);
+        return vp;
+    }
+
+    /**
+     * 跑一次「填网格 → 清计数（可选）→ 剔除 dispatch → 回读计数」。
+     */
+    private static void runCull(long ctx, long pipeline, long entries, long gridUpload,
+                                long grid, long opaqueArgs, long glassArgs, long farOpaque,
+                                long farGlass, long counters, long readback, float[] vp,
+                                float gridValue, float innerRadius, int mode, int clearMask,
+                                Counters out) {
         final int GRID = 128;
         final long gridBytes = (long) GRID * GRID * 4L;
         ByteBuffer up = Dx12Native.dx12MapBuffer(gridUpload, 0, gridBytes, false, true);
@@ -721,6 +813,7 @@ public class Dx12DeviceTest {
         for (int i = 0; i < 16; i++) {
             c[i] = Float.floatToRawIntBits(vp[i]);
         }
+        c[19] = Float.floatToRawIntBits(innerRadius);
         c[20] = 1;                 // 条目数
         c[22] = 16;                // 参数缓冲容量
         c[24] = GRID;
@@ -736,25 +829,29 @@ public class Dx12DeviceTest {
 
         Dx12Native.dx12BeginCommandList(ctx);
         Dx12Native.dx12CopyBuffer(ctx, gridUpload, 0, grid, 0, gridBytes);
-        c[21] = 0;                 // 模式 0：清计数
-        c[23] = 3;                 // 两对都清
-        String err = Dx12Native.dx12DispatchCompute(ctx, pipeline, c, srv,
-            srvOffsets, srvCounts, srvStrides, null, uav, uavOffsets, uavCounts,
-            uavStrides, 1, 1, 1);
-        assertNull(err, "counter clear dispatch failed: " + err);
+        if (clearMask != 0) {
+            c[21] = 0;             // 模式 0：清计数
+            c[23] = clearMask;
+            String err = Dx12Native.dx12DispatchCompute(ctx, pipeline, c, srv,
+                srvOffsets, srvCounts, srvStrides, null, uav, uavOffsets, uavCounts,
+                uavStrides, 1, 1, 1);
+            assertNull(err, "counter clear dispatch failed: " + err);
+        }
         c[21] = mode;
         c[23] = 0;
-        err = Dx12Native.dx12DispatchCompute(ctx, pipeline, c, srv, srvOffsets,
+        String err = Dx12Native.dx12DispatchCompute(ctx, pipeline, c, srv, srvOffsets,
             srvCounts, srvStrides, null, uav, uavOffsets, uavCounts, uavStrides, 1, 1, 1);
         assertNull(err, "cull dispatch failed: " + err);
         Dx12Native.dx12CopyBuffer(ctx, counters, 0, readback, 0, 16L);
         long fence = Dx12Native.dx12Submit(ctx);
         assertTrue(Dx12Native.dx12WaitForFence(ctx, fence, 10_000_000_000L), "GPU must finish");
-        ByteBuffer out = Dx12Native.dx12MapBuffer(readback, 0, 16L, true, false);
-        assertNotNull(out, "counter readback must be mappable");
-        out.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        int value = out.getInt(counterIndex * 4);
+        ByteBuffer rb = Dx12Native.dx12MapBuffer(readback, 0, 16L, true, false);
+        assertNotNull(rb, "counter readback must be mappable");
+        rb.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        out.innerOpaque = rb.getInt(0);
+        out.nearGlass = rb.getInt(4);
+        out.restOpaque = rb.getInt(8);
+        out.farGlass = rb.getInt(12);
         Dx12Native.dx12UnmapBuffer(readback);
-        return value;
     }
 }
