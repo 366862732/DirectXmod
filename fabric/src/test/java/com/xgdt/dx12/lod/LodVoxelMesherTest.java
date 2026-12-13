@@ -266,6 +266,62 @@ class LodVoxelMesherTest {
         assertEquals(22, mesh.faces(), "栅栏连接后应多出两根横杆的面");
     }
 
+    /** 某个水平面上第一张面的顶点颜色（打包 r|g<<8|b<<16|a<<24）。 */
+    private static int colorOnPlane(LodVoxelMesher.Mesh mesh, float planeY) {
+        ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        for (int face = 0; face < mesh.faces(); face++) {
+            boolean flat = true;
+            for (int corner = 0; corner < 4; corner++) {
+                int offset = (face * 4 + corner) * LodVoxelMesher.VERTEX_STRIDE;
+                if (Math.abs(buffer.getFloat(offset + 4) - planeY) > 1.0e-4f) {
+                    flat = false;
+                    break;
+                }
+            }
+            if (flat) {
+                return buffer.getInt(face * 4 * LodVoxelMesher.VERTEX_STRIDE + 12);
+            }
+        }
+        return 0;
+    }
+
+    @Test
+    void overhangDarkensSkyLight() {
+        // 露天平台：顶面保持原色。
+        LodVoxelMesher.Mesh open = LodVoxelMesher.mesh(
+            new Builder()
+                .put(5, 64, 5, 0xFFFFFF).put(6, 64, 5, 0xFFFFFF).put(7, 64, 5, 0xFFFFFF)
+                .build(), 0, 0, 0, 0, 0);
+        int openColor = colorOnPlane(open, 65.0f);
+        assertEquals(0xFFFFFF, openColor & 0xFFFFFF, "露天顶面应保持原色");
+
+        // 同样的地面，上方 3 格有屋顶 → 顶面被天空光遮蔽压暗。
+        Builder covered = new Builder();
+        for (int x = 5; x <= 7; x++) {
+            covered.put(x, 64, 5, 0xFFFFFF);
+            covered.put(x, 67, 5, 0xFFFFFF);
+        }
+        LodVoxelMesher.Mesh shaded = LodVoxelMesher.mesh(covered.build(), 0, 0, 0, 0, 0);
+        int shadedColor = colorOnPlane(shaded, 65.0f);
+        assertTrue((shadedColor & 0xFF) < 0xB0, "屋檐下的地面必须被压暗");
+    }
+
+    @Test
+    void emissiveBlockIsMarkedSelfLit() {
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
+            new Builder().put(5, 64, 5, 0xFFD966, "minecraft:glowstone").build(),
+            0, 0, 0, 0, 0);
+        ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        for (int face = 0; face < mesh.faces(); face++) {
+            for (int corner = 0; corner < 4; corner++) {
+                int offset = (face * 4 + corner) * LodVoxelMesher.VERTEX_STRIDE;
+                int packed = buffer.getInt(offset + 12);
+                assertEquals(LodVoxelMesher.EMISSIVE_ALPHA, (packed >>> 24) & 0xFF,
+                    "萤石必须标记为自发光");
+            }
+        }
+    }
+
     @Test
     void singleBlockEmitsSixFaces() {
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(

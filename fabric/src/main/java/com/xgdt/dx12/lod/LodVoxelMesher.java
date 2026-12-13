@@ -84,6 +84,12 @@ public final class LodVoxelMesher {
 
     /** 顶点 alpha 标记：128/255 = 玻璃（半透明），0 = 水体，255 = 不透明。 */
     public static final int GLASS_ALPHA = 128;
+    /** 自发光方块（萤石/海晶灯/岩浆块…）：像素着色器据此跳过世界亮度。 */
+    public static final int EMISSIVE_ALPHA = 192;
+    /** 被上方遮挡（桥下/屋檐下/洞里）的面，顶点色按这个比例压暗。 */
+    private static final int SKY_SHADOW_PERCENT = 45;
+    /** mask key 的「背光」标记位（nameId 只占 24 位，55 位空闲）。 */
+    private static final long SHADOW_BIT = 1L << 55;
 
     // ---- 方块形状（只有 1 方块格才会生成真实几何）----
     /** 整格（普通方块，也用于 2/4 方块格的全部方块）。 */
@@ -512,6 +518,10 @@ public final class LodVoxelMesher {
                             if (shapeRect == null) {
                                 untexturedFaces++;
                             }
+                            if (dir == 0
+                                || skyShadowed(cellTops, cells, nx, ny, nz)) {
+                                shapeColor = darkenColor(shapeColor, SKY_SHADOW_PERCENT);
+                            }
                             boolean solidNeighbor = solidNeighbor(grid, transparent, nx, ny, nz,
                                 gridW, cellsY);
                             int boundaryShape = forceBoundary && dir >= 2 && (
@@ -551,7 +561,17 @@ public final class LodVoxelMesher {
                             boundarySide)) {
                             continue;
                         }
-                        mask[j * w + i] = key;
+                        long maskValue = key;
+                        if (size == 1) {
+                            // 上表面也要查：屋顶/桥下的那块空气格没被天空照到，
+                            // 它前面的面（比如地面顶面）同样是背光的。
+                            boolean shadow = dir == 0
+                                || skyShadowed(cellTops, cells, nx, ny, nz);
+                            if (shadow) {
+                                maskValue |= SHADOW_BIT;
+                            }
+                        }
+                        mask[j * w + i] = maskValue;
                     }
                 }
                 // 4) 贪心合并：先向右找同 key 的连续宽度，再整行向下扩展高度，
@@ -619,10 +639,16 @@ public final class LodVoxelMesher {
                         if (rect == null) {
                             untexturedFaces++;
                         }
+                        // 背光标记在 mask key 里（同一 key 才允许合并，光照不同的格子不会并到一起）。
+                        boolean shadowed = (key & SHADOW_BIT) != 0L;
+                        boolean emissive = isEmissiveBlock(name);
                         int color = faceColor(rect, tints, dir, rgb);
+                        if (shadowed && !emissive) {
+                            color = darkenColor(color, SKY_SHADOW_PERCENT);
+                        }
                         boolean glass = isGlassName(name);
                         boolean water = LodRegionCache.isWater(rgb);
-                        int alpha = glass ? GLASS_ALPHA : water ? 0 : 255;
+                        int alpha = emissive ? EMISSIVE_ALPHA : glass ? GLASS_ALPHA : water ? 0 : 255;
                         // 水在 sampleCell 里已被跳过，不在这里发面：海水面在步骤 5
                         // 单独成层并写进透明段（半透明水面）。这里只有玻璃进透明段，
                         // 其余不透明方块进不透明段。
@@ -1119,6 +1145,48 @@ public final class LodVoxelMesher {
             }
         }
         emitFace(e, dir, x0, y0, z0, x1, y1, z1, 1.0f, 1.0f, color, alpha, rect, null);
+    }
+
+    /**
+     * 该方块是否自发光（在 LOD 里直接按自身颜色发光，不随夜晚变暗）。
+     *
+     * <p>远景没有光照数据（region 文件不存光照），所以只处理「方块本身就是光源」的
+     * 一类：它们贴图画的就是亮的，夜晚看起来应该是路灯/窗户/岩浆的亮点。
+     */
+    static boolean isEmissiveBlock(String name) {
+        if (name == null) {
+            return false;
+        }
+        return name.endsWith("glowstone") || name.endsWith("sea_lantern")
+            || name.endsWith("shroomlight") || name.endsWith("jack_o_lantern")
+            || name.endsWith("froglight") || name.endsWith("magma_block")
+            || name.endsWith("lantern") && !name.endsWith("sea_pickle")
+            || name.endsWith("campfire") || name.endsWith("redstone_lamp")
+            || name.endsWith("beacon") || name.endsWith("end_rod")
+            || name.endsWith("glow_lichen") || name.endsWith("crying_obsidian")
+            || name.endsWith("respawn_anchor") || name.endsWith("amethyst_cluster");
+    }
+
+    /** 顶点色按比例压暗（保持 alpha 不变）。 */
+    private static int darkenColor(int rgb, int percent) {
+        int r = ((rgb >> 16) & 0xFF) * percent / 100;
+        int g = ((rgb >> 8) & 0xFF) * percent / 100;
+        int b = (rgb & 0xFF) * percent / 100;
+        return (r << 16) | (g << 8) | b;
+    }
+
+    /**
+     * 面朝向的那一格是否处于「天空被挡住」的状态。
+     *
+     * <p>侧面只有在邻居格是空气时才会发出来，所以「邻居所在列的最高实心格比它高」
+     * 就等于这格空气在屋檐/桥面/洞里 —— 这一面应该变暗。两栋相邻楼房之间的面
+     * 因为邻居是实心，根本不会发出来，不受这条影响。
+     */
+    private static boolean skyShadowed(int[] cellTops, int cells, int nx, int ny, int nz) {
+        if (nx < 0 || nx >= cells || nz < 0 || nz >= cells) {
+            return false;
+        }
+        return ny < cellTops[nz * cells + nx];
     }
 
     private static boolean cullFace(long[] grid, boolean[] transparent, int curIdx,
