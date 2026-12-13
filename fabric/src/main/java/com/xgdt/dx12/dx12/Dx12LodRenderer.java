@@ -1233,10 +1233,27 @@ public final class Dx12LodRenderer {
     private final IdentityHashMap<LodVoxelMesher.Mesh, Boolean> voxelCurrentMeshes =
         new IdentityHashMap<>();
     private final List<LodVoxelMesher.Mesh> voxelUploadScratch = new ArrayList<>();
+    /**
+     * 每个网格只建一次 {@link MeshGpu}：面数和 AABB 都不会变，只有顶点偏移随
+     * 重排变化。以前每帧给上万块网格 new 一个对象，60fps 下就是每秒几十万次
+     * 分配（约 60MB/s 垃圾），GC 会在飞行时周期性卡一下。
+     */
+    private final IdentityHashMap<LodVoxelMesher.Mesh, MeshGpu> voxelGpuByMesh =
+        new IdentityHashMap<>();
     private int voxelPersistentUsed;
     private int voxelFrameCounter;
     /** 整份重排（所有顶点重写）累计次数。持续增长 = 面数贴着缓冲上限，会有卡顿。 */
     private long voxelRelayoutCount;
+    /**
+     * 网格缓存被清空（换锚点/换世界）后的雾保持截止时间。
+     *
+     * <p>缓存清空后覆盖半径会瞬间掉到 0，雾如果立刻跟着收到 256 格，整片远景
+     * 就被白雾糊住好几秒（重建 1 万多块网格需要时间）。这段时间里雾距保持
+     * 在清空前的位置，等覆盖恢复（或超时）后再恢复正常的收缩逻辑。
+     */
+    private long voxelFogHoldUntilNanos;
+    /** 换锚点后最多保持雾距这么久；覆盖恢复到 90% 会提前结束保持。 */
+    private static final long VOXEL_FOG_HOLD_NS = 12_000_000_000L;
 
     /** 一个已拼进共享缓冲的区块/超级块：顶点偏移、面数和世界 AABB。 */
     private static final class MeshGpu {
@@ -1734,8 +1751,20 @@ public final class Dx12LodRenderer {
         // 上留下一条天空蓝带。LodFogRange 负责取较小值，这里再做每帧 8 格的缓动，
         // 避免环数一跳雾墙就整体前后跳一下。
         float fogTarget = LodFogRange.far(this.voxelCoverRadius, geomRadius);
+        if (this.voxelFogHoldUntilNanos != 0L) {
+            // 覆盖长回到当前雾距的 90% 就提前解除保持；超时（12s）强制解除，
+            // 防止世界真的没数据时永远维持一个没有几何的大视距。
+            if (this.voxelCoverRadius >= this.voxelFogRadius * 0.9f
+                || System.nanoTime() >= this.voxelFogHoldUntilNanos) {
+                this.voxelFogHoldUntilNanos = 0L;
+            }
+        }
+        boolean fogHold = this.voxelFogHoldUntilNanos != 0L;
         if (this.voxelFogRadius <= 0.0f) {
             this.voxelFogRadius = fogTarget;
+        } else if (fogTarget < this.voxelFogRadius && fogHold) {
+            // 缓存刚被清空、网格还在重建：保持当前雾距，不要把远景收成一堵白墙。
+            // 重建期间覆盖半径从 0 一路长回来，等它追上再恢复正常的收缩逻辑。
         } else if (fogTarget < this.voxelFogRadius) {
             // 覆盖变小时每帧最多收 16 格，不再一帧跳到新值：后台补网格的瞬间
             // 覆盖算小了一次，雾就整段收进来、下一帧又推回去，看起来像远景被
@@ -1975,6 +2004,23 @@ public final class Dx12LodRenderer {
     }
 
     /**
+     * 取（或懒创建）一个网格的 GPU 描述。AABB 和面数只和网格本身有关，缓存后
+     * 每帧只更新顶点偏移，避免上万次对象分配。
+     */
+    private MeshGpu voxelGpuFor(LodVoxelMesher.Mesh mesh,
+                                double minX, double minY, double minZ,
+                                double maxX, double maxY, double maxZ) {
+        MeshGpu gpu = this.voxelGpuByMesh.get(mesh);
+        if (gpu == null) {
+            gpu = new MeshGpu(mesh, 0, 0,
+                mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), mesh.paneFaces(),
+                true, minX, minY, minZ, maxX, maxY, maxZ);
+            this.voxelGpuByMesh.put(mesh, gpu);
+        }
+        return gpu;
+    }
+
+    /**
      * 重拼体素 LOD 的顶点缓冲。
      *
      * <p>区块网格在后台线程上建好并缓存，这里只做「按距离由近到远拼接」。还没建好的
@@ -1994,7 +2040,12 @@ public final class Dx12LodRenderer {
         // 旧存档的，必须整份丢掉，否则会整片错位。
         int generation = cache.generation();
         if (generation != this.voxelBuiltGeneration) {
+            // 清空的是网格缓存，不是雾距：记住当前雾距，重建期间先保持住，
+            // 否则覆盖半径 2048 → 0 会让雾一路收到 256 格，远景被白雾糊住。
+            float keepFog = this.voxelFogRadius;
             clearVoxelCover();
+            this.voxelFogRadius = keepFog;
+            this.voxelFogHoldUntilNanos = System.nanoTime() + VOXEL_FOG_HOLD_NS;
             this.voxelBuiltGeneration = generation;
             this.voxelBuiltCompleted = -1;
             this.voxelBuiltRadius = -1;
@@ -2172,9 +2223,7 @@ public final class Dx12LodRenderer {
                     // 重复的透明板（Voxy 不在原版视距内画 LOD 半透明，正是为此）。
                     // 不透明面的深度是有效的，遮罩能精确让原版赢，留它们只作为
                     // 原版偶尔漏 section 时的地面兜底。
-                    this.voxelSelectedGpu.add(new MeshGpu(mesh, 0, 0,
-                        mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), mesh.paneFaces(),
-                        true,
+                    this.voxelSelectedGpu.add(this.voxelGpuFor(mesh,
                         worldChunkX * 16.0, minBuildY, worldChunkZ * 16.0,
                         worldChunkX * 16.0 + 16.0, maxBuildY, worldChunkZ * 16.0 + 16.0));
                 }
@@ -2255,9 +2304,7 @@ public final class Dx12LodRenderer {
                     totalFaces += mesh.faces();
                     int superWorldX = (camSuperX + dx) * 64;
                     int superWorldZ = (camSuperZ + dz) * 64;
-                    this.voxelSelectedGpu.add(new MeshGpu(mesh, 0, 0,
-                        mesh.opaqueFaces(), mesh.waterFaces(), mesh.glassFaces(), mesh.paneFaces(),
-                        true,
+                    this.voxelSelectedGpu.add(this.voxelGpuFor(mesh,
                         superWorldX, minBuildY, superWorldZ,
                         superWorldX + 64.0, maxBuildY, superWorldZ + 64.0));
                 }
@@ -2311,6 +2358,7 @@ public final class Dx12LodRenderer {
             int offset = entry.getValue();
             int countVerts = entry.getKey().faces() * 4;
             this.freeVoxelRange(offset, countVerts);
+            this.voxelGpuByMesh.remove(entry.getKey());
             it.remove();
         }
         // 预检碎片：free list 里的小段可能接不上新网格，bump 指针继续增长会越过
@@ -2539,7 +2587,8 @@ public final class Dx12LodRenderer {
                 farFaces += gpu.opaqueFaces + gpu.glassDrawFaces;
             }
         }
-        LOGGER.info("[lod] 体素: 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 帧={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+            String.format(java.util.Locale.ROOT, "%.1f", Dx12RenderProf.frameMs()),
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
             this.voxelDrawnFarOuterRing, this.voxelFaceCount, glassFaces, untexturedFaces,
             nearMeshes, farMeshes, nearFaces, farFaces, this.voxelRelayoutCount,
@@ -2572,6 +2621,7 @@ public final class Dx12LodRenderer {
         this.voxelFreeRanges.clear();
         this.voxelUploadScratch.clear();
         this.voxelCurrentMeshes.clear();
+        this.voxelGpuByMesh.clear();
         this.voxelPersistentUsed = 0;
         this.voxelCoverRadius = 0.0f;
         this.voxelFogRadius = 0.0f;

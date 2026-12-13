@@ -1,53 +1,70 @@
 package com.xgdt.dx12.lod;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 import org.junit.jupiter.api.Test;
 
 /**
  * 体素锚点稳定性回归测试。
  *
- * <p>锚点吸附到 16384 方块的格子原点后，相机可能本来就离锚点很远（格子边缘）。
- * 以前 {@code ensureAnchor} 用「相机到锚点距离 &lt; 8192」做早退，这种位置下条件
- * 永远不成立，于是每帧都重新吸附到同一个锚点、清空全部网格缓存并递增代次 ——
- * 表现就是玩家飞回旧区域以后近处地形整片消失。
- *
- * <p>这个测试只验证「同一个格子内重复调用不改变锚点/代次」。
+ * <p>锚点必须是「相对相机」的：只要相机没离开当前锚点 {@code ANCHOR_LIMIT} 格，
+ * 就不能换锚点/清缓存。旧实现把锚点吸附到全局 16384 网格，世界原点正好是格子
+ * 边界，相机在 z=0 附近走一步（0 → -1）锚点就在 0 和 -16384 之间来回跳，每次
+ * 都清空整份网格缓存 —— 近处地形看起来在反复「全量重载」，雾也跟着收到 256 格。
  */
 class LodVoxelCacheAnchorTest {
 
     @Test
-    void sameSnapCellDoesNotInvalidateCache() {
+    void originBoundaryDoesNotFlipAnchor() {
         LodVoxelCache cache = LodVoxelCache.getInstance();
-        // 相机落在 z = -16384 这一格里，但离格子原点 15000 格（旧实现会每帧重建）。
-        cache.ensureAnchor(120, -16384 + 15000);
+        cache.ensureAnchor(0, 0);
         int anchorX = cache.anchorX();
         int anchorZ = cache.anchorZ();
         int generation = cache.generation();
 
-        // 同一格内移动：不能再清缓存。
-        for (int i = 0; i < 8; i++) {
-            cache.ensureAnchor(120 + i, -16384 + 15000 + i);
+        // 相机在 z=0 附近来回走：旧实现每次跨过 0 都会 0 ↔ -16384 跳一次。
+        for (int i = 0; i < 16; i++) {
+            cache.ensureAnchor(0, -i);
+            cache.ensureAnchor(0, i);
         }
-        assertEquals(anchorX, cache.anchorX(), "同一吸附格内锚点 X 不应变化");
-        assertEquals(anchorZ, cache.anchorZ(), "同一吸附格内锚点 Z 不应变化");
-        assertEquals(generation, cache.generation(), "同一吸附格内不应递增代次/清缓存");
+        assertEquals(anchorX, cache.anchorX(), "原点附近来回移动不应换锚点 X");
+        assertEquals(anchorZ, cache.anchorZ(), "原点附近来回移动不应换锚点 Z");
+        assertEquals(generation, cache.generation(), "原点附近来回移动不应清空缓存");
     }
 
     @Test
-    void crossingSnapCellMovesAnchorOnce() {
+    void smallMovementKeepsAnchor() {
         LodVoxelCache cache = LodVoxelCache.getInstance();
-        cache.ensureAnchor(0, 0);
+        cache.ensureAnchor(500_000, 500_000);
+        int anchorX = cache.anchorX();
+        int anchorZ = cache.anchorZ();
         int generation = cache.generation();
 
-        // 跨过 +16384 边界：锚点换到新格子，代次只涨一次。
-        cache.ensureAnchor(0, 16384 + 5);
-        assertEquals(16384, cache.anchorZ(), "跨格后锚点应吸附到新格原点");
-        assertEquals(generation + 1, cache.generation(), "跨格应只递增一次代次");
+        for (int i = 1; i <= 64; i++) {
+            cache.ensureAnchor(500_000 + i * 100, 500_000 - i * 100);
+        }
+        assertEquals(anchorX, cache.anchorX(), "锚点 8192 格内移动不应换锚点 X");
+        assertEquals(anchorZ, cache.anchorZ(), "锚点 8192 格内移动不应换锚点 Z");
+        assertEquals(generation, cache.generation(), "锚点 8192 格内移动不应清空缓存");
+    }
 
-        // 之后在新格里继续移动，不应再变。
-        cache.ensureAnchor(0, 16384 + 15000);
-        assertEquals(16384, cache.anchorZ());
+    @Test
+    void farMovementMovesAnchorOnce() {
+        LodVoxelCache cache = LodVoxelCache.getInstance();
+        cache.ensureAnchor(-900_000, -900_000);
+        int anchorX = cache.anchorX();
+        int generation = cache.generation();
+
+        // 超过 8192：换到相机所在的 64 方块格，代次只涨一次。
+        cache.ensureAnchor(-900_000 + 9000, -900_000);
+        int expected = Math.floorDiv(-900_000 + 9000, 64) * 64;
+        assertEquals(expected, cache.anchorX(), "换锚点后应对齐到相机所在的 64 方块格");
+        assertNotEquals(anchorX, cache.anchorX(), "超过 8192 应换锚点");
+        assertEquals(generation + 1, cache.generation(), "换锚点只应递增一次代次");
+
+        // 换完就在相机脚下，继续走一段不能再换。
+        cache.ensureAnchor(-900_000 + 9000 + 2000, -900_000);
         assertEquals(generation + 1, cache.generation());
     }
 }

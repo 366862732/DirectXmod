@@ -43,8 +43,21 @@ public final class LodVoxelCache {
     private static final int WORKERS = 6;
     /** 待建队列上限。 */
     private static final int QUEUE_LIMIT = 16384;
-    /** 顶点坐标锚点对齐粒度（方块）。相机跨过这个粒度的格子边界才换锚点。 */
-    private static final int ANCHOR_SNAP = 16384;
+    /**
+     * 换锚点时对齐到相机所在的 64 方块格，和远景超块边界重合。
+     */
+    private static final int ANCHOR_ALIGN = 64;
+    /**
+     * 相机离当前锚点超过这个距离（任一轴）才换锚点。
+     *
+     * <p>以前锚点吸附在 16384 的<b>全局网格</b>上，世界原点正好是格子边界：
+     * 相机在 z=0 附近走一步（0 → -1），锚点就在 0 和 -16384 之间反复跳，
+     * 每次跳都清空整份网格缓存、雾跟着收到 256 格 —— 画面就是近处地形反复
+     * 「全量重载」并被白雾盖住。现在锚点是<b>相对相机</b>的：只有离当前锚点
+     * 超过 8192 才换一次，换完新锚点就在相机脚下（距离 0），不会来回抖。
+     * 8192 + 远景 2048 仍在 float 精确范围内（约 0.001 格）。
+     */
+    private static final int ANCHOR_LIMIT = 8192;
 
     private record Key(int x, int z, int shift) {
     }
@@ -160,19 +173,23 @@ public final class LodVoxelCache {
     }
 
     /**
-     * 保证锚点在相机附近（{@link #ANCHOR_SNAP} 方块对齐）。走远了才换锚点并清空缓存，
-     * 因此正常游玩时顶点缓存一直有效。
+     * 保证锚点在相机附近；只有离当前锚点超过 {@link #ANCHOR_LIMIT} 才换锚点并清空缓存。
+     *
+     * <p>锚点不再吸附到全局 16384 网格（世界原点就是格子边界，相机在 z=0
+     * 附近走一步就会 0 ↔ -16384 来回跳、整份缓存反复重载），而是以相机
+     * 所在的 64 方块格为新锚点。换完距离立即回到 0，之后只要不飞出去
+     * 8192 格，缓存就一直有效。
      */
     public void ensureAnchor(int cameraBlockX, int cameraBlockZ) {
-        // 新锚点 = 相机所在的 16384 方块格原点。只要格子没变就绝不能清缓存。
-        //
-        // 以前这里比较的是「相机到锚点的距离 < ANCHOR_SLACK(8192)」。锚点刚吸附到
-        // 格子原点时相机可能已经在格子边缘（离锚点 8000~16384），这个判断会永远
-        // 不成立，于是每一帧都重新吸附到<b>同一个</b>锚点并清空全部网格缓存 ——
-        // 玩家飞回旧区域后近处地形就整片消失。改用「吸附后的格子是否变化」判断，
-        // 只有真正跨过 16384 方块边界时才换锚点。
-        int snapX = Math.floorDiv(cameraBlockX, ANCHOR_SNAP) * ANCHOR_SNAP;
-        int snapZ = Math.floorDiv(cameraBlockZ, ANCHOR_SNAP) * ANCHOR_SNAP;
+        int curX = this.anchorX;
+        int curZ = this.anchorZ;
+        if (curX != Integer.MIN_VALUE
+            && Math.abs(cameraBlockX - curX) <= ANCHOR_LIMIT
+            && Math.abs(cameraBlockZ - curZ) <= ANCHOR_LIMIT) {
+            return;
+        }
+        int snapX = Math.floorDiv(cameraBlockX, ANCHOR_ALIGN) * ANCHOR_ALIGN;
+        int snapZ = Math.floorDiv(cameraBlockZ, ANCHOR_ALIGN) * ANCHOR_ALIGN;
         if (this.anchorX == snapX && this.anchorZ == snapZ) {
             return;
         }

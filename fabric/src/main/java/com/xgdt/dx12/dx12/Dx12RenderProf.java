@@ -70,7 +70,16 @@ public final class Dx12RenderProf {
     private static int frames;
     private static boolean samplerStarted;
 
+    /** 常开的帧间隔平滑值（毫秒）：prof 关闭时也给 LOD 诊断行一个 FPS 参考。 */
+    private static long idleLastFrameNs;
+    private static volatile double smoothFrameMs;
+
     private Dx12RenderProf() {}
+
+    /** 最近一段时间的平均帧间隔（毫秒，指数平滑）；没有数据时返回 0。 */
+    public static double frameMs() {
+        return smoothFrameMs;
+    }
 
     public static void begin(int stage) {
         if (ENABLED) {
@@ -86,6 +95,13 @@ public final class Dx12RenderProf {
 
     /** 帧首：累计相邻帧起始的时间差（即真实 frameInterval）。 */
     public static void frameStart() {
+        long now = System.nanoTime();
+        // 常开：LOD 诊断行用平滑帧间隔判断「帧率低是 CPU 还是纯粹 GPU 慢」。
+        if (idleLastFrameNs != 0L) {
+            double dt = (now - idleLastFrameNs) / 1_000_000.0;
+            smoothFrameMs = smoothFrameMs <= 0.0 ? dt : smoothFrameMs * 0.9 + dt * 0.1;
+        }
+        idleLastFrameNs = now;
         if (!ENABLED) {
             return;
         }
@@ -94,7 +110,6 @@ public final class Dx12RenderProf {
             Dx12StackSampler.attach();
             Dx12StackSampler.start();
         }
-        long now = System.nanoTime();
         if (lastFrameStartNs != 0L) {
             accIntervalNs += now - lastFrameStartNs;
         }
