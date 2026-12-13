@@ -1,0 +1,65 @@
+name: Build 26.2 (main)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-26.2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build gl4dx12 for Minecraft 26.2
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: fabric
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      # 用 setup-gradle 自带的分发，绕开 wrapper 里配置的国内镜像（GitHub runner 访问不到）
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.1'
+
+      # 测试里 Dx12DeviceTest 需要真实 D3D12 设备/窗口，runner 上没有 GPU，
+      # 所以 CI 只做编译 + 打包，测试留在本机跑。
+      - name: Build (compile + jar, tests need a GPU)
+        run: gradle assemble -x test --no-daemon --console=plain
+
+      - name: Show build stamp
+        shell: powershell
+        run: |
+          $jar = Get-ChildItem build/libs/*.jar | Select-Object -First 1
+          Write-Host "jar: $($jar.Name) $($jar.Length) bytes"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($jar.FullName)
+          $entry = $zip.Entries | Where-Object { $_.FullName -eq 'dx12-build.properties' }
+          if ($entry) {
+            $reader = New-Object System.IO.StreamReader($entry.Open())
+            Write-Host $reader.ReadToEnd()
+            $reader.Close()
+          }
+          $zip.Dispose()
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: gl4dx12-26.2
+          path: fabric/build/libs/*.jar
+          if-no-files-found: error
