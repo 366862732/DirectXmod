@@ -4807,7 +4807,7 @@ public final class Dx12LodRenderer {
         // 日出日落的橙红混色都算进去了。只取 sky.skyColor 的话，日落时天空是橙的、
         // 远景雾是蓝灰的，地平线上会出现一条硬邦邦的色带（截图里那道橙色/蓝灰分界）。
         // 找不到渲染状态时才退回天空色。
-        if (sky != null) {
+        if (sky != null && sky.skyColor != null) {
             fogR = sky.skyColor.x();
             fogG = sky.skyColor.y();
             fogB = sky.skyColor.z();
@@ -4868,9 +4868,9 @@ public final class Dx12LodRenderer {
             return Math.min(1.0f, Math.max(MIN_BRIGHTNESS, lightmap.skyFactor));
         }
         SkyRenderState sky = levelState == null ? null : levelState.skyRenderState;
-        float r = sky == null ? 0x80 / 255.0f : sky.skyColor.x();
-        float g = sky == null ? 0x90 / 255.0f : sky.skyColor.y();
-        float b = sky == null ? 0xC0 / 255.0f : sky.skyColor.z();
+        float r = sky == null || sky.skyColor == null ? 0x80 / 255.0f : sky.skyColor.x();
+        float g = sky == null || sky.skyColor == null ? 0x90 / 255.0f : sky.skyColor.y();
+        float b = sky == null || sky.skyColor == null ? 0xC0 / 255.0f : sky.skyColor.z();
         float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
         return Math.min(1.0f, Math.max(MIN_BRIGHTNESS, luma));
     }

@@ -998,9 +998,12 @@ public final class Dx12ShaderPackRenderer {
         buffer.putFloat(base + 84, sky == null ? 0.0f : sky.starBrightness);
         buffer.putFloat(base + 88, sky == null ? 1.0f : sky.rainBrightness);
         buffer.putFloat(base + 92, sky == null ? 0.0f : sky.skybox.ordinal());
-        putArgb(buffer, base + 96, sky == null ? 0 : packRgb(sky.skyColor),
+        putArgb(buffer, base + 96,
+            sky == null || sky.skyColor == null ? 0 : packRgb(sky.skyColor),
             sky == null ? 0.0f : sky.endFlashIntensity);
-        putArgb(buffer, base + 112, sky == null ? 0 : packArgb(sky.sunriseAndSunsetColor), 1.0f);
+        putArgb(buffer, base + 112,
+            sky == null || sky.sunriseAndSunsetColor == null ? 0
+                : packArgb(sky.sunriseAndSunsetColor), 1.0f);
 
         // Misc：视距 / 云层高度 / 月亮角 / 星空角
         buffer.putFloat(base + 128, camera == null ? 256.0f : camera.depthFar);
