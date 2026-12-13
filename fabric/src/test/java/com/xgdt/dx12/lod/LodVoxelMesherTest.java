@@ -323,6 +323,52 @@ class LodVoxelMesherTest {
     }
 
     @Test
+    void doorTrapdoorAndGateEmitThinPanels() {
+        // 朝北关着的门：一整片 3/16 厚的门板，6 个面，且所有顶点都贴在 z 边缘。
+        LodVoxelMesher.Mesh door = LodVoxelMesher.mesh(
+            new Builder().putShape(5, 64, 5, 0x7A5A3A, "minecraft:oak_door",
+                LodVoxelMesher.doorShape(0, false)).build(),
+            0, 0, 0, 0, 0);
+        assertEquals(6, door.faces(), "关着的门应该是一整片 6 个面");
+        assertTrue(maxZ(door) <= 0.19f, "门板厚度必须是 3/16");
+
+        // 下半格关着的活板门：3/16 厚的水平板。
+        LodVoxelMesher.Mesh trapdoor = LodVoxelMesher.mesh(
+            new Builder().putShape(5, 64, 5, 0x7A5A3A, "minecraft:oak_trapdoor",
+                LodVoxelMesher.trapdoorShape(false, false, 0)).build(),
+            0, 0, 0, 0, 0);
+        assertEquals(6, trapdoor.faces(), "关着的活板门应该是一整片 6 个面");
+        assertTrue(maxY(trapdoor) <= 0.19f, "活板门板厚度必须是 3/16");
+
+        // 栅栏门：两端立柱 + 两根横杆，面数明显多于整格。
+        LodVoxelMesher.Mesh gate = LodVoxelMesher.mesh(
+            new Builder().putShape(5, 64, 5, 0x9A7A4A, "minecraft:oak_fence_gate",
+                LodVoxelMesher.gateShape(0, false)).build(),
+            0, 0, 0, 0, 0);
+        assertTrue(gate.faces() > 6, "栅栏门应该有立柱和横杆，不止 6 个面");
+    }
+
+    /** 网格里最大的 y（相对原点）——用来验证薄片厚度。 */
+    private static float maxY(LodVoxelMesher.Mesh mesh) {
+        ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        float max = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < mesh.faces() * 4; i++) {
+            max = Math.max(max, buffer.getFloat(i * LodVoxelMesher.VERTEX_STRIDE + 4));
+        }
+        return max - 64.0f;
+    }
+
+    /** 网格里最大的 z（相对方块坐标 5）。 */
+    private static float maxZ(LodVoxelMesher.Mesh mesh) {
+        ByteBuffer buffer = ByteBuffer.wrap(mesh.vertices()).order(ByteOrder.LITTLE_ENDIAN);
+        float max = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < mesh.faces() * 4; i++) {
+            max = Math.max(max, buffer.getFloat(i * LodVoxelMesher.VERTEX_STRIDE + 8));
+        }
+        return max - 5.0f;
+    }
+
+    @Test
     void singleBlockEmitsSixFaces() {
         LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
             new Builder().put(5, 64, 5, 0x808080).build(), 0, 0, 0, 0, 0);

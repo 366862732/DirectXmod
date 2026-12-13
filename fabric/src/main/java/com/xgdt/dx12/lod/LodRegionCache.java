@@ -1771,7 +1771,9 @@ public final class LodRegionCache {
         if (name.endsWith("_wall")) {
             return LodVoxelMesher.SHAPE_WALL;
         }
-        if (!name.endsWith("_slab") && !name.endsWith("_stairs")) {
+        if (!name.endsWith("_slab") && !name.endsWith("_stairs")
+            && !name.endsWith("_door") && !name.endsWith("_trapdoor")
+            && !name.endsWith("_fence_gate")) {
             return LodVoxelMesher.SHAPE_CUBE;
         }
         try {
@@ -1832,6 +1834,42 @@ public final class LodRegionCache {
                     == net.minecraft.world.level.block.state.properties.Half.TOP;
                 return LodVoxelMesher.stairsShape(facing, top);
             }
+            if (block instanceof net.minecraft.world.level.block.DoorBlock) {
+                int facing = switch (state.getValue(
+                        net.minecraft.world.level.block.DoorBlock.FACING)) {
+                    case NORTH -> 0;
+                    case SOUTH -> 1;
+                    case WEST -> 2;
+                    default -> 3;
+                };
+                return LodVoxelMesher.doorShape(
+                    facing, state.getValue(net.minecraft.world.level.block.DoorBlock.OPEN));
+            }
+            if (block instanceof net.minecraft.world.level.block.TrapDoorBlock) {
+                int facing = switch (state.getValue(
+                        net.minecraft.world.level.block.TrapDoorBlock.FACING)) {
+                    case NORTH -> 0;
+                    case SOUTH -> 1;
+                    case WEST -> 2;
+                    default -> 3;
+                };
+                boolean top = state.getValue(
+                    net.minecraft.world.level.block.TrapDoorBlock.HALF)
+                    == net.minecraft.world.level.block.state.properties.Half.TOP;
+                return LodVoxelMesher.trapdoorShape(top, state.getValue(
+                    net.minecraft.world.level.block.TrapDoorBlock.OPEN), facing);
+            }
+            if (block instanceof net.minecraft.world.level.block.FenceGateBlock) {
+                int facing = switch (state.getValue(
+                        net.minecraft.world.level.block.FenceGateBlock.FACING)) {
+                    case NORTH -> 0;
+                    case SOUTH -> 1;
+                    case WEST -> 2;
+                    default -> 3;
+                };
+                return LodVoxelMesher.gateShape(
+                    facing, state.getValue(net.minecraft.world.level.block.FenceGateBlock.OPEN));
+            }
         } catch (Throwable ignored) {
         }
         return LodVoxelMesher.SHAPE_CUBE;
@@ -1864,10 +1902,12 @@ public final class LodRegionCache {
                 || name.endsWith("glass") || name.endsWith("glass_pane")) {
                 solid = true;
             } else if (name.endsWith("_slab") || name.endsWith("_stairs")
-                || name.endsWith("_fence") || name.endsWith("_wall")) {
-                // 体素 LOD 没有 block model，台阶/半砖/栅栏/墙先按整格处理。
-                // 至少它们不会消失成空洞或一条平墙；精确形状需要 Voxy 那种
-                // ModelFactory + 软件光栅化，后续再补。
+                || name.endsWith("_fence") || name.endsWith("_wall")
+                || name.endsWith("_door") || name.endsWith("_trapdoor")
+                || name.endsWith("_fence_gate")) {
+                // 这些方块原版 canOcclude()=false，但 LOD 里必须画出来：
+                // 以前门/活板门/栅栏门整片消失，城市的入口和屋顶看起来是空着的。
+                // 形状由形状表决定（薄片/门板/栅栏门），邻居剔除时不会被当成整格。
                 solid = true;
             } else {
                 Block block = BuiltInRegistries.BLOCK.getValue(Identifier.parse(name));

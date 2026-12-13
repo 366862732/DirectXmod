@@ -104,6 +104,27 @@ public final class LodVoxelMesher {
     public static final byte SHAPE_FENCE = 11;
     /** 墙（cobblestone_wall 一类）：中间立柱 + 按邻居连接方向伸出的矮墙臂。 */
     public static final byte SHAPE_WALL = 12;
+    /** 门：{@code SHAPE_DOOR + facing*2 + (open ? 1 : 0)}，facing 0=N 1=S 2=W 3=E。 */
+    public static final byte SHAPE_DOOR = 13;
+    /** 活板门：+0 关(下半)、+1 关(上半)、+2..5 开(面朝 N/S/W/E)。 */
+    public static final byte SHAPE_TRAPDOOR = 21;
+    /** 栅栏门：{@code SHAPE_GATE + facing*2 + (open ? 1 : 0)}。 */
+    public static final byte SHAPE_GATE = 27;
+
+    public static byte doorShape(int facing, boolean open) {
+        return (byte) (SHAPE_DOOR + (facing & 3) * 2 + (open ? 1 : 0));
+    }
+
+    public static byte trapdoorShape(boolean top, boolean open, int facing) {
+        if (!open) {
+            return (byte) (SHAPE_TRAPDOOR + (top ? 1 : 0));
+        }
+        return (byte) (SHAPE_TRAPDOOR + 2 + (facing & 3));
+    }
+
+    public static byte gateShape(int facing, boolean open) {
+        return (byte) (SHAPE_GATE + (facing & 3) * 2 + (open ? 1 : 0));
+    }
     /** 形状值是否是栅栏/墙（需要按邻居算连接方向）。 */
     public static boolean isConnectedShape(byte shape) {
         return shape == SHAPE_FENCE || shape == SHAPE_WALL;
@@ -942,6 +963,64 @@ public final class LodVoxelMesher {
             boxes.add(post);
             addFenceRails(boxes, conn, 0.375f, 0.5625f);
             addFenceRails(boxes, conn, 0.75f, 0.9375f);
+            return boxes.toArray(new float[0][]);
+        }
+        if (shape >= SHAPE_DOOR && shape < SHAPE_TRAPDOOR) {
+            // 门：3/16 厚的一整片，贴在 facing 那一侧的格边上；打开时转 90°。
+            int idx = shape - SHAPE_DOOR;
+            int facing = idx >> 1;
+            boolean open = (idx & 1) != 0;
+            float t = 0.1875f;
+            if (!open) {
+                return new float[][]{switch (facing) {
+                    case 0 -> new float[]{0f, 0f, 0f, 1f, 1f, t};
+                    case 1 -> new float[]{0f, 0f, 1f - t, 1f, 1f, 1f};
+                    case 2 -> new float[]{0f, 0f, 0f, t, 1f, 1f};
+                    default -> new float[]{1f - t, 0f, 0f, 1f, 1f, 1f};
+                }};
+            }
+            return new float[][]{switch (facing) {
+                case 0 -> new float[]{0f, 0f, 0f, t, 1f, 1f};
+                case 1 -> new float[]{1f - t, 0f, 0f, 1f, 1f, 1f};
+                case 2 -> new float[]{0f, 0f, 0f, 1f, 1f, t};
+                default -> new float[]{0f, 0f, 1f - t, 1f, 1f, 1f};
+            }};
+        }
+        if (shape >= SHAPE_TRAPDOOR && shape < SHAPE_GATE) {
+            // 活板门：关着是 3/16 厚的水平板（贴上半格或下半格），打开是竖直板。
+            int idx = shape - SHAPE_TRAPDOOR;
+            float t = 0.1875f;
+            if (idx == 0) {
+                return new float[][]{{0f, 0f, 0f, 1f, t, 1f}};
+            }
+            if (idx == 1) {
+                return new float[][]{{0f, 1f - t, 0f, 1f, 1f, 1f}};
+            }
+            return new float[][]{switch (idx - 2) {
+                case 0 -> new float[]{0f, 0f, 0f, 1f, 1f, t};
+                case 1 -> new float[]{0f, 0f, 1f - t, 1f, 1f, 1f};
+                case 2 -> new float[]{0f, 0f, 0f, t, 1f, 1f};
+                default -> new float[]{1f - t, 0f, 0f, 1f, 1f, 1f};
+            }};
+        }
+        if (shape >= SHAPE_GATE) {
+            // 栅栏门：两端立柱 + 两根横杆，1.4 格高（原版栅栏门比一格高）。
+            int idx = shape - SHAPE_GATE;
+            int facing = idx >> 1;
+            boolean open = (idx & 1) != 0;
+            boolean alongX = !open ? facing <= 1 : facing >= 2;
+            java.util.ArrayList<float[]> boxes = new java.util.ArrayList<>(6);
+            if (alongX) {
+                boxes.add(new float[]{0f, 0f, 0.375f, 0.125f, 1.4f, 0.625f});
+                boxes.add(new float[]{0.875f, 0f, 0.375f, 1f, 1.4f, 0.625f});
+                boxes.add(new float[]{0.125f, 0.375f, 0.375f, 0.875f, 0.5625f, 0.625f});
+                boxes.add(new float[]{0.125f, 0.75f, 0.375f, 0.875f, 0.9375f, 0.625f});
+            } else {
+                boxes.add(new float[]{0.375f, 0f, 0f, 0.625f, 1.4f, 0.125f});
+                boxes.add(new float[]{0.375f, 0f, 0.875f, 0.625f, 1.4f, 1f});
+                boxes.add(new float[]{0.375f, 0.375f, 0.125f, 0.625f, 0.5625f, 0.875f});
+                boxes.add(new float[]{0.375f, 0.75f, 0.125f, 0.625f, 0.9375f, 0.875f});
+            }
             return boxes.toArray(new float[0][]);
         }
         if (shape == SHAPE_WALL) {
