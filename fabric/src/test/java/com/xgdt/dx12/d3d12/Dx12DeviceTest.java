@@ -184,6 +184,64 @@ public class Dx12DeviceTest {
         Dx12Native.dx12DestroyPipeline(handle);
     }
 
+    /**
+     * GPU 剔除着色器（含 HZB 遮挡分支）必须能编过：它引用 t0/t1 + u0..u4，
+     * 根签名少注册一个寄存器 CreateComputePipelineState 就会失败。
+     */
+    @Test
+    @Order(14)
+    void testVoxelCullShaderCompiles() throws Exception {
+        Class<?> cls = Class.forName("com.xgdt.dx12.dx12.Dx12LodRenderer");
+        java.lang.reflect.Field srcField = cls.getDeclaredField("VOXEL_CULL_SHADER");
+        srcField.setAccessible(true);
+        String src = (String) srcField.get(null);
+        java.lang.reflect.Field constField = cls.getDeclaredField("VOXEL_CULL_CONST_COUNT");
+        constField.setAccessible(true);
+        int constCount = constField.getInt(null);
+        String failure = null;
+        long handle = 0L;
+        try {
+            handle = Dx12Native.dx12CreateComputePipeline(
+                src.getBytes(java.nio.charset.StandardCharsets.UTF_8), 2, 5, constCount);
+        } catch (Throwable t) {
+            failure = t.toString();
+        }
+        System.out.println("[lod-cull] consts=" + constCount + " handle=" + handle
+            + " failure=" + failure);
+        assertNull(failure, "LOD cull compute pipeline compile/create failed: " + failure);
+        assertNotEquals(0L, handle, "LOD cull pipeline handle must be non-zero");
+        // 顺带验证 dispatch 的 JNI 签名（新增 srvViews 参数）：ctx=0 应该返回
+        // "no open command list"，而不是 UnsatisfiedLinkError/参数错位崩溃。
+        String err = Dx12Native.dx12DispatchCompute(0L, handle, new int[constCount],
+            new long[2], new int[2], new int[2], new int[2], new long[2],
+            new long[5], new int[5], new int[5], new int[5], 1, 1, 1);
+        System.out.println("[lod-cull] dispatch err=" + err);
+        assertNotNull(err, "dispatch with ctx=0 must return an error string");
+        Dx12Native.dx12DestroyComputePipeline(handle);
+    }
+
+    /** HZB 深度网格构建着色器：Texture2D.Load + RWStructuredBuffer&lt;float&gt;。 */
+    @Test
+    @Order(15)
+    void testHzbBuildShaderCompiles() throws Exception {
+        java.lang.reflect.Field srcField = Class.forName("com.xgdt.dx12.dx12.Dx12LodRenderer")
+            .getDeclaredField("HZB_BUILD_SHADER");
+        srcField.setAccessible(true);
+        String src = (String) srcField.get(null);
+        String failure = null;
+        long handle = 0L;
+        try {
+            handle = Dx12Native.dx12CreateComputePipeline(
+                src.getBytes(java.nio.charset.StandardCharsets.UTF_8), 1, 1, 4);
+        } catch (Throwable t) {
+            failure = t.toString();
+        }
+        System.out.println("[lod-hzb] handle=" + handle + " failure=" + failure);
+        assertNull(failure, "HZB build compute pipeline compile/create failed: " + failure);
+        assertNotEquals(0L, handle, "HZB build pipeline handle must be non-zero");
+        Dx12Native.dx12DestroyComputePipeline(handle);
+    }
+
     @Test
     @Order(11)
     void testTextureUploadReadback() {

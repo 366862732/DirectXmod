@@ -615,11 +615,14 @@ Dx12ComputePipeline* createComputePipeline(const void* csSource, int csLen,
 void destroyComputePipeline(Dx12ComputePipeline* pipeline);
 
 // buffer 视图（结构化缓冲）。offset/count 以元素为单位，stride = 元素字节数。
+// view 非空时该槽位改为纹理 SRV（复制已有 view 的描述符，并切到 SRV 状态）；
+// 此时 buffer/offset/count/stride 忽略。
 struct ComputeBinding {
     Dx12Object* buffer = nullptr;
     long long offset = 0;
     long long count = 0;
     int stride = 0;
+    Dx12Object* view = nullptr;
 };
 
 // 一次 compute dispatch：写本帧 ring 段的描述符 → 状态过渡 → 设置根签名/PSO/

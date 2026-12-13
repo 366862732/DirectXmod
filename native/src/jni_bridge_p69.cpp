@@ -95,8 +95,8 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DestroyComputePipe
 JNIEXPORT jstring JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DispatchCompute(
     JNIEnv* env, jclass, jlong ctx, jlong pipeline, jintArray constants,
     jlongArray srvBuffers, jintArray srvOffsets, jintArray srvCounts,
-    jintArray srvStrides, jlongArray uavBuffers, jintArray uavOffsets,
-    jintArray uavCounts, jintArray uavStrides,
+    jintArray srvStrides, jlongArray srvViews, jlongArray uavBuffers,
+    jintArray uavOffsets, jintArray uavCounts, jintArray uavStrides,
     jint groupX, jint groupY, jint groupZ) {
     std::vector<int> consts;
     if (constants) {
@@ -106,6 +106,21 @@ JNIEXPORT jstring JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DispatchCompute
     }
     std::vector<ComputeBinding> srvs =
         readBindings(env, srvBuffers, srvOffsets, srvCounts, srvStrides);
+    // srvViews 与 srvBuffers 按索引对齐：非 0 项表示该 SRV 槽位改绑纹理视图
+    // （例如 HZB 深度图），此时 buffer 侧的 count/stride 可以填 0。
+    if (srvViews && !srvs.empty()) {
+        const jsize vn = env->GetArrayLength(srvViews);
+        if (vn >= (jsize)srvs.size()) {
+            std::vector<jlong> views((size_t)srvs.size());
+            env->GetLongArrayRegion(srvViews, 0, (jsize)srvs.size(), views.data());
+            for (size_t i = 0; i < srvs.size(); ++i) {
+                if (views[i] != 0) {
+                    srvs[i].view = toObject(views[i]);
+                    srvs[i].buffer = nullptr;
+                }
+            }
+        }
+    }
     std::vector<ComputeBinding> uavs =
         readBindings(env, uavBuffers, uavOffsets, uavCounts, uavStrides);
 

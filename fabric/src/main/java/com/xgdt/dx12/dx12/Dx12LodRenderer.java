@@ -694,15 +694,17 @@ public final class Dx12LodRenderer {
      * 计数缓冲。主线程只发一次 {@code ExecuteIndirect}，用 GPU 计数决定实际画多少，
      * 完全不回读。
      *
-     * <p>常量布局（24 个 32 位）：
+     * <p>常量布局（28 个 32 位）：
      * <ul>
      *   <li>0..15  {@code ViewProj}（和体素绘制完全同一份矩阵，只含旋转和投影，不含平移）；</li>
      *   <li>16..18 相机世界坐标 x/y/z；</li>
      *   <li>19     填充位（{@code CameraPos.w}）；</li>
      *   <li>20     区块条目数（{@code Counts.x}）；</li>
-     *   <li>21     模式：0 = 清计数，1 = 剔除（{@code Counts.y}）；</li>
+     *   <li>21     模式：0 = 清计数，1 = 只剔近圈，2 = 只剔远景 + HZB，3 = 全部，4 = 只剔远景（{@code Counts.y}）；</li>
      *   <li>22     最大命令数 / 参数缓冲容量（{@code Counts.z}）；</li>
-     *   <li>23     保留（{@code Counts.w}）。</li>
+     *   <li>23     保留（{@code Counts.w}）；</li>
+     *   <li>24..25 深度网格宽/高（{@code Hzb.xy}）；</li>
+     *   <li>26..27 保留。</li>
      * </ul>
      *
      * <p><b>16..18 必须是相机坐标，不能传体素缓存锚点</b>：条目里的 AABB 是
@@ -718,6 +720,7 @@ public final class Dx12LodRenderer {
         + "    float4x4 ViewProj;\n"
         + "    float4   CameraPos;\n"
         + "    uint4    Counts;\n"
+        + "    uint4    Hzb;\n"
         + "};\n"
         + "struct Entry\n"
         + "{\n"
@@ -726,22 +729,40 @@ public final class Dx12LodRenderer {
         + "    uint4  meta;\n"
         + "};\n"
         + "StructuredBuffer<Entry> Entries : register(t0);\n"
+        + "StructuredBuffer<float> DepthGrid : register(t1);\n"
         + "RWStructuredBuffer<uint> OpaqueArgs : register(u0);\n"
         + "RWStructuredBuffer<uint> GlassArgs  : register(u1);\n"
-        + "RWStructuredBuffer<uint> Counters   : register(u2);\n"
+        + "RWStructuredBuffer<uint> FarOpaqueArgs : register(u2);\n"
+        + "RWStructuredBuffer<uint> FarGlassArgs  : register(u3);\n"
+        + "RWStructuredBuffer<uint> Counters      : register(u4);\n"
         + "[numthreads(64,1,1)]\n"
         + "void main(uint3 tid : SV_DispatchThreadID)\n"
         + "{\n"
-        + "    // 模式 0：单线程把两个计数清零。必须单独一次 dispatch，\n"
+        + "    // 模式 0：单线程把四个计数清零。必须单独一次 dispatch，\n"
         + "    // 同一次 dispatch 里没有全局栅栏，清零和累加会竞态。\n"
         + "    if (Counts.y == 0)\n"
         + "    {\n"
-        + "        if (tid.x == 0) { Counters[0] = 0; Counters[1] = 0; }\n"
+        + "        if (tid.x == 0)\n"
+        + "        {\n"
+        + "            Counters[0] = 0; Counters[1] = 0;\n"
+        + "            Counters[2] = 0; Counters[3] = 0;\n"
+        + "        }\n"
         + "        return;\n"
         + "    }\n"
         + "    uint i = tid.x;\n"
         + "    if (i >= Counts.x) return;\n"
         + "    Entry e = Entries[i];\n"
+        + "    // 近圈按 16 方块区块建网，远景按 64 方块超块建网；条目 AABB 两侧各\n"
+        + "    // 外扩了 CULL_MARGIN=2，所以按 40 分开两种网格是安全的。\n"
+        + "    float widthX = e.boxMax.x - e.boxMin.x;\n"
+        + "    bool isNear = widthX <= 40.0;\n"
+        + "    // 1 = 只画近圈（视锥），2 = 只画远景 + HZB 遮挡，\n"
+        + "    // 3 = 全部（视锥），4 = 只画远景（视锥，HZB 不可用时兜底）。\n"
+        + "    if (Counts.y == 1 && !isNear) return;\n"
+        + "    if (Counts.y == 2 && isNear) return;\n"
+        + "    if (Counts.y == 4 && isNear) return;\n"
+        + "    bool farRing = (Counts.y == 2 || Counts.y == 4);\n"
+        + "    uint counterBase = farRing ? 2u : 0u;\n"
         + "    float3 mn = e.boxMin.xyz - CameraPos.xyz;\n"
         + "    float3 mx = e.boxMax.xyz - CameraPos.xyz;\n"
         + "    // 把 8 个角点都变换到裁剪空间，再取每个分量的 min/max。\n"
@@ -767,31 +788,112 @@ public final class Dx12LodRenderer {
         + "    if (cmax.x + cmax.w < 0.0) return;   // 全在左平面外\n"
         + "    if (cmin.y - cmax.w > 0.0) return;   // 全在上平面外\n"
         + "    if (cmax.y + cmax.w < 0.0) return;   // 全在下平面外\n"
+        + "    // HZB：深度网格来自本帧先画好的近圈几何（反向 Z，0 = 天空/无穷远）。\n"
+        + "    // 只有当区块投影矩形内的「最远表面」仍然比区块最近角更近时，\n"
+        + "    // 才说明整块都被更近的几何挡住——保守判定，多画不误剔。\n"
+        + "    if (Counts.y == 2)\n"
+        + "    {\n"
+        + "        // 只有 8 个角全在近平面之前才做遮挡测试：跨相机的区块\n"
+        + "        // 投影会翻号，直接放弃（它们本来就在眼前，剔了最显眼）。\n"
+        + "        if (c0.w > 1e-6 && c1.w > 1e-6 && c2.w > 1e-6 && c3.w > 1e-6\n"
+        + "            && c4.w > 1e-6 && c5.w > 1e-6 && c6.w > 1e-6 && c7.w > 1e-6)\n"
+        + "        {\n"
+        + "            float2 p0 = c0.xy / c0.w;\n"
+        + "            float2 p1 = c1.xy / c1.w;\n"
+        + "            float2 p2 = c2.xy / c2.w;\n"
+        + "            float2 p3 = c3.xy / c3.w;\n"
+        + "            float2 p4 = c4.xy / c4.w;\n"
+        + "            float2 p5 = c5.xy / c5.w;\n"
+        + "            float2 p6 = c6.xy / c6.w;\n"
+        + "            float2 p7 = c7.xy / c7.w;\n"
+        + "            float2 pmin = min(min(min(p0, p1), min(p2, p3)),\n"
+        + "                              min(min(p4, p5), min(p6, p7)));\n"
+        + "            float2 pmax = max(max(max(p0, p1), max(p2, p3)),\n"
+        + "                              max(max(p4, p5), max(p6, p7)));\n"
+        + "            // NDC → 屏幕 [0,1]（y 朝下，和深度图一致）。\n"
+        + "            float2 s0 = float2(pmin.x * 0.5 + 0.5, 0.5 - pmax.y * 0.5);\n"
+        + "            float2 s1 = float2(pmax.x * 0.5 + 0.5, 0.5 - pmin.y * 0.5);\n"
+        + "            if (s1.x > 0.0 && s0.x < 1.0 && s1.y > 0.0 && s0.y < 1.0)\n"
+        + "            {\n"
+        + "                s0 = saturate(s0);\n"
+        + "                s1 = saturate(s1);\n"
+        + "                // 向外多取一格：边界上的遮挡关系不精确，宁可少剔。\n"
+        + "                int gx0 = max((int)floor(s0.x * Hzb.x) - 1, 0);\n"
+        + "                int gy0 = max((int)floor(s0.y * Hzb.y) - 1, 0);\n"
+        + "                int gx1 = min((int)ceil (s1.x * Hzb.x) + 1, (int)Hzb.x - 1);\n"
+        + "                int gy1 = min((int)ceil (s1.y * Hzb.y) + 1, (int)Hzb.y - 1);\n"
+        + "                // 屏幕占比过大的区块不做（近距离大块，读了也剔不掉，\n"
+        + "                // 反而把循环次数拉满）。\n"
+        + "                if (gx1 >= gx0 && gy1 >= gy0\n"
+        + "                    && (gx1 - gx0) <= 48 && (gy1 - gy0) <= 48)\n"
+        + "                {\n"
+        + "                    float nearest = max(max(max(c0.z / c0.w, c1.z / c1.w),\n"
+        + "                                            max(c2.z / c2.w, c3.z / c3.w)),\n"
+        + "                                        max(max(c4.z / c4.w, c5.z / c5.w),\n"
+        + "                                            max(c6.z / c6.w, c7.z / c7.w)));\n"
+        + "                    float covered = 1.0;\n"
+        + "                    for (int gy = gy0; gy <= gy1; ++gy)\n"
+        + "                    {\n"
+        + "                        int row = gy * (int)Hzb.x;\n"
+        + "                        for (int gx = gx0; gx <= gx1; ++gx)\n"
+        + "                        {\n"
+        + "                            covered = min(covered, DepthGrid[row + gx]);\n"
+        + "                        }\n"
+        + "                    }\n"
+        + "                    // 反向 Z：covered > nearest 表示矩形里最远的表面都比\n"
+        + "                    // 区块最近角更近。留 1% 余量吸收深度精度/边界误差。\n"
+        + "                    if (covered > nearest * 1.01) return;\n"
+        + "                }\n"
+        + "            }\n"
+        + "        }\n"
+        + "    }\n"
         + "    uint slot;\n"
         + "    if (e.meta.y > 0)\n"
         + "    {\n"
-        + "        InterlockedAdd(Counters[0], 1, slot);\n"
+        + "        InterlockedAdd(Counters[counterBase], 1, slot);\n"
         + "        if (slot < Counts.z)\n"
         + "        {\n"
         + "            uint o = slot * 5;\n"
-        + "            OpaqueArgs[o] = e.meta.y;\n"
-        + "            OpaqueArgs[o + 1] = 1;\n"
-        + "            OpaqueArgs[o + 2] = 0;\n"
-        + "            OpaqueArgs[o + 3] = e.meta.x;\n"
-        + "            OpaqueArgs[o + 4] = 0;\n"
+        + "            if (farRing)\n"
+        + "            {\n"
+        + "                FarOpaqueArgs[o] = e.meta.y;\n"
+        + "                FarOpaqueArgs[o + 1] = 1;\n"
+        + "                FarOpaqueArgs[o + 2] = 0;\n"
+        + "                FarOpaqueArgs[o + 3] = e.meta.x;\n"
+        + "                FarOpaqueArgs[o + 4] = 0;\n"
+        + "            }\n"
+        + "            else\n"
+        + "            {\n"
+        + "                OpaqueArgs[o] = e.meta.y;\n"
+        + "                OpaqueArgs[o + 1] = 1;\n"
+        + "                OpaqueArgs[o + 2] = 0;\n"
+        + "                OpaqueArgs[o + 3] = e.meta.x;\n"
+        + "                OpaqueArgs[o + 4] = 0;\n"
+        + "            }\n"
         + "        }\n"
         + "    }\n"
         + "    if (e.meta.w > 0)\n"
         + "    {\n"
-        + "        InterlockedAdd(Counters[1], 1, slot);\n"
+        + "        InterlockedAdd(Counters[counterBase + 1], 1, slot);\n"
         + "        if (slot < Counts.z)\n"
         + "        {\n"
         + "            uint o = slot * 5;\n"
-        + "            GlassArgs[o] = e.meta.w;\n"
-        + "            GlassArgs[o + 1] = 1;\n"
-        + "            GlassArgs[o + 2] = 0;\n"
-        + "            GlassArgs[o + 3] = e.meta.z;\n"
-        + "            GlassArgs[o + 4] = 0;\n"
+        + "            if (farRing)\n"
+        + "            {\n"
+        + "                FarGlassArgs[o] = e.meta.w;\n"
+        + "                FarGlassArgs[o + 1] = 1;\n"
+        + "                FarGlassArgs[o + 2] = 0;\n"
+        + "                FarGlassArgs[o + 3] = e.meta.z;\n"
+        + "                FarGlassArgs[o + 4] = 0;\n"
+        + "            }\n"
+        + "            else\n"
+        + "            {\n"
+        + "                GlassArgs[o] = e.meta.w;\n"
+        + "                GlassArgs[o + 1] = 1;\n"
+        + "                GlassArgs[o + 2] = 0;\n"
+        + "                GlassArgs[o + 3] = e.meta.z;\n"
+        + "                GlassArgs[o + 4] = 0;\n"
+        + "            }\n"
         + "        }\n"
         + "    }\n"
         + "}\n";
@@ -801,9 +903,55 @@ public final class Dx12LodRenderer {
     /** GPU 剔除的 AABB 外扩（方块）：抵消世界坐标转 float 的误差，宁多画不误剔。 */
     private static final double CULL_MARGIN = 2.0;
     /** GPU 剔除根常量个数（见 {@link #VOXEL_CULL_SHADER}）。 */
-    private static final int VOXEL_CULL_CONST_COUNT = 24;
+    private static final int VOXEL_CULL_CONST_COUNT = 28;
     /** DrawIndexed 参数：5 个 uint。 */
     private static final int VOXEL_DRAW_ARG_INTS = 5;
+    /** 剔除模式，对应 HLSL 里的 Counts.y。 */
+    private static final int VOXEL_CULL_MODE_CLEAR = 0;
+    private static final int VOXEL_CULL_MODE_NEAR = 1;
+    private static final int VOXEL_CULL_MODE_FAR_HZB = 2;
+    private static final int VOXEL_CULL_MODE_ALL = 3;
+    private static final int VOXEL_CULL_MODE_FAR = 4;
+
+    /**
+     * 深度网格构建着色器：把整张深度图压成 {@code Grid×Grid} 的「每格最小深度」。
+     *
+     * <p>反向 Z 下深度 0 是天空/无穷远，1 是近平面，所以对每个格子取 min 就是
+     * 「这一格里最远的表面」。空的格子保持 0（天空），遮挡判定因此天然保守。
+     * 读深度用 {@code Load} 而不是采样器：不需要额外采样器描述符，也不做过滤。
+     */
+    private static final String HZB_BUILD_SHADER =
+        "cbuffer HzbBuild : register(b0)\n"
+        + "{\n"
+        + "    uint SrcW;\n"
+        + "    uint SrcH;\n"
+        + "    uint Grid;\n"
+        + "    uint Pad;\n"
+        + "};\n"
+        + "Texture2D<float> VanillaDepth : register(t0);\n"
+        + "RWStructuredBuffer<float> GridOut : register(u0);\n"
+        + "[numthreads(8,8,1)]\n"
+        + "void main(uint3 tid : SV_DispatchThreadID)\n"
+        + "{\n"
+        + "    if (tid.x >= Grid || tid.y >= Grid) return;\n"
+        + "    uint x0 = tid.x * SrcW / Grid;\n"
+        + "    uint y0 = tid.y * SrcH / Grid;\n"
+        + "    uint x1 = min((tid.x + 1) * SrcW / Grid, SrcW - 1);\n"
+        + "    uint y1 = min((tid.y + 1) * SrcH / Grid, SrcH - 1);\n"
+        + "    float m = 0.0;\n"
+        + "    if (x1 >= x0 && y1 >= y0)\n"
+        + "    {\n"
+        + "        m = 1.0;\n"
+        + "        for (uint y = y0; y <= y1; ++y)\n"
+        + "        {\n"
+        + "            for (uint x = x0; x <= x1; ++x)\n"
+        + "            {\n"
+        + "                m = min(m, VanillaDepth.Load(int3(x, y, 0)));\n"
+        + "            }\n"
+        + "        }\n"
+        + "    }\n"
+        + "    GridOut[tid.y * Grid + tid.x] = m;\n"
+        + "}\n";
 
     /**
      * 顶点生成的 compute 着色器：<b>一个线程 = 一个格子</b>。
@@ -1210,13 +1358,26 @@ public final class Dx12LodRenderer {
     private int voxelCullEntrySlot;
     private int voxelCullEntryCapacity;
     private int voxelCullEntryCount;
-    /** compute 压实后的 DrawIndexed 参数（DEFAULT + UAV），不透明/玻璃各一份。 */
+    /** compute 压实后的 DrawIndexed 参数（DEFAULT + UAV），近圈/远景各一套。 */
     private Dx12GpuBuffer voxelOpaqueArgsGpu;
     private Dx12GpuBuffer voxelGlassArgsGpu;
-    /** [0] = 不透明条数，[1] = 玻璃条数。由 compute 写，ExecuteIndirect 直接读。 */
+    private Dx12GpuBuffer voxelFarOpaqueArgsGpu;
+    private Dx12GpuBuffer voxelFarGlassArgsGpu;
+    /** [0..3] = 近不透明 / 近玻璃 / 远不透明 / 远玻璃 条数。compute 写，ExecuteIndirect 读。 */
     private Dx12GpuBuffer voxelCullCounter;
     private int voxelCullArgsCapacity;
     private final int[] voxelCullConstants = new int[VOXEL_CULL_CONST_COUNT];
+
+    // ---- HZB：本帧近圈深度 → 128×128 最小深度网格 → 远景超块遮挡剔除 ----
+    /** 深度网格边长（格子数）：128² 约 64KB，构建成本 <0.1ms。 */
+    private static final int HZB_GRID = 128;
+    /** 构建深度网格的管线（t0 = 深度 SRV，u0 = 网格 UAV）；0 = 未创建。 */
+    private long hzbBuildPipeline;
+    /** 128×128 的 float 最小值网格（DEFAULT + UAV，同时作为剔除的 t1）。 */
+    private Dx12GpuBuffer hzbGridBuffer;
+    private final int[] hzbBuildConstants = new int[4];
+    /** HZB 管线创建失败/深度 SRV 不可用时永久关闭，静默回退纯视锥剔除。 */
+    private boolean hzbDisabled;
     /** 当前这份体素几何的块列表（含世界 AABB 与顶点偏移），用于每帧视锥剔除。 */
     private final List<MeshGpu> voxelDrawnGpu = new ArrayList<>();
     private final List<MeshGpu> voxelSelectedGpu = new ArrayList<>();
@@ -1819,17 +1980,30 @@ public final class Dx12LodRenderer {
 
         // GPU 可见性剔除：compute 不能录在 render pass 里，所以在 pass 之前先做
         // 「清计数 → 逐区块视锥剔除 + 参数压实」。pass 里只发 ExecuteIndirect。
-        LodVoxelCache voxelCache = LodVoxelCache.getInstance();
         // 不再把体素整体后退 4 格：深度和原版完全一致，重叠像素由覆盖遮罩丢弃。
         float[] voxelViewProj = viewProj;
         boolean gpuCull = !this.voxelCullFailed && this.voxelCullEntryCount > 0
             && this.voxelCullPipeline != 0L;
+        // HZB 双 pass：先把近圈画进深度，再用它的最小深度网格剔远景。
+        // 需要剔除管线、深度 SRV 和开关同时可用；任何一项不满足就走旧的单 pass。
+        boolean hzb = gpuCull
+            && config.getHzb() == 1
+            && !this.hzbDisabled
+            && this.coverageDepthView != null
+            && !this.coverageDepthView.isClosed();
+        float cameraX = (float) camera.pos.x;
+        float cameraY = (float) camera.pos.y;
+        float cameraZ = (float) camera.pos.z;
         if (gpuCull) {
             // 剔除条目是世界坐标，ViewProj 只含旋转/投影：必须传相机坐标做原点。
             // 传缓存锚点会让玩家离开原点后整片近景被当成“在相机背后”剔掉。
-            dispatchVoxelCull(ctx, voxelViewProj,
-                (float) camera.pos.x, (float) camera.pos.y, (float) camera.pos.z);
+            dispatchVoxelCullClear(ctx);
+            dispatchVoxelCull(ctx, voxelViewProj, cameraX, cameraY, cameraZ,
+                hzb ? VOXEL_CULL_MODE_NEAR : VOXEL_CULL_MODE_ALL);
             gpuCull = !this.voxelCullFailed;
+            if (!gpuCull) {
+                hzb = false;
+            }
         }
 
         Dx12Native.dx12BeginRenderPass(ctx, new long[]{color.handle()}, new int[]{0},
@@ -1858,81 +2032,134 @@ public final class Dx12LodRenderer {
             }
             // 体素 LOD：顶点坐标是「世界坐标 − 锚点」，所以参考中心传锚点，
             // 和高度场（相对网格中心）用的 uniform 不是同一个槽位。
-            Dx12GpuBuffer voxelBuffer = this.voxelVertexBuffers[this.voxelVertexSlot];
-            int voxelUniform = 0;
-            this.voxelOpaqueDraws.clear();
-            this.voxelGlassDraws.clear();
-            if (!gpuCull) {
-                // 回退路径：CPU 视锥筛选 + 逐区块写参数。
-                Frustum frustum = camera.cullFrustum;
-                for (MeshGpu gpu : this.voxelDrawnGpu) {
-                    if (frustum != null && !frustum.isVisible(gpu.aabb)) {
-                        continue;
-                    }
-                    if (gpu.opaqueFaces > 0) {
-                        this.voxelOpaqueDraws.add(gpu);
-                    }
-                    if (gpu.glassDrawFaces > 0) {
-                        this.voxelGlassDraws.add(gpu);
-                    }
-                }
-            }
-            boolean hasVoxel = gpuCull
-                || !this.voxelOpaqueDraws.isEmpty() || !this.voxelGlassDraws.isEmpty();
-            if (hasVoxel && voxelBuffer != null && this.voxelIndexBuffer != null) {
-                voxelUniform = writeUniforms(voxelViewProj, camera, renderState, levelState,
-                    fogStart, fogEnd, voxelCache.anchorX(), voxelCache.anchorZ(), level.getSeaLevel());
-                long voxelPipeline = voxelPipelineFor(color.getFormat().ordinal());
-                if (voxelPipeline != 0L) {
-                    Dx12Native.dx12SetPipeline(ctx, voxelPipeline, true);
-                    Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
-                        0L, VOXEL_VERTEX_STRIDE);
-                    Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
-                    // 图集 SRV 可用时推 CBV+SRV 两条；不可用时只推 CBV。
-                    // 不能先调 pushUniform 再调 pushVoxelTexture：native 侧每次
-                    // dx12PushDescriptors 都会写一条新的 descriptor table，两次调用
-                    // 互相覆盖导致 SRV 槽位错乱。pushVoxelTexture 本身已带 CBV。
-                    if (voxelAtlas != 0L) {
-                        pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
-                    } else {
-                        pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
-                    }
-                    if (gpuCull) {
-                        // 条数由 compute 写进计数缓冲：不透明在 offset 0，玻璃在 offset 4。
-                        Dx12Native.dx12DrawIndexedIndirectCount(ctx,
-                            this.voxelOpaqueArgsGpu.handle(), 0L,
-                            this.voxelCullCounter.handle(), 0L, this.voxelCullArgsCapacity);
-                    } else if (!this.voxelOpaqueDraws.isEmpty()) {
-                        int opaqueArgs = fillVoxelArgs(this.voxelOpaqueDraws, true);
-                        Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
-                            (long) opaqueArgs * 4L, this.voxelOpaqueDraws.size());
-                    }
-                    // 玻璃/玻璃板：另一个管线、关深度写入。
-                    long glassPipeline = voxelGlassPipelineFor(color.getFormat().ordinal());
-                    if (glassPipeline != 0L) {
-                        Dx12Native.dx12SetPipeline(ctx, glassPipeline, true);
-                        Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
-                            0L, VOXEL_VERTEX_STRIDE);
-                        Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
-                        if (voxelAtlas != 0L) {
-                            pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
-                        } else {
-                            pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
-                        }
-                        if (gpuCull) {
-                            Dx12Native.dx12DrawIndexedIndirectCount(ctx,
-                                this.voxelGlassArgsGpu.handle(), 0L,
-                                this.voxelCullCounter.handle(), 4L, this.voxelCullArgsCapacity);
-                        } else if (!this.voxelGlassDraws.isEmpty()) {
-                            int glassArgs = fillVoxelArgs(this.voxelGlassDraws, false);
-                            Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
-                                (long) glassArgs * 4L, this.voxelGlassDraws.size());
-                        }
-                    }
-                }
-            }
+            drawVoxelRing(ctx, camera, renderState, levelState,
+                color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
+                fogStart, fogEnd, coverageMask, voxelAtlas, gpuCull, true, !hzb);
         } finally {
             Dx12Native.dx12EndRenderPass(ctx);
+        }
+
+        // 远景 pass：HZB 网格必须来自「近圈已经画完」的深度，所以只能拆成两个 pass。
+        // 网格构建失败时用纯视锥模式兜底，绝不能让远景整块消失（那就是闪洞）。
+        if (hzb) {
+            boolean grid = buildHzbGrid(ctx, width, height);
+            dispatchVoxelCullClear(ctx);
+            dispatchVoxelCull(ctx, voxelViewProj, cameraX, cameraY, cameraZ,
+                grid ? VOXEL_CULL_MODE_FAR_HZB : VOXEL_CULL_MODE_FAR);
+            boolean farGpu = !this.voxelCullFailed;
+            Dx12Native.dx12BeginRenderPass(ctx, new long[]{color.handle()}, new int[]{0},
+                new byte[]{0}, null, depth.handle(), 0, (byte) 0, 0.0, 0, 0, width, height);
+            try {
+                drawVoxelRing(ctx, camera, renderState, levelState,
+                    color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
+                    fogStart, fogEnd, coverageMask, voxelAtlas, farGpu, false, true);
+            } finally {
+                Dx12Native.dx12EndRenderPass(ctx);
+            }
+        }
+    }
+
+    /**
+     * 画一个环带的体素：设置管线/顶点/索引/描述符，然后发间接绘制。
+     *
+     * <p>{@code gpuCull=true} 时条数来自 compute 压实的计数缓冲（近圈、远景各
+     * 一套参数缓冲），{@code false} 时退回 CPU 视锥筛选 + 手写间接参数。
+     * 近圈和远景拆开画是 HZB 的前提：远景的遮挡判定必须看到本帧近圈的深度。
+     */
+    private void drawVoxelRing(long ctx, CameraRenderState camera, GameRenderState renderState,
+                               LevelRenderState levelState, int colorFormat, int seaLevel,
+                               float[] voxelViewProj, float fogStart, float fogEnd,
+                               long coverageMask, long voxelAtlas, boolean gpuCull,
+                               boolean nearRing, boolean farRing) {
+        Dx12GpuBuffer voxelBuffer = this.voxelVertexBuffers[this.voxelVertexSlot];
+        if (voxelBuffer == null || this.voxelIndexBuffer == null) {
+            return;
+        }
+        this.voxelOpaqueDraws.clear();
+        this.voxelGlassDraws.clear();
+        if (!gpuCull) {
+            // 回退路径：CPU 视锥筛选 + 逐区块写参数。
+            Frustum frustum = camera.cullFrustum;
+            for (MeshGpu gpu : this.voxelDrawnGpu) {
+                // 近圈按 16 宽区块、远景按 64 宽超块；和剔除着色器的判断一致。
+                boolean near = gpu.aabb.maxX - gpu.aabb.minX <= 16.5;
+                if (near ? !nearRing : !farRing) {
+                    continue;
+                }
+                if (frustum != null && !frustum.isVisible(gpu.aabb)) {
+                    continue;
+                }
+                if (gpu.opaqueFaces > 0) {
+                    this.voxelOpaqueDraws.add(gpu);
+                }
+                if (gpu.glassDrawFaces > 0) {
+                    this.voxelGlassDraws.add(gpu);
+                }
+            }
+        }
+        boolean hasVoxel = gpuCull
+            || !this.voxelOpaqueDraws.isEmpty() || !this.voxelGlassDraws.isEmpty();
+        if (!hasVoxel) {
+            return;
+        }
+        LodVoxelCache voxelCache = LodVoxelCache.getInstance();
+        int voxelUniform = writeUniforms(voxelViewProj, camera, renderState, levelState,
+            fogStart, fogEnd, voxelCache.anchorX(), voxelCache.anchorZ(), seaLevel);
+        long voxelPipeline = voxelPipelineFor(colorFormat);
+        if (voxelPipeline == 0L) {
+            return;
+        }
+        // 远景用另一套参数缓冲和计数槽（[2]=不透明、[3]=玻璃）：同一个缓冲既被
+        // 近圈绘制读取又被远景 compute 写入，分开才能完全避开读写冒险。
+        boolean farArgs = gpuCull && farRing && !nearRing;
+        long opaqueArgs = farArgs ? this.voxelFarOpaqueArgsGpu.handle()
+            : this.voxelOpaqueArgsGpu.handle();
+        long glassArgs = farArgs ? this.voxelFarGlassArgsGpu.handle()
+            : this.voxelGlassArgsGpu.handle();
+        long counterOffset = farArgs ? 8L : 0L;
+
+        Dx12Native.dx12SetPipeline(ctx, voxelPipeline, true);
+        Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
+            0L, VOXEL_VERTEX_STRIDE);
+        Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
+        // 图集 SRV 可用时推 CBV+SRV 两条；不可用时只推 CBV。
+        // 不能先调 pushUniform 再调 pushVoxelTexture：native 侧每次
+        // dx12PushDescriptors 都会写一条新的 descriptor table，两次调用
+        // 互相覆盖导致 SRV 槽位错乱。pushVoxelTexture 本身已带 CBV。
+        if (voxelAtlas != 0L) {
+            pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
+        } else {
+            pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
+        }
+        if (gpuCull) {
+            Dx12Native.dx12DrawIndexedIndirectCount(ctx, opaqueArgs, 0L,
+                this.voxelCullCounter.handle(), counterOffset, this.voxelCullArgsCapacity);
+        } else if (!this.voxelOpaqueDraws.isEmpty()) {
+            int opaqueBase = fillVoxelArgs(this.voxelOpaqueDraws, true);
+            Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
+                (long) opaqueBase * 4L, this.voxelOpaqueDraws.size());
+        }
+        // 玻璃/玻璃板：另一个管线、关深度写入。
+        long glassPipeline = voxelGlassPipelineFor(colorFormat);
+        if (glassPipeline == 0L) {
+            return;
+        }
+        Dx12Native.dx12SetPipeline(ctx, glassPipeline, true);
+        Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
+            0L, VOXEL_VERTEX_STRIDE);
+        Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
+        if (voxelAtlas != 0L) {
+            pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
+        } else {
+            pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
+        }
+        if (gpuCull) {
+            Dx12Native.dx12DrawIndexedIndirectCount(ctx, glassArgs, 0L,
+                this.voxelCullCounter.handle(), counterOffset + 4L, this.voxelCullArgsCapacity);
+        } else if (!this.voxelGlassDraws.isEmpty()) {
+            int glassBase = fillVoxelArgs(this.voxelGlassDraws, false);
+            Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
+                (long) glassBase * 4L, this.voxelGlassDraws.size());
         }
     }
 
@@ -2621,7 +2848,7 @@ public final class Dx12LodRenderer {
                 }
             }
         }
-        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} HZB={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             String.format(java.util.Locale.ROOT, "%.1f", Dx12RenderProf.frameMs()),
             String.format(java.util.Locale.ROOT, "%.2f", this.lodCpuMs),
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
@@ -2632,6 +2859,9 @@ public final class Dx12LodRenderer {
             this.voxelCullFailed ? "CPU回退"
                 : (this.voxelCullPipeline != 0L ? "GPU" : "未启用"),
             this.coverageMaskPipeline != 0L ? "开" : "关",
+            this.hzbDisabled ? "失败回退"
+                : (Dx12Config.getInstance().getHzb() == 1
+                    ? "开" + HZB_GRID + "²" : "关"),
             cache.readyCount(), cache.missingCount(), cache.pendingCount(), cache.completedCount(),
             cache.anchorX(), cache.anchorZ(),
             this.heightfieldBuilds, this.builtKnown, this.builtTotal, this.builtVisibleHoles,
@@ -2923,7 +3153,7 @@ public final class Dx12LodRenderer {
             if (this.voxelCullPipeline == 0L) {
                 long handle = Dx12Native.dx12CreateComputePipeline(
                     VOXEL_CULL_SHADER.getBytes(StandardCharsets.UTF_8),
-                    1, 3, VOXEL_CULL_CONST_COUNT);
+                    2, 5, VOXEL_CULL_CONST_COUNT);
                 if (handle == 0L) {
                     LOGGER.error("[lod] GPU 剔除管线创建失败，回退 CPU 视锥筛选");
                     this.voxelCullFailed = true;
@@ -2960,9 +3190,12 @@ public final class Dx12LodRenderer {
                 long bytes = (long) newCapacity * VOXEL_DRAW_ARG_INTS * 4L;
                 this.voxelOpaqueArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
                 this.voxelGlassArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
+                this.voxelFarOpaqueArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
+                this.voxelFarGlassArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
                 this.voxelCullCounter = new Dx12GpuBuffer(BUFFER_USAGE_UAV, 16L);
                 this.voxelCullArgsCapacity = newCapacity;
             }
+            ensureHzbResources();
             return true;
         } catch (Throwable t) {
             LOGGER.error("[lod] GPU 剔除资源准备失败，回退 CPU 视锥筛选", t);
@@ -3021,12 +3254,13 @@ public final class Dx12LodRenderer {
     }
 
     /**
-     * 在渲染 pass 之外执行两次 dispatch：先清计数，再逐区块视锥剔除并把
+     * 在渲染 pass 之外执行两次 dispatch：先清计数，再逐区块剔除并把
      * {@code DrawIndexed} 参数压实到连续槽位。写入的计数由后面的
      * {@code ExecuteIndirect} 直接读取。
      */
     private void dispatchVoxelCull(long ctx, float[] voxelViewProj,
-                                   float cameraX, float cameraY, float cameraZ) {
+                                   float cameraX, float cameraY, float cameraZ,
+                                   int mode) {
         if (this.voxelCullEntryCount <= 0 || this.voxelCullPipeline == 0L) {
             return;
         }
@@ -3040,44 +3274,134 @@ public final class Dx12LodRenderer {
         c[18] = Float.floatToRawIntBits(cameraZ);
         c[19] = 0;
         c[20] = this.voxelCullEntryCount;
-        c[21] = 0; // 模式 0：清计数
+        c[21] = mode;
         c[22] = this.voxelCullArgsCapacity;
         c[23] = 0;
+        // Hzb = (网格宽, 网格高, 0, 0)：遮挡测试按它把屏幕坐标映射到网格。
+        c[24] = HZB_GRID;
+        c[25] = HZB_GRID;
+        c[26] = 0;
+        c[27] = 0;
 
-        long[] srv = {this.voxelCullEntries[this.voxelCullEntrySlot].handle()};
-        int[] srvOffsets = {0};
-        int[] srvCounts = {this.voxelCullEntryCapacity};
-        int[] srvStrides = {VOXEL_CULL_ENTRY_STRIDE};
+        long[] srv = {
+            this.voxelCullEntries[this.voxelCullEntrySlot].handle(),
+            // t1 在模式 1/3/4 下不会被读取：HZB 缓冲不可用时用条目缓冲占位，
+            // 保证描述符表始终完整（少一个绑定 native 会直接拒绝 dispatch）。
+            (this.hzbGridBuffer != null && !this.hzbGridBuffer.isClosed()
+                ? this.hzbGridBuffer
+                : this.voxelCullEntries[this.voxelCullEntrySlot]).handle()
+        };
+        boolean gridReady = this.hzbGridBuffer != null && !this.hzbGridBuffer.isClosed();
+        int[] srvOffsets = {0, 0};
+        int[] srvCounts = {this.voxelCullEntryCapacity,
+            gridReady ? HZB_GRID * HZB_GRID : 1};
+        int[] srvStrides = {VOXEL_CULL_ENTRY_STRIDE, 4};
         long[] uav = {
             this.voxelOpaqueArgsGpu.handle(),
             this.voxelGlassArgsGpu.handle(),
+            this.voxelFarOpaqueArgsGpu.handle(),
+            this.voxelFarGlassArgsGpu.handle(),
             this.voxelCullCounter.handle()
         };
-        int[] uavOffsets = {0, 0, 0};
+        int[] uavOffsets = {0, 0, 0, 0, 0};
         int[] uavCounts = {
+            this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
+            this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
             this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
             this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
             4
         };
-        int[] uavStrides = {4, 4, 4};
+        int[] uavStrides = {4, 4, 4, 4, 4};
 
-        String failure = Dx12Native.dx12DispatchCompute(ctx, this.voxelCullPipeline, c,
-            srv, srvOffsets, srvCounts, srvStrides,
-            uav, uavOffsets, uavCounts, uavStrides, 1, 1, 1);
-        if (failure != null) {
-            LOGGER.error("[lod] GPU 剔除清零 dispatch 失败，回退 CPU 筛选：{}", failure);
-            this.voxelCullFailed = true;
-            return;
-        }
-        c[21] = 1; // 模式 1：剔除
         int groups = (this.voxelCullEntryCount + COMPUTE_GROUP_SIZE - 1) / COMPUTE_GROUP_SIZE;
-        failure = Dx12Native.dx12DispatchCompute(ctx, this.voxelCullPipeline, c,
-            srv, srvOffsets, srvCounts, srvStrides,
+        if (mode == VOXEL_CULL_MODE_CLEAR) {
+            groups = 1;
+        }
+        String failure = Dx12Native.dx12DispatchCompute(ctx, this.voxelCullPipeline, c,
+            srv, srvOffsets, srvCounts, srvStrides, null,
             uav, uavOffsets, uavCounts, uavStrides, groups, 1, 1);
         if (failure != null) {
-            LOGGER.error("[lod] GPU 剔除 dispatch 失败，回退 CPU 筛选：{}", failure);
+            LOGGER.error("[lod] GPU 剔除 dispatch 失败（模式 {}），回退 CPU 筛选：{}",
+                mode, failure);
             this.voxelCullFailed = true;
         }
+    }
+
+    /** 清零四个间接计数（必须独立 dispatch，避免与累加竞态）。 */
+    private void dispatchVoxelCullClear(long ctx) {
+        if (this.voxelCullEntryCount > 0 && this.voxelCullPipeline != 0L) {
+            dispatchVoxelCull(ctx, IDENTITY_VIEW_PROJ, 0.0f, 0.0f, 0.0f,
+                VOXEL_CULL_MODE_CLEAR);
+        }
+    }
+
+    /** 单位矩阵：清计数模式不会用到 ViewProj，但根常量必须填满。 */
+    private static final float[] IDENTITY_VIEW_PROJ = {
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
+    };
+
+    /** 创建 HZB 管线与 128×128 深度网格缓冲；失败置 {@link #hzbDisabled}。 */
+    private boolean ensureHzbResources() {
+        if (this.hzbDisabled) {
+            return false;
+        }
+        try {
+            if (this.hzbGridBuffer == null || this.hzbGridBuffer.isClosed()) {
+                this.hzbGridBuffer = new Dx12GpuBuffer(
+                    BUFFER_USAGE_UAV, (long) HZB_GRID * HZB_GRID * 4L);
+            }
+            if (this.hzbBuildPipeline == 0L) {
+                long handle = Dx12Native.dx12CreateComputePipeline(
+                    HZB_BUILD_SHADER.getBytes(StandardCharsets.UTF_8), 1, 1, 4);
+                if (handle == 0L) {
+                    LOGGER.error("[lod] HZB 深度网格管线创建失败，回退纯视锥剔除");
+                    this.hzbDisabled = true;
+                    return false;
+                }
+                this.hzbBuildPipeline = handle;
+                LOGGER.info("[lod] HZB 遮挡剔除已启用：{}x{} 深度网格（近圈先画，远景按网格剔除）",
+                    HZB_GRID, HZB_GRID);
+            }
+            return true;
+        } catch (Throwable t) {
+            LOGGER.error("[lod] HZB 资源准备失败，回退纯视锥剔除", t);
+            this.hzbDisabled = true;
+            return false;
+        }
+    }
+
+    /**
+     * 把当前深度图压成 128×128 最小深度网格。必须在近圈体素画完之后、
+     * 远景剔除之前调用（compute 不能录在 render pass 里，所以这里天然是
+     * 「近圈 pass 结束 → 建网格 → 远景 pass」）。
+     *
+     * @return 是否可用；失败后本帧远景退回纯视锥剔除
+     */
+    private boolean buildHzbGrid(long ctx, int width, int height) {
+        if (this.hzbDisabled || !ensureHzbResources()) {
+            return false;
+        }
+        if (this.coverageDepthView == null || this.coverageDepthView.isClosed()) {
+            return false;
+        }
+        this.hzbBuildConstants[0] = Math.max(1, width);
+        this.hzbBuildConstants[1] = Math.max(1, height);
+        this.hzbBuildConstants[2] = HZB_GRID;
+        this.hzbBuildConstants[3] = 0;
+        int groups = (HZB_GRID + 7) / 8;
+        String failure = Dx12Native.dx12DispatchCompute(ctx, this.hzbBuildPipeline,
+            this.hzbBuildConstants,
+            new long[]{0L}, new int[]{0}, new int[]{0}, new int[]{0},
+            new long[]{this.coverageDepthView.handle()},
+            new long[]{this.hzbGridBuffer.handle()},
+            new int[]{0}, new int[]{HZB_GRID * HZB_GRID}, new int[]{4},
+            groups, groups, 1);
+        if (failure != null) {
+            LOGGER.error("[lod] HZB 深度网格 dispatch 失败，回退纯视锥剔除：{}", failure);
+            this.hzbDisabled = true;
+            return false;
+        }
+        return true;
     }
 
     private void closeVoxelCullBuffers() {
@@ -3105,7 +3429,9 @@ public final class Dx12LodRenderer {
 
     private void closeVoxelCullArgs() {
         for (Dx12GpuBuffer buffer : new Dx12GpuBuffer[]{
-            this.voxelOpaqueArgsGpu, this.voxelGlassArgsGpu, this.voxelCullCounter}) {
+            this.voxelOpaqueArgsGpu, this.voxelGlassArgsGpu,
+            this.voxelFarOpaqueArgsGpu, this.voxelFarGlassArgsGpu,
+            this.voxelCullCounter}) {
             if (buffer != null) {
                 try {
                     buffer.close();
@@ -3115,6 +3441,8 @@ public final class Dx12LodRenderer {
         }
         this.voxelOpaqueArgsGpu = null;
         this.voxelGlassArgsGpu = null;
+        this.voxelFarOpaqueArgsGpu = null;
+        this.voxelFarGlassArgsGpu = null;
         this.voxelCullCounter = null;
         this.voxelCullArgsCapacity = 0;
     }
@@ -3738,6 +4066,7 @@ public final class Dx12LodRenderer {
                 new int[]{0, 0},
                 new int[]{vertexCount, n},
                 new int[]{CORNER_STRIDE, 4},
+                null,
                 uavs, uavOffsets, uavCounts, uavStrides,
                 pass[1], 1, 1);
             if (failure != null) {

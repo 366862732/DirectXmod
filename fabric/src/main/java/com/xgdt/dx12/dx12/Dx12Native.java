@@ -621,14 +621,16 @@ public final class Dx12Native {
      * 录制一次 compute dispatch。
      *
      * <p>{@code srv} 与 {@code uav} 各四组数组按索引对齐（buffer handle / 元素偏移 / 元素个数 / 元素字节数），
-     * 均为结构化缓冲视图。dispatch 结束后 native 会自动恢复图形描述符堆。
+     * 均为结构化缓冲视图。{@code srvViews} 与 {@code srvBuffers} 等长，非 0 项表示该
+     * SRV 槽位改绑纹理视图（此时 buffer 数组对应项可以传 0）；不需要纹理 SRV 时传 null。
+     * dispatch 结束后 native 会自动恢复图形描述符堆。
      *
      * @return null 表示成功，否则为错误描述
      */
     public static native String dx12DispatchCompute(long ctx, long pipeline,
         int[] constants, long[] srvBuffers, int[] srvOffsets, int[] srvCounts,
-        int[] srvStrides, long[] uavBuffers, int[] uavOffsets, int[] uavCounts,
-        int[] uavStrides, int groupX, int groupY, int groupZ);
+        int[] srvStrides, long[] srvViews, long[] uavBuffers, int[] uavOffsets,
+        int[] uavCounts, int[] uavStrides, int groupX, int groupY, int groupZ);
 
     // -----------------------------------------------------------------------
     // P5: surface (DXGI swapchain)

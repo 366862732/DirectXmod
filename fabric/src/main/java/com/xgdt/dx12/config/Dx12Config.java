@@ -38,6 +38,8 @@ public class Dx12Config {
     private static final String KEY_LOD_DEBUG = "lod_debug";
     /** 分段计时：1 = 每 300 帧输出 P50/P51/P52 各阶段 CPU 耗时（诊断性能瓶颈）。 */
     private static final String KEY_PROF = "prof";
+    /** 体素 LOD 深度遮挡剔除（HZB）开关。 */
+    private static final String KEY_HZB = "hzb";
 
     /** LOD 距离滑块的下限（区块）。 */
     public static final int LOD_DISTANCE_MIN = 32;
@@ -89,6 +91,8 @@ public class Dx12Config {
     private int lodCache = 1;
     /** 分段计时开关：1 = 输出 P50/P51/P52 阶段耗时。 */
     private int prof = 0;
+    /** 体素 LOD 的 GPU 深度遮挡剔除（HZB）：1 = 开启（默认），0 = 关闭回退纯视锥剔除。 */
+    private int hzb = 1;
 
     private Dx12Config() {
         configPath = Path.of(System.getProperty("user.dir"), FILE_NAME);
@@ -255,6 +259,15 @@ public class Dx12Config {
         save();
     }
 
+    /** 体素 LOD 的 GPU 深度遮挡剔除（HZB）开关。 */
+    public int getHzb() { return hzb; }
+
+    public void setHzb(int enabled) {
+        this.hzb = enabled == 1 ? 1 : 0;
+        props.setProperty(KEY_HZB, String.valueOf(this.hzb));
+        save();
+    }
+
     /** 调试探针开关：1 = 体素 LOD 输出 mip 热图。 */
     public int getLodDebug() { return lodDebug; }
 
@@ -356,13 +369,14 @@ public class Dx12Config {
                 lodDebug = parseInt(props.getProperty(KEY_LOD_DEBUG, "0"), 0) == 1 ? 1 : 0;
                 lodCache = parseInt(props.getProperty(KEY_LOD_CACHE, "1"), 1) == 1 ? 1 : 0;
                 prof = parseInt(props.getProperty(KEY_PROF, "0"), 0) == 1 ? 1 : 0;
+                hzb = parseInt(props.getProperty(KEY_HZB, "1"), 1) == 1 ? 1 : 0;
                 com.xgdt.dx12.dx12.Dx12RenderProf.ENABLED =
                     com.xgdt.dx12.dx12.Dx12Native.PROF || prof == 1;
-                LOGGER.info("[dx12-wm] Config loaded: aa_mode={} render_scale={} upscale_mode={} frame_gen={} ngx={} dlss_sr={} dlss_quality={} dlss_fg={} xess_sr={} xess_quality={} lod={} lod_distance={} lod_quality={} lod_cache={}",
+                LOGGER.info("[dx12-wm] Config loaded: aa_mode={} render_scale={} upscale_mode={} frame_gen={} ngx={} dlss_sr={} dlss_quality={} dlss_fg={} xess_sr={} xess_quality={} lod={} lod_distance={} lod_quality={} lod_cache={} hzb={}",
                     aaMode, renderScale, upscaleMode, frameGen,
                     ngxAppId.isEmpty() && ngxProjectId.isEmpty() ? "builtin" : "configured",
                     dlssSr, dlssQuality, dlssFg, xessSr, xessQuality,
-                    lodEnabled, lodDistance, lodQuality, lodCache);
+                    lodEnabled, lodDistance, lodQuality, lodCache, hzb);
             } else {
                 LOGGER.info("[dx12-wm] No config file found, using defaults");
                 props.setProperty(KEY_AA_MODE, String.valueOf(aaMode));

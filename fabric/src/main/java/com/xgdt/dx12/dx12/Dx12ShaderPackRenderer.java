@@ -644,7 +644,7 @@ public final class Dx12ShaderPackRenderer {
             groupZ = 1;
         }
         String error = Dx12Native.dx12DispatchCompute(ctx, pipeline, constants,
-            srvBuffers, new int[srvCount], srvCounts, srvStrides,
+            srvBuffers, new int[srvCount], srvCounts, srvStrides, null,
             uavBuffers, new int[uavCount], uavCounts, uavStrides,
             Math.max(1, groupX), Math.max(1, groupY), Math.max(1, groupZ));
         if (error != null) {

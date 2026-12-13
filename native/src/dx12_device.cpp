@@ -3549,6 +3549,23 @@ bool dispatchCompute(CommandContext* ctx, Dx12ComputePipeline* pipeline,
     // 写本槽位描述符：先 SRV（t0..），再 UAV（u0..）。
     for (int i = 0; i < srvCount; ++i) {
         const ComputeBinding& b = srvs[i];
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = cpu;
+        dst.ptr += (SIZE_T)i * pipeline->inc;
+        if (b.view) {
+            // 纹理 SRV：直接复制 view 已经建好的描述符（和图形管线同一套），
+            // 再把源纹理切到非像素着色器可读状态——compute 里读深度/颜色图。
+            if (b.view->kind != Dx12Object::Kind::TextureView
+                || b.view->cpuHandle.ptr == 0 || !b.view->sourceTexture) {
+                err = "dispatchCompute: invalid texture srv binding"; return false;
+            }
+            if (b.view->sourceTexture->heapType == D3D12_HEAP_TYPE_DEFAULT) {
+                transitionTextureTo(ctx, b.view->sourceTexture,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            gCtx.device->CopyDescriptorsSimple(1, dst, b.view->cpuHandle,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            continue;
+        }
         if (!b.buffer || !b.buffer->resource || b.count <= 0 || b.stride <= 0) {
             err = "dispatchCompute: invalid srv binding"; return false;
         }
@@ -3565,8 +3582,6 @@ bool dispatchCompute(CommandContext* ctx, Dx12ComputePipeline* pipeline,
         sd.Buffer.NumElements = (UINT)b.count;
         sd.Buffer.StructureByteStride = (UINT)b.stride;
         sd.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-        D3D12_CPU_DESCRIPTOR_HANDLE dst = cpu;
-        dst.ptr += (SIZE_T)i * pipeline->inc;
         gCtx.device->CreateShaderResourceView(b.buffer->resource.Get(), &sd, dst);
     }
     for (int i = 0; i < uavCount; ++i) {
