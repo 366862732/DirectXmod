@@ -117,9 +117,10 @@ public final class Dx12LodRenderer {
      * 留到 8 个槽位，给后续新增的 uniform 写入留余量。
      */
     private static final int UNIFORM_SLOT = 256;
-    // 每帧写 2 条（高度场 + 体素），再乘上 DLSS 帧生成/异步渲染可能的 4~6 帧在飞：
-    // 16 个槽位 = 8 帧余量，避免 CPU 覆盖 GPU 还没读的矩阵。
-    private static final int UNIFORM_RING = 16;
+    // 每帧最多写 5 条（高度场 + 近圈不透明 + 远景不透明 + 近圈玻璃 + 远景玻璃），
+    // 再乘上 DLSS 帧生成/异步渲染可能的 4~6 帧在飞：32 个槽位留足余量，
+    // 避免 CPU 覆盖 GPU 还没读的矩阵（那会让整片地形瞬移/闪烁）。
+    private static final int UNIFORM_RING = 32;
     /**
      * 实际写入字节数：float4x4 + CameraPos + FogParams + FogColor + LightTint + Params
      * + PbrParams（PBR 高光参数）。
@@ -2032,9 +2033,12 @@ public final class Dx12LodRenderer {
             }
             // 体素 LOD：顶点坐标是「世界坐标 − 锚点」，所以参考中心传锚点，
             // 和高度场（相对网格中心）用的 uniform 不是同一个槽位。
+            // 这里只画不透明：远景的遮挡剔除需要近圈真实的深度；玻璃不写深度，
+            // 留到远景之后统一画，才不会让远景不透明盖掉水面/玻璃的染色。
             drawVoxelRing(ctx, camera, renderState, levelState,
                 color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
-                fogStart, fogEnd, coverageMask, voxelAtlas, gpuCull, true, !hzb);
+                fogStart, fogEnd, coverageMask, voxelAtlas, gpuCull,
+                true, !hzb, true, !hzb);
         } finally {
             Dx12Native.dx12EndRenderPass(ctx);
         }
@@ -2050,9 +2054,19 @@ public final class Dx12LodRenderer {
             Dx12Native.dx12BeginRenderPass(ctx, new long[]{color.handle()}, new int[]{0},
                 new byte[]{0}, null, depth.handle(), 0, (byte) 0, 0.0, 0, 0, width, height);
             try {
+                // 先远景不透明，再所有玻璃（近圈 + 远景）：透明必须在全部不透明之后。
                 drawVoxelRing(ctx, camera, renderState, levelState,
                     color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
-                    fogStart, fogEnd, coverageMask, voxelAtlas, farGpu, false, true);
+                    fogStart, fogEnd, coverageMask, voxelAtlas, farGpu,
+                    false, true, true, false);
+                drawVoxelRing(ctx, camera, renderState, levelState,
+                    color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
+                    fogStart, fogEnd, coverageMask, voxelAtlas, farGpu,
+                    true, false, false, true);
+                drawVoxelRing(ctx, camera, renderState, levelState,
+                    color.getFormat().ordinal(), level.getSeaLevel(), voxelViewProj,
+                    fogStart, fogEnd, coverageMask, voxelAtlas, farGpu,
+                    false, true, false, true);
             } finally {
                 Dx12Native.dx12EndRenderPass(ctx);
             }
@@ -2070,7 +2084,8 @@ public final class Dx12LodRenderer {
                                LevelRenderState levelState, int colorFormat, int seaLevel,
                                float[] voxelViewProj, float fogStart, float fogEnd,
                                long coverageMask, long voxelAtlas, boolean gpuCull,
-                               boolean nearRing, boolean farRing) {
+                               boolean nearRing, boolean farRing,
+                               boolean drawOpaque, boolean drawGlass) {
         Dx12GpuBuffer voxelBuffer = this.voxelVertexBuffers[this.voxelVertexSlot];
         if (voxelBuffer == null || this.voxelIndexBuffer == null) {
             return;
@@ -2097,18 +2112,14 @@ public final class Dx12LodRenderer {
                 }
             }
         }
-        boolean hasVoxel = gpuCull
-            || !this.voxelOpaqueDraws.isEmpty() || !this.voxelGlassDraws.isEmpty();
-        if (!hasVoxel) {
+        boolean hasOpaque = gpuCull || !this.voxelOpaqueDraws.isEmpty();
+        boolean hasGlass = gpuCull || !this.voxelGlassDraws.isEmpty();
+        if (!(drawOpaque && hasOpaque) && !(drawGlass && hasGlass)) {
             return;
         }
         LodVoxelCache voxelCache = LodVoxelCache.getInstance();
         int voxelUniform = writeUniforms(voxelViewProj, camera, renderState, levelState,
             fogStart, fogEnd, voxelCache.anchorX(), voxelCache.anchorZ(), seaLevel);
-        long voxelPipeline = voxelPipelineFor(colorFormat);
-        if (voxelPipeline == 0L) {
-            return;
-        }
         // 远景用另一套参数缓冲和计数槽（[2]=不透明、[3]=玻璃）：同一个缓冲既被
         // 近圈绘制读取又被远景 compute 写入，分开才能完全避开读写冒险。
         boolean farArgs = gpuCull && farRing && !nearRing;
@@ -2118,48 +2129,57 @@ public final class Dx12LodRenderer {
             : this.voxelGlassArgsGpu.handle();
         long counterOffset = farArgs ? 8L : 0L;
 
-        Dx12Native.dx12SetPipeline(ctx, voxelPipeline, true);
-        Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
-            0L, VOXEL_VERTEX_STRIDE);
-        Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
-        // 图集 SRV 可用时推 CBV+SRV 两条；不可用时只推 CBV。
-        // 不能先调 pushUniform 再调 pushVoxelTexture：native 侧每次
-        // dx12PushDescriptors 都会写一条新的 descriptor table，两次调用
-        // 互相覆盖导致 SRV 槽位错乱。pushVoxelTexture 本身已带 CBV。
-        if (voxelAtlas != 0L) {
-            pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
-        } else {
-            pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
+        if (drawOpaque && hasOpaque) {
+            long voxelPipeline = voxelPipelineFor(colorFormat);
+            if (voxelPipeline != 0L) {
+                Dx12Native.dx12SetPipeline(ctx, voxelPipeline, true);
+                Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
+                    0L, VOXEL_VERTEX_STRIDE);
+                Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
+                // 图集 SRV 可用时推 CBV+SRV 两条；不可用时只推 CBV。
+                // 不能先调 pushUniform 再调 pushVoxelTexture：native 侧每次
+                // dx12PushDescriptors 都会写一条新的 descriptor table，两次调用
+                // 互相覆盖导致 SRV 槽位错乱。pushVoxelTexture 本身已带 CBV。
+                if (voxelAtlas != 0L) {
+                    pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
+                } else {
+                    pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
+                }
+                if (gpuCull) {
+                    Dx12Native.dx12DrawIndexedIndirectCount(ctx, opaqueArgs, 0L,
+                        this.voxelCullCounter.handle(), counterOffset,
+                        this.voxelCullArgsCapacity);
+                } else {
+                    int opaqueBase = fillVoxelArgs(this.voxelOpaqueDraws, true);
+                    Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
+                        (long) opaqueBase * 4L, this.voxelOpaqueDraws.size());
+                }
+            }
         }
-        if (gpuCull) {
-            Dx12Native.dx12DrawIndexedIndirectCount(ctx, opaqueArgs, 0L,
-                this.voxelCullCounter.handle(), counterOffset, this.voxelCullArgsCapacity);
-        } else if (!this.voxelOpaqueDraws.isEmpty()) {
-            int opaqueBase = fillVoxelArgs(this.voxelOpaqueDraws, true);
-            Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
-                (long) opaqueBase * 4L, this.voxelOpaqueDraws.size());
-        }
-        // 玻璃/玻璃板：另一个管线、关深度写入。
-        long glassPipeline = voxelGlassPipelineFor(colorFormat);
-        if (glassPipeline == 0L) {
-            return;
-        }
-        Dx12Native.dx12SetPipeline(ctx, glassPipeline, true);
-        Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
-            0L, VOXEL_VERTEX_STRIDE);
-        Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
-        if (voxelAtlas != 0L) {
-            pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
-        } else {
-            pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
-        }
-        if (gpuCull) {
-            Dx12Native.dx12DrawIndexedIndirectCount(ctx, glassArgs, 0L,
-                this.voxelCullCounter.handle(), counterOffset + 4L, this.voxelCullArgsCapacity);
-        } else if (!this.voxelGlassDraws.isEmpty()) {
-            int glassBase = fillVoxelArgs(this.voxelGlassDraws, false);
-            Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
-                (long) glassBase * 4L, this.voxelGlassDraws.size());
+        if (drawGlass && hasGlass) {
+            // 玻璃/玻璃板：另一个管线、关深度写入。必须在所有不透明之后画，
+            // 否则远景不透明会盖掉近处水面/玻璃的染色（看起来像水变透明了）。
+            long glassPipeline = voxelGlassPipelineFor(colorFormat);
+            if (glassPipeline != 0L) {
+                Dx12Native.dx12SetPipeline(ctx, glassPipeline, true);
+                Dx12Native.dx12SetVertexBuffer(ctx, 0, voxelBuffer.handle(),
+                    0L, VOXEL_VERTEX_STRIDE);
+                Dx12Native.dx12SetIndexBuffer(ctx, this.voxelIndexBuffer.handle(), 1);
+                if (voxelAtlas != 0L) {
+                    pushVoxelTexture(ctx, voxelUniform, voxelAtlas, coverageMask);
+                } else {
+                    pushVoxelNoTexture(ctx, voxelUniform, coverageMask);
+                }
+                if (gpuCull) {
+                    Dx12Native.dx12DrawIndexedIndirectCount(ctx, glassArgs, 0L,
+                        this.voxelCullCounter.handle(), counterOffset + 4L,
+                        this.voxelCullArgsCapacity);
+                } else {
+                    int glassBase = fillVoxelArgs(this.voxelGlassDraws, false);
+                    Dx12Native.dx12DrawIndexedIndirect(ctx, this.voxelArgsBuffer.handle(),
+                        (long) glassBase * 4L, this.voxelGlassDraws.size());
+                }
+            }
         }
     }
 
