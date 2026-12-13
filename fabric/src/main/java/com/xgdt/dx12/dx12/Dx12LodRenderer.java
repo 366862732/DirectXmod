@@ -754,6 +754,7 @@ public final class Dx12LodRenderer {
         + "            {\n"
         + "                Counters[2] = 0; Counters[3] = 0;\n"
         + "            }\n"
+        + "            Counters[4] = 0;\n"
         + "        }\n"
         + "        return;\n"
         + "    }\n"
@@ -855,7 +856,13 @@ public final class Dx12LodRenderer {
         + "                    }\n"
         + "                    // 反向 Z：covered > nearest 表示矩形里最远的表面都比\n"
         + "                    // 区块最近角更近。留 1% 余量吸收深度精度/边界误差。\n"
-        + "                    if (covered > nearest * 1.01) return;\n"
+        + "                    if (covered > nearest * 1.01)\n"
+        + "                    {\n"
+        + "                        // Counters[4] 只用于诊断：本次 dispatch 有多少块被\n"
+        + "                        // HZB 剔掉。没有它就只能靠猜测判断剔除是否生效。\n"
+        + "                        InterlockedAdd(Counters[4], 1);\n"
+        + "                        return;\n"
+        + "                    }\n"
         + "                }\n"
         + "            }\n"
         + "        }\n"
@@ -1397,8 +1404,15 @@ public final class Dx12LodRenderer {
     private Dx12GpuBuffer voxelCullReadback;
     /** 近圈外圈剔除后的计数快照（此时 [2] 是外圈条数，远景还没写）。 */
     private Dx12GpuBuffer voxelCullReadbackOuter;
-    /** [0..3] = 最后一轮的四个计数；[4..7] = 外圈剔除后的快照。 */
-    private final int[] voxelDrawnCommands = new int[8];
+    /**
+     * 计数快照。布局：0..4 = 最后一轮（内不透明 / 近玻璃 / 远不透明 / 远玻璃 /
+     * 被 HZB 剔掉的条数）；5..9 = 近圈外圈剔除后的同一组值。
+     */
+    private final int[] voxelDrawnCommands = new int[10];
+    /** 第二张网格（远景剔除用的那张）的 READBACK 副本，5 秒诊断统计覆盖率。 */
+    private Dx12GpuBuffer voxelGridReadback;
+    /** 当前帧的深度映射：深度 = scale / 距离（方块）。诊断把网格深度换算成距离。 */
+    private float voxelDepthScale = 1.0f;
     private int voxelCullArgsCapacity;
     private final int[] voxelCullConstants = new int[VOXEL_CULL_CONST_COUNT];
 
@@ -1947,6 +1961,7 @@ public final class Dx12LodRenderer {
         float seamDistance = Math.max(vanillaInner, zNear * 4.0f);
         float depthScale = zNear * Mth.clamp((camera.depthFar - seamDistance) / camera.depthFar,
             0.2f, 1.0f);
+        this.voxelDepthScale = depthScale;
         Matrix4f projection = new Matrix4f().setPerspective(
             fovY(camera.projectionMatrix), aspect(camera.projectionMatrix), zNear, far, true);
         projection.m22(0.0f);
@@ -2156,6 +2171,13 @@ public final class Dx12LodRenderer {
         copyCullCounters(ctx, this.voxelCullReadback);
         if (!hzb) {
             copyCullCounters(ctx, this.voxelCullReadbackOuter);
+        }
+        // 最后这张网格也复制一份（64KB）：诊断用它统计「有多少格子真的被几何覆盖」，
+        // 网格全 0 时遮挡剔除一块都剔不掉，这是最难从计数上看出来的失效。
+        if (hzb && this.hzbGridBuffer != null && !this.hzbGridBuffer.isClosed()
+            && this.voxelGridReadback != null && !this.voxelGridReadback.isClosed()) {
+            Dx12Native.dx12CopyBuffer(ctx, this.hzbGridBuffer.handle(), 0L,
+                this.voxelGridReadback.handle(), 0L, (long) HZB_GRID * HZB_GRID * 4L);
         }
     }
 
@@ -2927,7 +2949,42 @@ public final class Dx12LodRenderer {
         // 回读上一帧（或上几帧）实际发出的绘制条数。读的是 READBACK 堆的副本，
         // 数据最多落后两三帧，对 5 秒一次的诊断完全够用，也不会阻塞渲染线程。
         readCullCounters(this.voxelCullReadback, 0);
-        readCullCounters(this.voxelCullReadbackOuter, 4);
+        readCullCounters(this.voxelCullReadbackOuter, 5);
+        // 深度网格覆盖率：非零格占比 + 换算成距离的范围。全 0 意味着没有任何
+        // 可当遮挡物的深度，HZB 一块都剔不掉（这是计数上看不出来的失效）。
+        String gridStats = "-";
+        if (this.voxelGridReadback != null && !this.voxelGridReadback.isClosed()) {
+            try {
+                int bytes = HZB_GRID * HZB_GRID * 4;
+                java.nio.ByteBuffer g = Dx12Native.dx12MapBuffer(
+                    this.voxelGridReadback.handle(), 0L, bytes, true, false);
+                if (g != null) {
+                    g.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    int nonZero = 0;
+                    float minDepth = 1f;
+                    float maxDepth = 0f;
+                    for (int i = 0; i < HZB_GRID * HZB_GRID; i++) {
+                        float d = g.getFloat(i * 4);
+                        if (d > 0f) {
+                            nonZero++;
+                            if (d < minDepth) {
+                                minDepth = d;
+                            }
+                            if (d > maxDepth) {
+                                maxDepth = d;
+                            }
+                        }
+                    }
+                    Dx12Native.dx12UnmapBuffer(this.voxelGridReadback.handle());
+                    float scale = Math.max(1.0e-9f, this.voxelDepthScale);
+                    float farDist = minDepth > 0f ? scale / minDepth : 0f;
+                    float nearDist = maxDepth > 0f ? scale / maxDepth : 0f;
+                    gridStats = String.format(java.util.Locale.ROOT, "%d%% %.0f~%.0fm",
+                        nonZero * 100 / (HZB_GRID * HZB_GRID), nearDist, farDist);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         LodVoxelCache cache = LodVoxelCache.getInstance();
         LodRegionCache region = LodRegionCache.getInstance();
         int untexturedFaces = 0;
@@ -2960,14 +3017,15 @@ public final class Dx12LodRenderer {
                 }
             }
         }
-        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 绘制=内{}/外{}/远{} 玻璃={}/{} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} HZB={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 绘制=内{}/外{}/远{} 玻璃={}/{} 剔除[外{} 远{}] 网格={} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} HZB={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             String.format(java.util.Locale.ROOT, "%.1f", Dx12RenderProf.frameMs()),
             String.format(java.util.Locale.ROOT, "%.2f", this.lodCpuMs),
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
             this.voxelDrawnFarOuterRing, this.voxelFaceCount, glassFaces, untexturedFaces,
             nearMeshes, farMeshes, visNearMeshes, visFarMeshes,
-            this.voxelDrawnCommands[0], this.voxelDrawnCommands[6], this.voxelDrawnCommands[2],
+            this.voxelDrawnCommands[0], this.voxelDrawnCommands[7], this.voxelDrawnCommands[2],
             this.voxelDrawnCommands[1], this.voxelDrawnCommands[3],
+            this.voxelDrawnCommands[9], this.voxelDrawnCommands[4], gridStats,
             nearFaces, farFaces,
             this.voxelRelayoutCount,
             this.voxelPersistentUsed, VOXEL_MAX_VERTICES,
@@ -2990,10 +3048,10 @@ public final class Dx12LodRenderer {
         }
         try {
             java.nio.ByteBuffer rb = Dx12Native.dx12MapBuffer(
-                source.handle(), 0L, 16L, true, false);
+                source.handle(), 0L, 32L, true, false);
             if (rb != null) {
                 rb.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < 5; i++) {
                     this.voxelDrawnCommands[base + i] = rb.getInt(i * 4);
                 }
                 Dx12Native.dx12UnmapBuffer(source.handle());
@@ -3003,7 +3061,8 @@ public final class Dx12LodRenderer {
         }
     }
 
-    /** 相机是否还落在上一份体素几何覆盖的区块矩形内。 */    private boolean voxelRectContains(int blockX, int blockZ) {
+    /** 相机是否还落在上一份体素几何覆盖的区块矩形内。 */
+    private boolean voxelRectContains(int blockX, int blockZ) {
         return this.voxelMaxBlockX > this.voxelMinBlockX
             && this.voxelMaxBlockZ > this.voxelMinBlockZ
             && blockX >= this.voxelMinBlockX && blockX < this.voxelMaxBlockX
@@ -3326,13 +3385,13 @@ public final class Dx12LodRenderer {
                 this.voxelGlassArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
                 this.voxelFarOpaqueArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
                 this.voxelFarGlassArgsGpu = new Dx12GpuBuffer(BUFFER_USAGE_UAV, bytes);
-                this.voxelCullCounter = new Dx12GpuBuffer(BUFFER_USAGE_UAV, 16L);
+                this.voxelCullCounter = new Dx12GpuBuffer(BUFFER_USAGE_UAV, 32L);
                 this.voxelCullArgsCapacity = newCapacity;
             }
             if (this.voxelCullReadback == null || this.voxelCullReadback.isClosed()
                 || this.voxelCullReadbackOuter == null || this.voxelCullReadbackOuter.isClosed()) {
-                this.voxelCullReadback = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_READ, 16L);
-                this.voxelCullReadbackOuter = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_READ, 16L);
+                this.voxelCullReadback = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_READ, 32L);
+                this.voxelCullReadbackOuter = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_READ, 32L);
             }
             ensureHzbResources();
             return true;
@@ -3490,6 +3549,10 @@ public final class Dx12LodRenderer {
                 this.hzbGridBuffer = new Dx12GpuBuffer(
                     BUFFER_USAGE_UAV, (long) HZB_GRID * HZB_GRID * 4L);
             }
+            if (this.voxelGridReadback == null || this.voxelGridReadback.isClosed()) {
+                this.voxelGridReadback = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_READ,
+                    (long) HZB_GRID * HZB_GRID * 4L);
+            }
             if (this.hzbBuildPipeline == 0L) {
                 long handle = Dx12Native.dx12CreateComputePipeline(
                     HZB_BUILD_SHADER.getBytes(StandardCharsets.UTF_8), 1, 1, 4);
@@ -3552,7 +3615,7 @@ public final class Dx12LodRenderer {
         if (target != null && !target.isClosed() && this.voxelCullCounter != null
             && !this.voxelCullCounter.isClosed()) {
             Dx12Native.dx12CopyBuffer(ctx, this.voxelCullCounter.handle(), 0L,
-                target.handle(), 0L, 16L);
+                target.handle(), 0L, 32L);
         }
     }
 

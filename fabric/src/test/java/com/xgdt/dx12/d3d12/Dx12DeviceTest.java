@@ -627,8 +627,8 @@ public class Dx12DeviceTest {
         long glassArgs = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
         long farOpaque = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
         long farGlass = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
-        long counters = Dx12Native.dx12CreateBuffer(1024, 16L);
-        long readback = Dx12Native.dx12CreateBuffer(1, 16L);
+        long counters = Dx12Native.dx12CreateBuffer(1024, 32L);
+        long readback = Dx12Native.dx12CreateBuffer(1, 32L);
         long pipeline = 0L;
         try {
             writeEntry(entries, 498f, 100f, 998f, 566f, 164f, 1066f, 6, 0);
@@ -706,8 +706,8 @@ public class Dx12DeviceTest {
         long glassArgs = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
         long farOpaque = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
         long farGlass = Dx12Native.dx12CreateBuffer(1024, CAP * 5 * 4L);
-        long counters = Dx12Native.dx12CreateBuffer(1024, 16L);
-        long readback = Dx12Native.dx12CreateBuffer(1, 16L);
+        long counters = Dx12Native.dx12CreateBuffer(1024, 32L);
+        long readback = Dx12Native.dx12CreateBuffer(1, 32L);
         long pipeline = 0L;
         try {
             // 近圈区块：16 宽（条目外扩后 20 宽），中心距相机约 148 格。
@@ -825,7 +825,7 @@ public class Dx12DeviceTest {
         int[] srvStrides = {48, 4};
         long[] uav = {opaqueArgs, glassArgs, farOpaque, farGlass, counters};
         int[] uavOffsets = {0, 0, 0, 0, 0};
-        int[] uavCounts = {16 * 5, 16 * 5, 16 * 5, 16 * 5, 4};
+        int[] uavCounts = {16 * 5, 16 * 5, 16 * 5, 16 * 5, 8};
         int[] uavStrides = {4, 4, 4, 4, 4};
 
         Dx12Native.dx12BeginCommandList(ctx);
@@ -843,10 +843,10 @@ public class Dx12DeviceTest {
         String err = Dx12Native.dx12DispatchCompute(ctx, pipeline, c, srv, srvOffsets,
             srvCounts, srvStrides, null, uav, uavOffsets, uavCounts, uavStrides, 1, 1, 1);
         assertNull(err, "cull dispatch failed: " + err);
-        Dx12Native.dx12CopyBuffer(ctx, counters, 0, readback, 0, 16L);
+        Dx12Native.dx12CopyBuffer(ctx, counters, 0, readback, 0, 32L);
         long fence = Dx12Native.dx12Submit(ctx);
         assertTrue(Dx12Native.dx12WaitForFence(ctx, fence, 10_000_000_000L), "GPU must finish");
-        ByteBuffer rb = Dx12Native.dx12MapBuffer(readback, 0, 16L, true, false);
+        ByteBuffer rb = Dx12Native.dx12MapBuffer(readback, 0, 32L, true, false);
         assertNotNull(rb, "counter readback must be mappable");
         rb.order(java.nio.ByteOrder.LITTLE_ENDIAN);
         out.innerOpaque = rb.getInt(0);
