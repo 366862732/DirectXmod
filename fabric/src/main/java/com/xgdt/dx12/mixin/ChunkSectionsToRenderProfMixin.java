@@ -1,6 +1,6 @@
 package com.xgdt.dx12.mixin;
 
-import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.blaze3d.textures.GpuSampler;
 import com.xgdt.dx12.dx12.Dx12RenderProf;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;

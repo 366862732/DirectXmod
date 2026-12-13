@@ -1,16 +1,16 @@
 package com.xgdt.dx12.dx12;
 
-import com.mojang.renderpearl.api.buffers.GpuBuffer;
-import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
-import com.mojang.renderpearl.api.commands.GpuFence;
-import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
-import com.mojang.renderpearl.api.commands.GpuQueryPool;
-import com.mojang.renderpearl.api.commands.RenderPass;
-import com.mojang.renderpearl.backend.api.RenderPassBackend;
-import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
-import com.mojang.renderpearl.api.buffers.TransientMemory;
-import com.mojang.renderpearl.api.textures.GpuTexture;
-import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.mojang.blaze3d.buffers.GpuFence;
+import com.mojang.blaze3d.systems.CommandEncoderBackend;
+import com.mojang.blaze3d.systems.GpuQueryPool;
+import com.mojang.blaze3d.systems.RenderPass;
+import com.mojang.blaze3d.systems.RenderPassBackend;
+import com.mojang.blaze3d.systems.RenderPassDescriptor;
+import com.mojang.blaze3d.systems.TransientMemory;
+import com.mojang.blaze3d.textures.GpuTexture;
+import com.mojang.blaze3d.textures.GpuTextureView;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -239,7 +239,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
 
     @Override
     public RenderPassBackend createRenderPass(RenderPassDescriptor descriptor) {
-        List<RenderPassDescriptor.Attachment> colorAttachments =
+        List<RenderPassDescriptor.@Nullable Attachment<Optional<Vector4fc>>> colorAttachments =
             descriptor.colorAttachments();
         int colorCount = colorAttachments.size();
         long[] colorTextures = new long[colorCount];
@@ -247,7 +247,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         byte[] colorClearFlags = new byte[colorCount];
         float[] clearColors = new float[colorCount * 4];
         for (int i = 0; i < colorCount; ++i) {
-            RenderPassDescriptor.Attachment attachment = colorAttachments.get(i);
+            RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment = colorAttachments.get(i);
             if (attachment == null) {
                 colorTextures[i] = 0L;  // withUnusedColorAttachment
                 continue;
@@ -274,7 +274,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         int depthMip = 0;
         byte depthClearFlag = 0;
         double depthClearValue = 0.0;
-        RenderPassDescriptor.Attachment depthAttachment = descriptor.depthAttachment();
+        RenderPassDescriptor.Attachment<OptionalDouble> depthAttachment = descriptor.depthAttachment();
         if (depthAttachment != null) {
             GpuTextureView depthView = depthAttachment.textureView();
             depthTexture = ((Dx12GpuTexture) depthView.texture()).handle();
@@ -287,7 +287,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             }
         }
 
-        RenderPass.RenderArea area = descriptor.renderArea();
+        RenderPass.RenderArea area = descriptor.renderArea;
         int x = 0, y = 0, w = 0, h = 0;
         if (area != null) {
             x = area.x();
@@ -321,7 +321,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         // 镜像/错位、按钮底图裁剪区错乱（实测日志中 854x480 主 pass 命中 4920 次）。
         boolean flipY = false;
         if (hasDepth && colorCount > 0) {
-            RenderPassDescriptor.Attachment first = colorAttachments.get(0);
+            RenderPassDescriptor.Attachment<Optional<Vector4fc>> first = colorAttachments.get(0);
             if (first != null && first.textureView() != null) {
                 int usage = ((Dx12GpuTexture) first.textureView().texture()).usage();
                 if (usage == 13) {

@@ -1,6 +1,6 @@
 package com.xgdt.dx12.dx12;
 
-import com.mojang.renderpearl.util.ShaderCompileException;
+import com.mojang.blaze3d.vulkan.glsl.ShaderCompileException;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.ArrayList;

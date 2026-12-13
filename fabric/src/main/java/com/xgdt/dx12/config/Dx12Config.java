@@ -42,8 +42,6 @@ public class Dx12Config {
     private static final String KEY_HZB = "hzb";
     /** 近圈 1 方块精度的半径（方块，384..1024）。 */
     private static final String KEY_LOD_NEAR = "lod_near_detail";
-    /** 是否优先使用 DX12 后端：0 = 尊重原版 graphics backend 设置。 */
-    private static final String KEY_PREFER_DX12 = "prefer_dx12";
 
     /** LOD 距离滑块的下限（区块）。 */
     public static final int LOD_DISTANCE_MIN = 32;
@@ -102,13 +100,6 @@ public class Dx12Config {
      * 几何移进显存后余量很足，默认从 640 提到 768（接近 Voxy 的 770m）。
      */
     private int lodNearDetail = 768;
-    /**
-     * 是否优先使用 DX12 后端。26.4 的 options.txt 默认写的是
-     * {@code preferredGraphicsBackend:"vulkan"}，如果照原版顺序就会永远先起 Vulkan，
-     * DX12 后端根本没机会接管。默认 1：后端列表里永远先试 DX12，失败才回退原版顺序；
-     * 设成 0 则完全尊重原版设置。
-     */
-    private int preferDx12 = 1;
 
     private Dx12Config() {
         configPath = Path.of(System.getProperty("user.dir"), FILE_NAME);
@@ -275,15 +266,6 @@ public class Dx12Config {
         save();
     }
 
-    /** 是否优先使用 DX12 后端。 */
-    public boolean isPreferDx12() { return preferDx12 == 1; }
-
-    public void setPreferDx12(int enabled) {
-        this.preferDx12 = enabled == 1 ? 1 : 0;
-        props.setProperty(KEY_PREFER_DX12, String.valueOf(this.preferDx12));
-        save();
-    }
-
     /** 近圈 1 方块精度的半径（方块）。 */
     public int getLodNearDetail() { return lodNearDetail; }
 
@@ -404,7 +386,6 @@ public class Dx12Config {
                 lodCache = parseInt(props.getProperty(KEY_LOD_CACHE, "1"), 1) == 1 ? 1 : 0;
                 prof = parseInt(props.getProperty(KEY_PROF, "0"), 0) == 1 ? 1 : 0;
                 hzb = parseInt(props.getProperty(KEY_HZB, "1"), 1) == 1 ? 1 : 0;
-                preferDx12 = parseInt(props.getProperty(KEY_PREFER_DX12, "1"), 1) == 1 ? 1 : 0;
                 lodNearDetail = Math.max(384, Math.min(1024,
                     parseInt(props.getProperty(KEY_LOD_NEAR, "768"), 768)));
                 com.xgdt.dx12.dx12.Dx12RenderProf.ENABLED =
