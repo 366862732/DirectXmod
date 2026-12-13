@@ -148,7 +148,8 @@ public final class LodRegionCache {
      * 整块数据约 16×16×384 项，只在建网时临时存在，不进入长期缓存。
      */
     public record VoxelChunk(int minY, int height, int topY,
-                             int[] palette, String[] paletteNames, short[] blocks)
+                             int[] palette, String[] paletteNames, byte[] paletteShapes,
+                             short[] blocks)
         implements LodVoxelMesher.VoxelSource {
         /** 区块内坐标（x/z 为 0..15，y 为绝对世界坐标）是否有实心方块。 */
         public boolean solid(int x, int y, int z) {
@@ -180,6 +181,19 @@ public final class LodRegionCache {
             }
             return this.paletteNames[idx];
         }
+
+        /** 非整格形状（半砖/楼梯）；整格和未知方块返回 {@link LodVoxelMesher#SHAPE_CUBE}。 */
+        public byte shape(int x, int y, int z) {
+            int ly = y - this.minY;
+            if (ly < 0 || ly >= this.height || x < 0 || x > 15 || z < 0 || z > 15) {
+                return LodVoxelMesher.SHAPE_CUBE;
+            }
+            int idx = this.blocks[(ly * 16 + z) * 16 + x] & 0xFFFF;
+            if (idx >= this.paletteShapes.length) {
+                return LodVoxelMesher.SHAPE_CUBE;
+            }
+            return this.paletteShapes[idx];
+        }
     }
 
     /**
@@ -207,6 +221,12 @@ public final class LodRegionCache {
         public String blockName(int x, int y, int z) {
             VoxelChunk chunk = chunk(x, z);
             return chunk == null ? null : chunk.blockName(x & 15, y, z & 15);
+        }
+
+        @Override
+        public byte shape(int x, int y, int z) {
+            VoxelChunk chunk = chunk(x, z);
+            return chunk == null ? LodVoxelMesher.SHAPE_CUBE : chunk.shape(x & 15, y, z & 15);
         }
     }
 
@@ -1251,6 +1271,7 @@ public final class LodRegionCache {
         short[] blocks = new short[16 * 16 * height];
         int[] palette = new int[256];
         String[] paletteNames = new String[256];
+        byte[] paletteShapes = new byte[256];
         palette[0] = -1;
         paletteNames[0] = null;
         int paletteSize = 1;
@@ -1281,17 +1302,21 @@ public final class LodRegionCache {
                 if (color == -1 || !isSolidBlock(name)) {
                     continue;
                 }
-                Integer id = nameToIndex.get(name);
+                byte shape = shapeOf(state);
+                String key = shape == LodVoxelMesher.SHAPE_CUBE ? name : name + "#" + shape;
+                Integer id = nameToIndex.get(key);
                 if (id == null) {
                     if (paletteSize == palette.length) {
                         int capacity = paletteSize * 2;
                         palette = Arrays.copyOf(palette, capacity);
                         paletteNames = Arrays.copyOf(paletteNames, capacity);
+                        paletteShapes = Arrays.copyOf(paletteShapes, capacity);
                     }
                     id = paletteSize;
                     palette[paletteSize] = color;
                     paletteNames[paletteSize] = name;
-                    nameToIndex.put(name, paletteSize);
+                    paletteShapes[paletteSize] = shape;
+                    nameToIndex.put(key, paletteSize);
                     paletteSize++;
                 }
                 blocks[((localBase + y) * 16 + z) * 16 + x] = (short) (int) id;
@@ -1304,6 +1329,7 @@ public final class LodRegionCache {
         return new VoxelChunk(minY, height, topY,
             Arrays.copyOf(palette, paletteSize),
             Arrays.copyOf(paletteNames, paletteSize),
+            Arrays.copyOf(paletteShapes, paletteSize),
             blocks);
     }
 
@@ -1408,10 +1434,12 @@ public final class LodRegionCache {
         short[] blocks = new short[16 * 16 * height];
         int[] palette = new int[256];
         String[] paletteNames = new String[256];
+        byte[] paletteShapes = new byte[256];
         palette[0] = -1;
         paletteNames[0] = null;
         int paletteSize = 1;
-        // 方块名 → 区块级调色板下标：同名方块合并，避免调色板爆炸
+        // (方块名, 形状) → 区块级调色板下标：同名同形合并，避免调色板爆炸；
+        // 同名不同形（朝东/朝西的楼梯）必须分开，否则朝向会串。
         Map<String, Integer> nameToIndex = new HashMap<>();
 
         ListTag list = tag.getListOrEmpty("sections");
@@ -1431,16 +1459,19 @@ public final class LodRegionCache {
             for (int p = 0; p < remap.length; p++) {
                 int color = data.paletteColors[p];
                 String name = p < data.paletteNames.length ? data.paletteNames[p] : null;
-                // 非实心方块（草、花、火把、地毯、台阶……）在体素 LOD 里一律当空气：
+                // 非实心方块（草、花、火把、地毯……）在体素 LOD 里一律当空气：
                 // 它们在远处根本看不见，算进去只会让一个平原区块凭空多出上千个面。
                 if (color == -1 || !data.paletteSolid[p]) {
                     remap[p] = 0;
                     continue;
                 }
-                // 同名方块合并（同一注册名共享同一调色板槽），避免调色板无限增长
+                byte shape = p < data.paletteShapes.length
+                    ? data.paletteShapes[p] : LodVoxelMesher.SHAPE_CUBE;
+                String key = name == null || shape == LodVoxelMesher.SHAPE_CUBE
+                    ? name : name + "#" + shape;
                 int found = -1;
-                if (name != null) {
-                    Integer cached = nameToIndex.get(name);
+                if (key != null) {
+                    Integer cached = nameToIndex.get(key);
                     if (cached != null) {
                         found = cached;
                     }
@@ -1450,12 +1481,14 @@ public final class LodRegionCache {
                         int newCap = paletteSize * 2;
                         palette = Arrays.copyOf(palette, newCap);
                         paletteNames = Arrays.copyOf(paletteNames, newCap);
+                        paletteShapes = Arrays.copyOf(paletteShapes, newCap);
                     }
                     found = paletteSize;
                     palette[paletteSize] = color;
                     paletteNames[paletteSize] = name;
-                    if (name != null) {
-                        nameToIndex.put(name, paletteSize);
+                    paletteShapes[paletteSize] = shape;
+                    if (key != null) {
+                        nameToIndex.put(key, paletteSize);
                     }
                     paletteSize++;
                 }
@@ -1494,6 +1527,7 @@ public final class LodRegionCache {
         return new VoxelChunk(minY, height, topY,
             Arrays.copyOf(palette, paletteSize),
             Arrays.copyOf(paletteNames, paletteSize),
+            Arrays.copyOf(paletteShapes, paletteSize),
             blocks);
     }
 
@@ -1685,6 +1719,7 @@ public final class LodRegionCache {
         boolean[] logs = new boolean[size];
         boolean[] solid = new boolean[size];
         String[] names = new String[size];
+        byte[] shapes = new byte[size];
         for (int p = 0; p < size; p++) {
             CompoundTag entry = palette.getCompoundOrEmpty(p);
             String name = entry.getStringOr("Name", "minecraft:air");
@@ -1692,10 +1727,11 @@ public final class LodRegionCache {
             logs[p] = isLogName(name);
             solid[p] = isSolidBlock(name);
             names[p] = name;
+            shapes[p] = shapeForEntry(name, entry);
         }
         if (size == 1) {
             // 整节只有一种方块，磁盘上没有 data
-            return new SectionData(colors, logs, solid, names, null);
+            return new SectionData(colors, logs, solid, names, shapes, null);
         }
         Optional<long[]> rawData = blockStates.getLongArray("data");
         if (rawData.isEmpty()) {
@@ -1714,7 +1750,76 @@ public final class LodRegionCache {
         } catch (Throwable t) {
             return null;
         }
-        return new SectionData(colors, logs, solid, names, storage);
+        return new SectionData(colors, logs, solid, names, shapes, storage);
+    }
+
+    /**
+     * 从 region 的调色板项解析方块形状（只有半砖/楼梯需要看 state 属性）。
+     *
+     * <p>palette 项是 {@code {Name, Properties}}，Properties 里就是 {@code type=top}、
+     * {@code facing=east}、{@code half=bottom} 这些真实状态。远景 LOD 以前把它们
+     * 全当整格，楼梯/台阶看起来像实心方块；这里把形状带进调色板，near 网格再按
+     * 真实形状生成几何。
+     */
+    private static byte shapeForEntry(String name, CompoundTag entry) {
+        if (name == null || (!name.endsWith("_slab") && !name.endsWith("_stairs"))) {
+            return LodVoxelMesher.SHAPE_CUBE;
+        }
+        try {
+            Block block = BuiltInRegistries.BLOCK.getValue(Identifier.parse(name));
+            if (block == null) {
+                return LodVoxelMesher.SHAPE_CUBE;
+            }
+            BlockState state = block.defaultBlockState();
+            CompoundTag props = entry.getCompoundOrEmpty("Properties");
+            if (!props.isEmpty()) {
+                var definition = block.getStateDefinition();
+                for (String key : props.keySet()) {
+                    var property = definition.getProperty(key);
+                    var value = props.getString(key);
+                    if (property != null && value.isPresent()) {
+                        state = applyProperty(state, property, value.get());
+                    }
+                }
+            }
+            return shapeOf(state);
+        } catch (Throwable t) {
+            return LodVoxelMesher.SHAPE_CUBE;
+        }
+    }
+
+    private static <T extends Comparable<T>> BlockState applyProperty(
+            BlockState state, net.minecraft.world.level.block.state.properties.Property<T> property,
+            String value) {
+        return property.getValue(value).map(v -> state.setValue(property, v)).orElse(state);
+    }
+
+    /** 由真实 {@link BlockState} 得出体素 LOD 的形状编号。 */
+    static byte shapeOf(BlockState state) {
+        try {
+            Block block = state.getBlock();
+            if (block instanceof net.minecraft.world.level.block.SlabBlock) {
+                return switch (state.getValue(net.minecraft.world.level.block.SlabBlock.TYPE)) {
+                    case BOTTOM -> LodVoxelMesher.SHAPE_SLAB_BOTTOM;
+                    case TOP -> LodVoxelMesher.SHAPE_SLAB_TOP;
+                    default -> LodVoxelMesher.SHAPE_CUBE;
+                };
+            }
+            if (block instanceof net.minecraft.world.level.block.StairBlock) {
+                int facing = switch (state.getValue(
+                        net.minecraft.world.level.block.StairBlock.FACING)) {
+                    case NORTH -> 0;
+                    case SOUTH -> 1;
+                    case WEST -> 2;
+                    default -> 3;
+                };
+                boolean top = state.getValue(net.minecraft.world.level.block.StairBlock.HALF)
+                    == net.minecraft.world.level.block.state.properties.Half.TOP;
+                return LodVoxelMesher.stairsShape(facing, top);
+            }
+        } catch (Throwable ignored) {
+        }
+        return LodVoxelMesher.SHAPE_CUBE;
     }
 
     /** 方块注册名是否是树干类方块（原木 / 木头 / 菌柄 / 菌丝体）。 */
@@ -1762,7 +1867,8 @@ public final class LodRegionCache {
 
     /** 已解析的 section：{@code storage == null} 表示整节同一种方块。 */
     private record SectionData(int[] paletteColors, boolean[] paletteLogs, boolean[] paletteSolid,
-                               String[] paletteNames, SimpleBitStorage storage) {
+                               String[] paletteNames, byte[] paletteShapes,
+                               SimpleBitStorage storage) {
         /** {@code y}/{@code x}/{@code z} 均为 section 内的 0..15 坐标。 */
         int colorAt(int y, int x, int z) {
             int index = this.storage == null ? 0 : this.storage.get((y << 4 | z) << 4 | x);

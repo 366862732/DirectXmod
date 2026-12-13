@@ -28,7 +28,8 @@ class LodChunkCodecTest {
                 blocks[((65 - MIN_Y) * 16 + z) * 16 + x] = 2;
             }
         }
-        return new LodRegionCache.VoxelChunk(MIN_Y, HEIGHT, 65, palette, names, blocks);
+        return new LodRegionCache.VoxelChunk(MIN_Y, HEIGHT, 65, palette, names,
+            new byte[]{0, LodVoxelMesher.SHAPE_SLAB_BOTTOM, 0}, blocks);
     }
 
     @Test
@@ -44,6 +45,7 @@ class LodChunkCodecTest {
         assertEquals(original.topY(), decoded.topY());
         assertArrayEquals(original.palette(), decoded.palette());
         assertArrayEquals(original.paletteNames(), decoded.paletteNames());
+        assertArrayEquals(original.paletteShapes(), decoded.paletteShapes());
         assertArrayEquals(original.blocks(), decoded.blocks());
     }
 
@@ -51,7 +53,7 @@ class LodChunkCodecTest {
     void airOnlyChunkRoundTrips() {
         LodRegionCache.VoxelChunk air = new LodRegionCache.VoxelChunk(
             MIN_Y, HEIGHT, MIN_Y,
-            new int[]{-1}, new String[]{null},
+            new int[]{-1}, new String[]{null}, new byte[]{0},
             new short[16 * 16 * HEIGHT]);
         LodRegionCache.VoxelChunk decoded = LodChunkCodec.decode(LodChunkCodec.encode(air));
         assertNotNull(decoded);
@@ -87,7 +89,7 @@ class LodChunkCodecTest {
     void encodeRejectsInconsistentBlockArray() {
         LodRegionCache.VoxelChunk broken = new LodRegionCache.VoxelChunk(
             MIN_Y, HEIGHT, 0,
-            new int[]{-1}, new String[]{null},
+            new int[]{-1}, new String[]{null}, new byte[]{0},
             new short[10]);
         assertNull(LodChunkCodec.encode(broken));
     }

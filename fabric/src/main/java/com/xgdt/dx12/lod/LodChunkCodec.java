@@ -22,6 +22,7 @@ import java.util.Arrays;
  * u16 paletteSize
  * i32 paletteSize × RGB
  * paletteSize × { u16 len + bytes }    // 方块注册名（null 编码 len=0）
+ * paletteSize × u8                     // 方块形状（v5：半砖/楼梯）
  * u16 16×16×height × 调色板下标
  * </pre>
  */
@@ -34,8 +35,9 @@ public final class LodChunkCodec {
      * <p>v4：早期版本在 section 解码失败时会把整块缓存成「全空气」，城市里
      *      表现为一个个 16×16 的实心区块被掏空（能透过方块看到后面）。递增
      *      版本让这些旧 payload 全部失效，重新从 region/NBT 解码。
+     * <p>v5：调色板带方块形状（半砖/楼梯），旧缓存没有形状表，必须重解。
      */
-    public static final int VERSION = 4;
+    public static final int VERSION = 5;
 
     /** 固定头字节数：version + reserved + minY + height + topY + paletteSize。 */
     private static final int HEADER = 12;
@@ -47,11 +49,13 @@ public final class LodChunkCodec {
     public static byte[] encode(LodRegionCache.VoxelChunk chunk) {
         int[] palette = chunk.palette();
         String[] names = chunk.paletteNames();
+        byte[] shapes = chunk.paletteShapes();
         short[] blocks = chunk.blocks();
         if (palette.length == 0 || palette.length > 0xFFFF) {
             return null;
         }
-        if (names == null || names.length != palette.length) {
+        if (names == null || names.length != palette.length
+            || shapes == null || shapes.length != palette.length) {
             return null;
         }
         if (blocks.length != 16 * 16 * chunk.height()) {
@@ -68,6 +72,7 @@ public final class LodChunkCodec {
         }
         long size = HEADER + (long) palette.length * 4
             + nameBytesTotal
+            + (long) palette.length
             + (long) blocks.length * 2;
         if (size > Integer.MAX_VALUE) {
             return null;
@@ -90,6 +95,9 @@ public final class LodChunkCodec {
                 out.putShort((short) bytes.length);
                 out.put(bytes);
             }
+        }
+        for (byte shape : shapes) {
+            out.put(shape);
         }
         for (short block : blocks) {
             out.putShort(block);
@@ -134,6 +142,13 @@ public final class LodChunkCodec {
                 }
             }
         }
+        if (in.remaining() < paletteSize) {
+            return null;
+        }
+        byte[] shapes = new byte[paletteSize];
+        for (int i = 0; i < paletteSize; i++) {
+            shapes[i] = in.get();
+        }
         int blocksLen = 16 * 16 * height;
         short[] blocks = new short[blocksLen];
         for (int i = 0; i < blocksLen; i++) {
@@ -142,7 +157,7 @@ public final class LodChunkCodec {
             }
             blocks[i] = in.getShort();
         }
-        return new LodRegionCache.VoxelChunk(minY, height, topY, palette, names, blocks);
+        return new LodRegionCache.VoxelChunk(minY, height, topY, palette, names, shapes, blocks);
     }
 
     /*

@@ -26,6 +26,7 @@ class LodVoxelMesherTest {
     private static final class Builder {
         private final Map<Integer, Integer> cells = new HashMap<>();
         private final Map<Integer, String> cellNames = new HashMap<>();
+        private final Map<Integer, Byte> cellShapes = new HashMap<>();
         private int topY = MIN_Y;
 
         Builder put(int x, int y, int z, int rgb) {
@@ -40,6 +41,13 @@ class LodVoxelMesherTest {
             return this;
         }
 
+        /** 放一个非整格形状（半砖/楼梯）。 */
+        Builder putShape(int x, int y, int z, int rgb, String blockName, byte shape) {
+            put(x, y, z, rgb, blockName);
+            this.cellShapes.put(((y - MIN_Y) * 16 + z) * 16 + x, shape);
+            return this;
+        }
+
         LodRegionCache.VoxelChunk build() {
             short[] blocks = new short[16 * 16 * HEIGHT];
             // 先收集所有不重复的 (rgb, name) 对
@@ -48,7 +56,8 @@ class LodVoxelMesherTest {
             for (int key : this.cells.keySet()) {
                 int rgb = this.cells.get(key);
                 String name = this.cellNames.get(key);
-                String compoundKey = rgb + "\0" + name;
+                byte shape = this.cellShapes.getOrDefault(key, LodVoxelMesher.SHAPE_CUBE);
+                String compoundKey = rgb + "\0" + name + "\0" + shape;
                 if (!unique.containsKey(compoundKey)) {
                     unique.put(compoundKey, next++);
                 }
@@ -56,25 +65,27 @@ class LodVoxelMesherTest {
             int paletteSize = next;
             int[] palette = new int[paletteSize];
             String[] paletteNames = new String[paletteSize];
+            byte[] paletteShapes = new byte[paletteSize];
             palette[0] = -1;
             paletteNames[0] = null;
             // 必须写回到 unique 里分配的同一个下标：HashMap 的迭代顺序和分配顺序
             // 不一定一致，按顺序再填一遍会把不同方块的颜色/名字错位。
             for (Map.Entry<String, Integer> entry : unique.entrySet()) {
                 int idx = entry.getValue();
-                int rgb = Integer.parseInt(entry.getKey().split("\0")[0]);
-                String name = entry.getKey().split("\0")[1];
-                palette[idx] = rgb;
-                paletteNames[idx] = name;
+                String[] parts = entry.getKey().split("\0");
+                palette[idx] = Integer.parseInt(parts[0]);
+                paletteNames[idx] = parts[1];
+                paletteShapes[idx] = Byte.parseByte(parts[2]);
             }
             for (int key : this.cells.keySet()) {
                 int rgb = this.cells.get(key);
                 String name = this.cellNames.get(key);
-                int paletteIdx = unique.get(rgb + "\0" + name);
+                byte shape = this.cellShapes.getOrDefault(key, LodVoxelMesher.SHAPE_CUBE);
+                int paletteIdx = unique.get(rgb + "\0" + name + "\0" + shape);
                 blocks[key] = (short) paletteIdx;
             }
             return new LodRegionCache.VoxelChunk(MIN_Y, HEIGHT, this.topY,
-                palette, paletteNames, blocks);
+                palette, paletteNames, paletteShapes, blocks);
         }
     }
 
@@ -194,6 +205,32 @@ class LodVoxelMesherTest {
         LodVoxelMesher.Mesh airNeighbor = LodVoxelMesher.mesh(
             bordered(chunk, -1, null), 16, 0, 0, 0, 0, 0, null);
         assertEquals(6, airNeighbor.faces(), "邻居是空气时，玻璃外表面必须保留");
+    }
+
+    @Test
+    void slabEmitsHalfHeightGeometry() {
+        // 下半砖：顶面在 y+0.5，不再有 y+1 的顶面；面数 6（4 侧 + 顶 + 底）。
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
+            new Builder().putShape(5, 64, 5, 0x808080, "minecraft:stone_slab",
+                LodVoxelMesher.SHAPE_SLAB_BOTTOM).build(),
+            0, 0, 0, 0, 0);
+        assertEquals(6, mesh.faces(), "半砖应该有 6 个面（顶面降到半格高）");
+        assertEquals(1, facesOnPlane(mesh, 64.5f), "下半砖的顶面必须在 y+0.5");
+        assertEquals(0, facesOnPlane(mesh, 65.0f), "下半砖不能有 y+1 的顶面");
+    }
+
+    @Test
+    void stairsEmitStepGeometry() {
+        // 朝北的下半楼梯：底面 1 + 半格顶面 1 + 一级台阶顶面 1 + 四面侧壁共 8 块
+        // （朝前只到半格高，朝后是整格高）→ 11 个面，比整格立方体的 6 个面多。
+        LodVoxelMesher.Mesh mesh = LodVoxelMesher.mesh(
+            new Builder().putShape(5, 64, 5, 0x808080, "minecraft:stone_stairs",
+                LodVoxelMesher.stairsShape(0, false)).build(),
+            0, 0, 0, 0, 0);
+        assertEquals(11, mesh.faces(), "朝北的下半楼梯应该有 11 个面");
+        assertEquals(1, facesOnPlane(mesh, 64.5f), "楼梯的半步台面在 y+0.5");
+        assertEquals(1, facesOnPlane(mesh, 65.0f), "楼梯的整步台面在 y+1");
+        assertEquals(1, facesOnPlane(mesh, 64.0f), "楼梯底面在 y+0");
     }
 
     @Test

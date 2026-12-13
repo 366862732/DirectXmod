@@ -85,6 +85,21 @@ public final class LodVoxelMesher {
     /** 顶点 alpha 标记：128/255 = 玻璃（半透明），0 = 水体，255 = 不透明。 */
     public static final int GLASS_ALPHA = 128;
 
+    // ---- 方块形状（只有 1 方块格才会生成真实几何）----
+    /** 整格（普通方块，也用于 2/4 方块格的全部方块）。 */
+    public static final byte SHAPE_CUBE = 0;
+    /** 下半砖。 */
+    public static final byte SHAPE_SLAB_BOTTOM = 1;
+    /** 上半砖。 */
+    public static final byte SHAPE_SLAB_TOP = 2;
+    /** 楼梯：{@code SHAPE_STAIRS + facing*2 + (top ? 1 : 0)}，facing 0=N 1=S 2=W 3=E。 */
+    public static final byte SHAPE_STAIRS = 3;
+
+    /** 楼梯形状值（facing 0=N 1=S 2=W 3=E）。 */
+    public static byte stairsShape(int facing, boolean top) {
+        return (byte) (SHAPE_STAIRS + (facing & 3) * 2 + (top ? 1 : 0));
+    }
+
     /**
      * 网格化一块区块（无纹理，方块内 0..1 UV，兼容旧测试）。
      */
@@ -104,6 +119,14 @@ public final class LodVoxelMesher {
         int topY();
         int color(int x, int y, int z);
         String blockName(int x, int y, int z);
+
+        /**
+         * 方块形状（非整格模型）。默认整格：远景 2/4 方块格、离线测试都不关心形状。
+         * 只有 1 方块格的近处网格会读取它并生成真实几何（台阶/楼梯）。
+         */
+        default byte shape(int x, int y, int z) {
+            return SHAPE_CUBE;
+        }
 
         /**
          * 边界采样：坐标可以落在本区块/超块之外（x/z 为 {@code -size..width+size-1}），
@@ -463,6 +486,31 @@ public final class LodVoxelMesher {
                         // 在墙面同一深度上多盖一层玻璃膜。透明格正常走邻居剔除即可：
                         // 邻居空气保留、邻居玻璃/不透明剔除。跨档位的少量竖缝由粗档位
                         // 的**不透明**侧壁兜底，玻璃本身透光，不会像地形那样露成天空洞。
+                        // 台阶/楼梯：非整格形状必须单独发面（半格高度没法走贪心合并）。
+                        if (size == 1 && (key >>> 56) != 0L) {
+                            byte shape = (byte) (key >>> 56);
+                            int shapeRgb = (int) key;
+                            int shapeNameId = (int) ((key >>> 32) & 0x00FFFFFF);
+                            String shapeName = shapeNameId == 0 ? null : idNames.get(shapeNameId - 1);
+                            float[][] shapeRects = cache == null ? null : cache.getSpriteUv(shapeName);
+                            float[] shapeRect = pickRect(shapeRects, dir);
+                            int[] shapeTints = cache == null ? null : cache.getSpriteTint(shapeName);
+                            int shapeColor = faceColor(shapeRect, shapeTints, dir, shapeRgb);
+                            if (shapeRect == null) {
+                                untexturedFaces++;
+                            }
+                            boolean solidNeighbor = solidNeighbor(grid, transparent, nx, ny, nz,
+                                gridW, cellsY);
+                            int boundaryShape = forceBoundary && dir >= 2 && (
+                                (nx < 0 && cx == 0) || (nx >= cells && cx == cells - 1)
+                                || (nz < 0 && cz == 0) || (nz >= cells && cz == cells - 1))
+                                ? 1 : 0;
+                            emitShape(opaqueOut, dir, shape,
+                                baseX + cx * (float) size, minY + cy * (float) size,
+                                baseZ + cz * (float) size, shapeColor, 255,
+                                shapeRect, solidNeighbor && boundaryShape == 0);
+                            continue;
+                        }
                         boolean transparentCell = transparent[gridIdx];
                         boolean boundarySide = forceBoundary && dir >= 2 && !transparentCell && (
                             (nx < 0 && cx == 0) || (nx >= cells && cx == cells - 1)
@@ -526,7 +574,7 @@ public final class LodVoxelMesher {
                         }
                         long cellKey = grid[cellIndex(cx, cy, cz, gridW)];
                         int rgb = (int) cellKey;
-                        int nameId = (int) (cellKey >>> 32);
+                        int nameId = (int) ((cellKey >>> 32) & 0x00FFFFFF);
                         String name = nameId == 0 ? null : idNames.get(nameId - 1);
                         // 近处（shift0）的玻璃板改用真实的薄片模型，见下面的步骤 5。
                         // 远处理成整格：薄片在 2/4 方块格里本来就看不见，整格更省面。
@@ -629,7 +677,7 @@ public final class LodVoxelMesher {
                         if (key == -1L) {
                             continue;
                         }
-                        int nameId = (int) (key >>> 32);
+                        int nameId = (int) ((key >>> 32) & 0x00FFFFFF);
                         if (nameId == 0) {
                             continue;
                         }
@@ -806,6 +854,196 @@ public final class LodVoxelMesher {
      * x/z 范围是 {@code -1..cells}，永远不会越界。边界格要么是邻居的真实方块，
      * 要么是「未知→当实心」的哨兵，不再靠「越界=实心」一刀切。
      */
+    /** 邻居格是否是「任何实心方块」（不区分整格/形状），供形状方块剔除边界面。 */
+    private static boolean solidNeighbor(long[] grid, boolean[] transparent,
+                                         int x, int y, int z, int gridW, int cellsY) {
+        if (y < 0 || y >= cellsY) {
+            return false;
+        }
+        int idx = cellIndex(x, y, z, gridW);
+        return grid[idx] != -1L && !transparent[idx];
+    }
+
+    /**
+     * 一个形状方块由哪些盒体组成（格内 0..1 坐标）：{@code x0,y0,z0,x1,y1,z1}。
+     *
+     * <p>目前支持半砖和楼梯。楼梯是「整层 + 背面半层」两个盒体，双盒体的接触面
+     * 在发面时会被裁掉，不会出现同一平面两个三角形打架。
+     */
+    private static float[][] shapeBoxes(byte shape) {
+        if (shape == SHAPE_SLAB_BOTTOM) {
+            return new float[][]{{0f, 0f, 0f, 1f, 0.5f, 1f}};
+        }
+        if (shape == SHAPE_SLAB_TOP) {
+            return new float[][]{{0f, 0.5f, 0f, 1f, 1f, 1f}};
+        }
+        int idx = shape - SHAPE_STAIRS;
+        int facing = idx >> 1;
+        boolean top = (idx & 1) != 0;
+        float ya0 = top ? 0.5f : 0f;
+        float ya1 = top ? 1f : 0.5f;
+        float yb0 = top ? 0f : 0.5f;
+        float yb1 = top ? 0.5f : 1f;
+        float[] a = {0f, ya0, 0f, 1f, ya1, 1f};
+        float[] b = switch (facing) {
+            case 0 -> new float[]{0f, yb0, 0.5f, 1f, yb1, 1f};   // 朝北：高的一侧在 +z
+            case 1 -> new float[]{0f, yb0, 0f, 1f, yb1, 0.5f};   // 朝南：高的一侧在 -z
+            case 2 -> new float[]{0.5f, yb0, 0f, 1f, yb1, 1f};   // 朝西：高的一侧在 +x
+            default -> new float[]{0f, yb0, 0f, 0.5f, yb1, 1f};  // 朝东：高的一侧在 -x
+        };
+        return new float[][]{a, b};
+    }
+
+    /**
+     * 发一个形状方块在某个方向上的所有面。
+     *
+     * <p>逐盒体求出该方向的矩形，再减去与本形状其它盒体共面的部分（楼梯两段的
+     * 接触面）。{@code hideBoundary} 为真且该面落在格子边界上时整面跳过（被完整
+     * 实心邻居挡住）。
+     */
+    private static void emitShape(Emitter e, int dir, byte shape,
+                                  float ox, float oy, float oz, int color, int alpha,
+                                  float[] rect, boolean hideBoundary) {
+        float[][] boxes = shapeBoxes(shape);
+        for (int bi = 0; bi < boxes.length; bi++) {
+            float[] b = boxes[bi];
+            float plane;
+            float u0;
+            float u1;
+            float v0;
+            float v1;
+            boolean boundary;
+            switch (dir) {
+                case 0 -> {
+                    plane = b[1]; boundary = b[1] <= 1e-4f;
+                    u0 = b[0]; u1 = b[3]; v0 = b[2]; v1 = b[5];
+                }
+                case 1 -> {
+                    plane = b[4]; boundary = b[4] >= 1f - 1e-4f;
+                    u0 = b[0]; u1 = b[3]; v0 = b[2]; v1 = b[5];
+                }
+                case 2 -> {
+                    plane = b[2]; boundary = b[2] <= 1e-4f;
+                    u0 = b[0]; u1 = b[3]; v0 = b[1]; v1 = b[4];
+                }
+                case 3 -> {
+                    plane = b[5]; boundary = b[5] >= 1f - 1e-4f;
+                    u0 = b[0]; u1 = b[3]; v0 = b[1]; v1 = b[4];
+                }
+                case 4 -> {
+                    plane = b[0]; boundary = b[0] <= 1e-4f;
+                    u0 = b[2]; u1 = b[5]; v0 = b[1]; v1 = b[4];
+                }
+                default -> {
+                    plane = b[3]; boundary = b[3] >= 1f - 1e-4f;
+                    u0 = b[2]; u1 = b[5]; v0 = b[1]; v1 = b[4];
+                }
+            }
+            if (hideBoundary && boundary) {
+                continue;
+            }
+            List<float[]> pieces = new ArrayList<>(2);
+            pieces.add(new float[]{u0, v0, u1, v1});
+            for (int oi = 0; oi < boxes.length && !pieces.isEmpty(); oi++) {
+                if (oi == bi) {
+                    continue;
+                }
+                float[] clip = boxFaceClip(dir, plane, boxes[oi]);
+                if (clip != null) {
+                    pieces = subtractRects(pieces, clip);
+                }
+            }
+            for (float[] r : pieces) {
+                emitShapeRect(e, dir, ox, oy, oz, plane, r, color, alpha, rect);
+            }
+        }
+    }
+
+    /** 盒体 {@code ob} 在 {@code dir} 方向上、与 {@code plane} 共面的那个矩形（没有则 null）。 */
+    private static float[] boxFaceClip(int dir, float plane, float[] ob) {
+        float eps = 1e-4f;
+        // 注意要同时看盒体在该轴上的两个面：楼梯的另一段是「底面」贴在台阶面上，
+        // 只看朝向一致的那个面会漏掉它，留下共面三角形互相打架。
+        switch (dir) {
+            case 0, 1 -> {
+                if (Math.abs(ob[1] - plane) < eps || Math.abs(ob[4] - plane) < eps) {
+                    return new float[]{ob[0], ob[2], ob[3], ob[5]};
+                }
+                return null;
+            }
+            case 2, 3 -> {
+                if (Math.abs(ob[2] - plane) < eps || Math.abs(ob[5] - plane) < eps) {
+                    return new float[]{ob[0], ob[1], ob[3], ob[4]};
+                }
+                return null;
+            }
+            default -> {
+                if (Math.abs(ob[0] - plane) < eps || Math.abs(ob[3] - plane) < eps) {
+                    return new float[]{ob[2], ob[1], ob[5], ob[4]};
+                }
+                return null;
+            }
+        }
+    }
+
+    /** 把矩形集合逐个减去 {@code clip}，返回互不重叠的剩余矩形。 */
+    private static List<float[]> subtractRects(List<float[]> pieces, float[] clip) {
+        List<float[]> out = new ArrayList<>(pieces.size() + 3);
+        for (float[] r : pieces) {
+            float x0 = Math.max(r[0], clip[0]);
+            float y0 = Math.max(r[1], clip[1]);
+            float x1 = Math.min(r[2], clip[2]);
+            float y1 = Math.min(r[3], clip[3]);
+            if (x1 <= x0 + 1e-5f || y1 <= y0 + 1e-5f) {
+                out.add(r);
+                continue;
+            }
+            if (r[1] < y0) {
+                out.add(new float[]{r[0], r[1], r[2], y0});
+            }
+            if (y1 < r[3]) {
+                out.add(new float[]{r[0], y1, r[2], r[3]});
+            }
+            if (r[0] < x0) {
+                out.add(new float[]{r[0], y0, x0, y1});
+            }
+            if (x1 < r[2]) {
+                out.add(new float[]{x1, y0, r[2], y1});
+            }
+        }
+        return out;
+    }
+
+    /** 把平面上的矩形（u/v = 格内 0..1）发成世界坐标的一张面。 */
+    private static void emitShapeRect(Emitter e, int dir, float ox, float oy, float oz,
+                                      float plane, float[] r, int color, int alpha,
+                                      float[] rect) {
+        float x0;
+        float y0;
+        float z0;
+        float x1;
+        float y1;
+        float z1;
+        switch (dir) {
+            case 0, 1 -> {
+                x0 = ox + r[0]; x1 = ox + r[2];
+                z0 = oz + r[1]; z1 = oz + r[3];
+                y0 = oy + plane; y1 = y0;
+            }
+            case 2, 3 -> {
+                x0 = ox + r[0]; x1 = ox + r[2];
+                y0 = oy + r[1]; y1 = oy + r[3];
+                z0 = oz + plane; z1 = z0;
+            }
+            default -> {
+                z0 = oz + r[0]; z1 = oz + r[2];
+                y0 = oy + r[1]; y1 = oy + r[3];
+                x0 = ox + plane; x1 = x0;
+            }
+        }
+        emitFace(e, dir, x0, y0, z0, x1, y1, z1, 1.0f, 1.0f, color, alpha, rect, null);
+    }
+
     private static boolean cullFace(long[] grid, boolean[] transparent, int curIdx,
                                     int x, int y, int z, int gridW, int cellsY,
                                     boolean boundarySide) {
@@ -820,7 +1058,13 @@ public final class LodVoxelMesher {
             return false;
         }
         int nIdx = cellIndex(x, y, z, gridW);
-        if (grid[nIdx] == -1L) {
+        long neighborKey = grid[nIdx];
+        if (neighborKey == -1L) {
+            return false;
+        }
+        // 邻居是台阶/楼梯这种非整格形状：不能当成整格把面剔掉，否则邻居只挡住
+        // 半格高度，被剔掉的那面会露出方块内部（远景里的洞）。宁可多画一面。
+        if ((neighborKey >>> 56) != 0L) {
             return false;
         }
         // 邻居是玻璃/水（透明），当前面是不透明：必须保留这面墙，否则透过
@@ -882,7 +1126,13 @@ public final class LodVoxelMesher {
                         nameId = id;
                     }
                     transparentOut[0] = isGlassName(name) || LodRegionCache.isWater(rgb);
-                    return ((long) nameId << 32) | (rgb & 0xFFFFFFFFL);
+                    // 形状只对 1 方块格有意义（2/4 方块格里半砖本来就是半个格子）。
+                    long shapeBits = 0L;
+                    if (size == 1) {
+                        byte shape = border ? SHAPE_CUBE : source.shape(x, y, z);
+                        shapeBits = (long) (shape & 0xFF) << 56;
+                    }
+                    return shapeBits | ((long) nameId << 32) | (rgb & 0xFFFFFFFFL);
                 }
             }
         }
