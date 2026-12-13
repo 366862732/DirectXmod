@@ -645,30 +645,31 @@ public class Dx12DeviceTest {
             Counters c = new Counters();
             // A：网格 0.9（比超块最近角 0.512 更近）→ 整块被挡住，剔除。
             runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
-                farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 4, 3, c);
-            assertEquals(0, c.restOpaque, "occluded outer superblock must be dropped");
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 6, 3, c);
+            assertEquals(0, c.restOpaque, "occluded far superblock must be dropped");
             // B：网格 0.45（比最近角更远）→ 不能剔。
             runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
-                farOpaque, farGlass, counters, readback, vp, 0.45f, 0.0f, 4, 3, c);
+                farOpaque, farGlass, counters, readback, vp, 0.45f, 0.0f, 6, 3, c);
             assertEquals(1, c.restOpaque,
-                "outer superblock in front of the grid surface must be kept");
+                "far superblock in front of the grid surface must be kept");
             // C：网格全 0（天空）→ 不能剔。
             runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
-                farOpaque, farGlass, counters, readback, vp, 0.0f, 0.0f, 4, 3, c);
-            assertEquals(1, c.restOpaque, "sky in the grid must keep the outer superblock");
+                farOpaque, farGlass, counters, readback, vp, 0.0f, 0.0f, 6, 3, c);
+            assertEquals(1, c.restOpaque, "sky in the grid must keep the far superblock");
             // D：内圈模式只收半径内的区块；半径 0 时这个超块不能被算进内圈。
             runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
                 farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 2, 3, c);
             assertEquals(0, c.innerOpaque, "inner pass must not take blocks outside the radius");
-            // E：外圈模式不能写内圈计数（内圈的绘制命令不依赖它）。
+            // E：近圈外圈模式只收 16 宽近圈区块，64 宽远景超块必须留给远景阶段
+            //    （否则它会在第二个网格建好之前就被画掉，远景剔除失去意义）。
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 3, 3, c);
+            assertEquals(0, c.restOpaque, "outer near-ring pass must skip far superblocks");
             assertEquals(0, c.innerOpaque, "outer cull must not touch the inner counter");
-            // F：半径 3000 时超块算内圈；外圈模式必须把它排除。
+            // F：半径 3000 时内圈模式收下它。
             runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
                 farOpaque, farGlass, counters, readback, vp, 0.9f, 3000.0f, 2, 3, c);
             assertEquals(1, c.innerOpaque, "inner pass must take blocks inside the radius");
-            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
-                farOpaque, farGlass, counters, readback, vp, 0.9f, 3000.0f, 4, 3, c);
-            assertEquals(0, c.restOpaque, "outer pass must skip blocks inside the radius");
         } finally {
             if (pipeline != 0L) {
                 Dx12Native.dx12DestroyComputePipeline(pipeline);

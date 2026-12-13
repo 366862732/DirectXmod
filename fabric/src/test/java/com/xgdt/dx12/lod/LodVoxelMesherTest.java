@@ -202,6 +202,10 @@ class LodVoxelMesherTest {
             new Builder().put(5, 64, 5, 0x808080).build(), 0, 0, 0, 0, 0);
         assertEquals(6, mesh.faces(), "一个孤立方块应该有 6 个面");
         assertEquals(24, mesh.vertices().length / LodVoxelMesher.VERTEX_STRIDE);
+        // 剔除用的 AABB 必须贴着真实几何，而不是整个建造高度（0..320）。
+        // 以前这里是 384 格高的柱子，遮挡剔除永远剔不掉东西。
+        assertEquals(64.0f, mesh.minY(), 1e-4f, "minY 必须是真实几何的世界 Y 下界");
+        assertEquals(65.0f, mesh.maxY(), 1e-4f, "maxY 必须是真实几何的世界 Y 上界");
     }
 
     @Test

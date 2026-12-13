@@ -63,7 +63,11 @@ public final class LodVoxelMesher {
     }
 
     /**
-     * 建网结果：顶点字节（4 顶点 × 32B / 面）、总面数与分段面数。
+     * 建网结果：顶点字节（4 顶点 × 28B / 面）、总面数与分段面数。
+     *
+     * <p>{@code minY}/{@code maxY} 是这批顶点在<b>世界 Y 轴</b>上的真实范围。剔除用的
+     * AABB 必须用它而不是整个建造高度：以前按 0..320 算包围盒，每个区块都是一根
+     * 384 格高的柱子，投影永远戳到天空里，遮挡剔除几乎什么都剔不掉。
      *
      * <p>顶点缓冲按「不透明面 → 水面 → 玻璃面」排列。水面和玻璃分开，是为了让
      * 原版视距方阵内的兜底只画水、不画玻璃：玻璃不写深度，覆盖遮罩挡不住它，
@@ -71,10 +75,11 @@ public final class LodVoxelMesher {
      * 原版漏 section 时还能把水池补上。
      */
     public record Mesh(byte[] vertices, int faces, int opaqueFaces, int waterFaces,
-                       int glassFaces, int paneFaces, int untexturedFaces) {
-        public static final Mesh EMPTY = new Mesh(new byte[0], 0, 0, 0, 0, 0, 0);
+                       int glassFaces, int paneFaces, int untexturedFaces,
+                       float minY, float maxY) {
+        public static final Mesh EMPTY = new Mesh(new byte[0], 0, 0, 0, 0, 0, 0, 0f, 0f);
         /** 区块数据不可用（未生成 / 未保存 / 读盘失败）。和「空气区块」不是一回事。 */
-        public static final Mesh UNAVAILABLE = new Mesh(new byte[0], -1, -1, 0, 0, 0, 0);
+        public static final Mesh UNAVAILABLE = new Mesh(new byte[0], -1, -1, 0, 0, 0, 0, 0f, 0f);
     }
 
     /** 顶点 alpha 标记：128/255 = 玻璃（半透明），0 = 水体，255 = 不透明。 */
@@ -744,8 +749,26 @@ public final class LodVoxelMesher {
         System.arraycopy(glassOut.out.array(), 0, vertices, opaqueBytes + waterBytes, glassBytes);
         System.arraycopy(paneOut.out.array(), 0, vertices,
             opaqueBytes + waterBytes + glassBytes, paneBytes);
+        // 真实世界 Y 范围：剔除 AABB 用它，别再用整个建造高度。
+        float meshMinY = Float.POSITIVE_INFINITY;
+        float meshMaxY = Float.NEGATIVE_INFINITY;
+        java.nio.ByteBuffer scan = java.nio.ByteBuffer.wrap(vertices)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int o = 0; o + VERTEX_STRIDE <= vertices.length; o += VERTEX_STRIDE) {
+            float y = scan.getFloat(o + 4);
+            if (y < meshMinY) {
+                meshMinY = y;
+            }
+            if (y > meshMaxY) {
+                meshMaxY = y;
+            }
+        }
+        if (meshMinY > meshMaxY) {
+            meshMinY = 0f;
+            meshMaxY = 0f;
+        }
         return new Mesh(vertices, totalFaces, opaqueFaces, waterFaces, glassFaces, paneFaces,
-            untexturedFaces);
+            untexturedFaces, meshMinY, meshMaxY);
     }
 
     /** 玻璃/玻璃板：和 {@link LodRegionCache} 的实心分类保持一致。 */
