@@ -1415,6 +1415,13 @@ public final class Dx12LodRenderer {
     private Dx12GpuBuffer voxelGridReadback;
     /** 当前帧的深度映射：深度 = scale / 距离（方块）。诊断把网格深度换算成距离。 */
     private float voxelDepthScale = 1.0f;
+    /**
+     * LOD 的 GPU 时间戳池（4 个：2 个 span × 2 帧交替）。5 秒诊断时读一次上一帧，
+     * 这样能直接判断「帧时间到底花在 LOD 上还是别处」——只测 CPU 永远看不出来。
+     */
+    private long lodQueryPool;
+    private int lodQueryFrame;
+    private double lodGpuMs;
     private int voxelCullArgsCapacity;
     private final int[] voxelCullConstants = new int[VOXEL_CULL_CONST_COUNT];
 
@@ -1739,6 +1746,19 @@ public final class Dx12LodRenderer {
                 Dx12Config.getInstance().getLodQuality(), buildInfo());
         }
         long frameStartNs = System.nanoTime();
+        if (this.lodQueryPool == 0L) {
+            try {
+                this.lodQueryPool = Dx12Native.dx12CreateQueryPool(4);
+            } catch (Throwable t) {
+                this.lodQueryPool = 0L;
+            }
+        }
+        long queryCtx = encoder.nativeHandle();
+        boolean timed = this.lodQueryPool != 0L && queryCtx != 0L;
+        int querySlot = (this.lodQueryFrame++ & 1) * 2;
+        if (timed) {
+            Dx12Native.dx12WriteTimestamp(queryCtx, this.lodQueryPool, querySlot);
+        }
         try {
             execute(encoder, minecraft, level, color, depth, width, height,
                 camera, renderState, levelState);
@@ -1748,6 +1768,9 @@ public final class Dx12LodRenderer {
                 this.failureLogged = true;
                 LOGGER.error("[lod] 执行远视距 LOD 失败，本帧跳过", t);
             }
+        }
+        if (timed) {
+            Dx12Native.dx12WriteTimestamp(queryCtx, this.lodQueryPool, querySlot + 1);
         }
         // LOD 自身 CPU 耗时（平滑）。和诊断行的 帧= 对比：帧远大于 LOD 说明卡在
         // GPU/原版；LOD 接近帧说明瓶颈在我们自己的录制/选择循环。
@@ -2969,6 +2992,20 @@ public final class Dx12LodRenderer {
         // 数据最多落后两三帧，对 5 秒一次的诊断完全够用，也不会阻塞渲染线程。
         readCullCounters(this.voxelCullReadback, 0);
         readCullCounters(this.voxelCullReadbackOuter, 5);
+        // LOD 的 GPU 时间（上一帧的 span）。读时间戳会等队列排空，5 秒一次，
+        // 代价是每 5 秒可能有一帧多等一个帧间隔。
+        if (this.lodQueryPool != 0L) {
+            int prevSlot = ((this.lodQueryFrame + 1) & 1) * 2;
+            try {
+                long[] stamps = new long[2];
+                Dx12Native.dx12ReadQueryValues(this.lodQueryPool, prevSlot, 2, stamps);
+                long freq = Dx12Native.dx12GetTimestampFrequency();
+                if (freq > 0L && stamps[1] > stamps[0]) {
+                    this.lodGpuMs = (stamps[1] - stamps[0]) * 1000.0 / freq;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         // 深度网格覆盖率：非零格占比 + 换算成距离的范围。全 0 意味着没有任何
         // 可当遮挡物的深度，HZB 一块都剔不掉（这是计数上看不出来的失效）。
         String gridStats = "-";
@@ -3036,7 +3073,7 @@ public final class Dx12LodRenderer {
                 }
             }
         }
-        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 绘制=内{}/外{}/远{} 玻璃={}/{} 剔除[外{} 远{}] 网格={} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} HZB={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 绘制=内{}/外{}/远{} 玻璃={}/{} 剔除[外{} 远{}] 网格={} LODGPU={}ms 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} HZB={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             String.format(java.util.Locale.ROOT, "%.1f", Dx12RenderProf.frameMs()),
             String.format(java.util.Locale.ROOT, "%.2f", this.lodCpuMs),
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
@@ -3045,6 +3082,7 @@ public final class Dx12LodRenderer {
             this.voxelDrawnCommands[0], this.voxelDrawnCommands[7], this.voxelDrawnCommands[2],
             this.voxelDrawnCommands[1], this.voxelDrawnCommands[3],
             this.voxelDrawnCommands[9], this.voxelDrawnCommands[4], gridStats,
+            String.format(java.util.Locale.ROOT, "%.1f", this.lodGpuMs),
             nearFaces, farFaces,
             this.voxelRelayoutCount,
             this.voxelPersistentUsed, VOXEL_MAX_VERTICES,
