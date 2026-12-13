@@ -1464,6 +1464,18 @@ public final class Dx12LodRenderer {
         new IdentityHashMap<>();
     /** 已释放但仍可能被在飞帧引用的顶点区间：{offset, count, freeFrame}。 */
     private final List<int[]> voxelFreeRanges = new ArrayList<>();
+    /**
+     * 整份重排改成跨帧分块：重排期间继续用旧槽位绘制，新槽位每帧拷 ~64MB，
+     * 拷完再一次性切换。以前一帧硬拷 1.5~2GB，走动换区会卡 60ms 以上。
+     */
+    private boolean voxelRelayoutPending;
+    private int voxelRelayoutSlot;
+    private int voxelRelayoutCursor;
+    private int voxelRelayoutUsed;
+    private final List<MeshGpu> voxelRelayoutGpu = new ArrayList<>();
+    private final IdentityHashMap<LodVoxelMesher.Mesh, Integer> voxelRelayoutOffsets =
+        new IdentityHashMap<>();
+    private static final long VOXEL_RELAYOUT_BYTES_PER_FRAME = 64L * 1024 * 1024;
     private final IdentityHashMap<LodVoxelMesher.Mesh, Boolean> voxelCurrentMeshes =
         new IdentityHashMap<>();
     private final List<LodVoxelMesher.Mesh> voxelUploadScratch = new ArrayList<>();
@@ -2449,6 +2461,10 @@ public final class Dx12LodRenderer {
             this.voxelBuiltChunkX = Integer.MIN_VALUE;
             this.voxelBuiltChunkZ = Integer.MIN_VALUE;
         }
+        // 上一帧登记了整份重排：本帧只推进一小块，绘制仍然用旧槽位。
+        if (this.voxelRelayoutPending && advanceVoxelRelayout(ctx)) {
+            return;
+        }
         // 定时重试「读不到」的区块：玩家走动时新生成的区块会陆续写进 region 文件，
         // 只靠跨区块时清 missing，站着不动或原地挂机就永远补不上外圈。这里在后台
         // 完全空闲（pending=0）且覆盖还不完整时每 60 秒清一次 missing，让下一轮
@@ -2769,28 +2785,11 @@ public final class Dx12LodRenderer {
             }
         }
         this.voxelUploadScratch.clear();
-        boolean relayout = false;
         if (this.voxelPersistentUsed + newVerts > VOXEL_MAX_VERTICES) {
-            relayout = true;
-            // 整份重排：所有顶点都要重写。切到下一个顶点槽位再写，绝不能覆盖
-            // GPU 可能还在读的当前槽位 —— 同一块 UPLOAD 缓冲边写边读会撕裂，
-            // 表现就是整片地形闪烁。两槽轮换：写另一槽时当前槽仍由 GPU 读取；
-            // 被写的槽上次使用至少隔了一次重排（通常几秒前），足够安全。
-            this.voxelVertexSlot = (this.voxelVertexSlot + 1) % VOXEL_VERTEX_SLOTS;
-            this.voxelRelayoutCount++;
-            this.voxelMeshOffsets.clear();
-            this.voxelFreeRanges.clear();
-            this.voxelPersistentUsed = 0;
-            for (MeshGpu gpu : this.voxelSelectedGpu) {
-                if (this.voxelMeshOffsets.containsKey(gpu.mesh)) {
-                    continue;
-                }
-                int verts = gpu.mesh.faces() * 4;
-                int at = this.voxelPersistentUsed;
-                this.voxelPersistentUsed += verts;
-                this.voxelMeshOffsets.put(gpu.mesh, at);
-                this.voxelUploadScratch.add(gpu.mesh);
-            }
+            // 顶点预算不够：登记一次跨帧整份重排。本帧什么都不切，继续画旧几何，
+            // 由后续几帧把新槽位填满后再切换（见 advanceVoxelRelayout）。
+            beginVoxelRelayout();
+            return;
         }
         int totalOpaque = 0;
         int totalVertices = 0;
@@ -2816,25 +2815,18 @@ public final class Dx12LodRenderer {
             totalVertices = Math.max(totalVertices, offset + countVerts);
         }
         try {
-            // 只为当前槽位分配（每槽 1.8GB 显存，另一个槽等真正重排时再建）。
+            // 只为当前槽位分配（每槽约 2GB 显存，另一个槽等真正重排时再建）。
             ensureVoxelBuffers(ctx, this.voxelVertexSlot, totalVertices, totalFaces * 6);
             for (int i = 0; i < this.voxelUploadScratch.size(); i++) {
                 LodVoxelMesher.Mesh mesh = this.voxelUploadScratch.get(i);
                 int at = this.voxelMeshOffsets.get(mesh);
                 int bytes = stageVoxelMesh(mesh, at);
-                // 增量路径：每块一条小拷贝。整份重排时所有偏移都是连续重写，
-                // 用下面那条覆盖 [0, used) 的大拷贝，避免上万条命令。
-                if (bytes > 0 && !relayout) {
+                if (bytes > 0) {
                     Dx12Native.dx12CopyBuffer(ctx, this.voxelVertexStaging.handle(),
                         (long) at * VOXEL_VERTEX_STRIDE,
                         this.voxelVertexBuffers[this.voxelVertexSlot].handle(),
                         (long) at * VOXEL_VERTEX_STRIDE, bytes);
                 }
-            }
-            if (relayout && !this.voxelUploadScratch.isEmpty()) {
-                long bytes = (long) this.voxelPersistentUsed * VOXEL_VERTEX_STRIDE;
-                Dx12Native.dx12CopyBuffer(ctx, this.voxelVertexStaging.handle(), 0L,
-                    this.voxelVertexBuffers[this.voxelVertexSlot].handle(), 0L, bytes);
             }
         } catch (Throwable t) {
             LOGGER.error("[lod] 体素顶点缓冲创建失败，本帧保留上一份几何", t);
@@ -3086,6 +3078,9 @@ public final class Dx12LodRenderer {
 
     /** 关掉体素几何，并让高度场重新覆盖整圈（否则会留下一个没有几何的空洞）。 */
     private void clearVoxelCover() {
+        this.voxelRelayoutPending = false;
+        this.voxelRelayoutGpu.clear();
+        this.voxelRelayoutOffsets.clear();
         this.voxelFaceCount = 0;
         this.voxelOpaqueFaces = 0;
         this.voxelDrawnMeshCount = 0;
@@ -3421,6 +3416,79 @@ public final class Dx12LodRenderer {
         } catch (Throwable t) {
             LOGGER.error("[lod] GPU 剔除资源准备失败，回退 CPU 视锥筛选", t);
             this.voxelCullFailed = true;
+            return false;
+        }
+    }
+
+    /** 登记一次跨帧整份重排：先把新偏移表算好，绘制继续用旧槽位。 */
+    private void beginVoxelRelayout() {
+        this.voxelRelayoutGpu.clear();
+        this.voxelRelayoutGpu.addAll(this.voxelSelectedGpu);
+        this.voxelRelayoutOffsets.clear();
+        int used = 0;
+        for (MeshGpu gpu : this.voxelRelayoutGpu) {
+            int verts = gpu.mesh.faces() * 4;
+            this.voxelRelayoutOffsets.put(gpu.mesh, used);
+            used += verts;
+        }
+        this.voxelRelayoutUsed = used;
+        this.voxelRelayoutCursor = 0;
+        this.voxelRelayoutSlot = (this.voxelVertexSlot + 1) % VOXEL_VERTEX_SLOTS;
+        this.voxelRelayoutPending = true;
+        this.voxelRelayoutCount++;
+    }
+
+    /**
+     * 推进一次跨帧重排。
+     *
+     * @return 是否仍在进行（{@code false} 表示本帧已完成切换或已放弃）
+     */
+    private boolean advanceVoxelRelayout(long ctx) {
+        int slot = this.voxelRelayoutSlot;
+        try {
+            ensureVoxelBuffers(ctx, slot, this.voxelRelayoutUsed, 0);
+            Dx12GpuBuffer target = this.voxelVertexBuffers[slot];
+            long budget = VOXEL_RELAYOUT_BYTES_PER_FRAME;
+            long written = 0;
+            while (this.voxelRelayoutCursor < this.voxelRelayoutGpu.size()
+                && written < budget) {
+                MeshGpu gpu = this.voxelRelayoutGpu.get(this.voxelRelayoutCursor++);
+                int at = this.voxelRelayoutOffsets.get(gpu.mesh);
+                int bytes = stageVoxelMesh(gpu.mesh, at);
+                if (bytes > 0) {
+                    Dx12Native.dx12CopyBuffer(ctx, this.voxelVertexStaging.handle(),
+                        (long) at * VOXEL_VERTEX_STRIDE, target.handle(),
+                        (long) at * VOXEL_VERTEX_STRIDE, bytes);
+                    written += bytes;
+                }
+            }
+            if (this.voxelRelayoutCursor < this.voxelRelayoutGpu.size()) {
+                return true;
+            }
+            // 全部拷贝完成：切到新槽位、换偏移表、重建剔除条目。
+            for (MeshGpu gpu : this.voxelRelayoutGpu) {
+                int at = this.voxelRelayoutOffsets.get(gpu.mesh);
+                gpu.opaqueOffset = at;
+                gpu.waterOffset = at + gpu.opaqueFaces * 4;
+            }
+            this.voxelMeshOffsets.clear();
+            this.voxelMeshOffsets.putAll(this.voxelRelayoutOffsets);
+            this.voxelVertexSlot = slot;
+            this.voxelPersistentUsed = this.voxelRelayoutUsed;
+            this.voxelFreeRanges.clear();
+            this.voxelUploadScratch.clear();
+            this.voxelDrawnGpu.clear();
+            this.voxelDrawnGpu.addAll(this.voxelRelayoutGpu);
+            this.voxelRelayoutPending = false;
+            this.voxelRelayoutGpu.clear();
+            this.voxelRelayoutOffsets.clear();
+            rebuildVoxelCullEntries();
+            return false;
+        } catch (Throwable t) {
+            LOGGER.error("[lod] 顶点缓冲重排失败，保留旧几何", t);
+            this.voxelRelayoutPending = false;
+            this.voxelRelayoutGpu.clear();
+            this.voxelRelayoutOffsets.clear();
             return false;
         }
     }
