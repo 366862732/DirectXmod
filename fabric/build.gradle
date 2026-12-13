@@ -58,7 +58,8 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
 
-    implementation files('libs/modmenu-20.0.1.jar')
+    // 26.4 的 Mod Menu 还没发布；编译期保留 API，运行期由玩家自行安装对应版本。
+    compileOnly files('libs/modmenu-20.0.1.jar')
 
     // Pure-Java D3D12 backend via JNA
     implementation "net.java.dev.jna:jna:5.17.0"

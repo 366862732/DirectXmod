@@ -16,7 +16,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class MinecraftDoWorldLoadDebugMixin {
 
     @Inject(method = "doWorldLoad", at = @At("HEAD"), remap = false)
-    private void dx12_doWorldLoadDebug(CallbackInfo ci) {
+    private void dx12_doWorldLoadDebug(
+            net.minecraft.world.level.storage.LevelStorageSource.LevelStorageAccess levelStorageAccess,
+            net.minecraft.server.packs.repository.PackRepository packRepository,
+            net.minecraft.server.WorldStem worldStem,
+            java.util.Optional<net.minecraft.world.level.gamerules.GameRules> gameRules,
+            boolean newWorld, CallbackInfo ci) {
         System.err.println("[dx12-debug] Minecraft.doWorldLoad() ENTERED — world loading started");
         System.err.flush();
     }

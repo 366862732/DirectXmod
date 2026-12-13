@@ -288,21 +288,31 @@ public class Dx12Device implements GpuDeviceBackend {
     @Override
     public BackendRenderPipeline.Pending compilePipeline(
         CompiledRenderPipeline.CreateInfo info) {
-        return () -> this.compileCreateInfoPipeline(info);
-    }
-
-    private Dx12CompiledRenderPipeline compileCreateInfoPipeline(
-        CompiledRenderPipeline.CreateInfo info) {
-        Dx12IntermediaryShaderModule vertexShader = Dx12IntermediaryShaderModule.INVALID;
-        Dx12IntermediaryShaderModule fragmentShader = Dx12IntermediaryShaderModule.INVALID;
+        // SPIR-V 的 ByteBuffer 归 PipelineBuilder 的 SpvModule 所有，finishCompile 可能
+        // 晚于 SpvModule.close() 执行。必须在此时同步拷贝出 SPIR-V 字节。
+        Dx12IntermediaryShaderModule vertex = Dx12IntermediaryShaderModule.INVALID;
+        Dx12IntermediaryShaderModule fragment = Dx12IntermediaryShaderModule.INVALID;
         try {
             for (SpvModule module : info.shaders()) {
                 if (module.type() == ShaderType.VERTEX) {
-                    vertexShader = fromSpvModule(module);
+                    vertex = fromSpvModule(module);
                 } else if (module.type() == ShaderType.FRAGMENT) {
-                    fragmentShader = fromSpvModule(module);
+                    fragment = fromSpvModule(module);
                 }
             }
+        } catch (ShaderCompileException e) {
+            LOGGER.error("[dx12-java] {} COMPILE FAILED (spv): {}", info.name(), e.getMessage());
+        }
+        final Dx12IntermediaryShaderModule vertexShader = vertex;
+        final Dx12IntermediaryShaderModule fragmentShader = fragment;
+        return () -> this.compileCreateInfoPipeline(info, vertexShader, fragmentShader);
+    }
+
+    private Dx12CompiledRenderPipeline compileCreateInfoPipeline(
+        CompiledRenderPipeline.CreateInfo info,
+        Dx12IntermediaryShaderModule vertexShader,
+        Dx12IntermediaryShaderModule fragmentShader) {
+        try {
             if (vertexShader == Dx12IntermediaryShaderModule.INVALID
                 || fragmentShader == Dx12IntermediaryShaderModule.INVALID) {
                 LOGGER.error("[dx12-java] {} COMPILE FAILED: missing vertex/fragment SPIR-V", info.name());
@@ -342,9 +352,14 @@ public class Dx12Device implements GpuDeviceBackend {
 
     private static Dx12IntermediaryShaderModule fromSpvModule(SpvModule module)
         throws ShaderCompileException {
+        // PipelineBuilder 会先调用 reflect()，spv() 的 position 可能已经被推进到末尾；
+        // 这里显式 rewind 并重新拷贝，避免把空 buffer 交给 spvc。
         ByteBuffer spv = module.spv().duplicate();
+        spv.rewind();
         ByteBuffer copy = MemoryUtil.memCalloc(spv.remaining());
-        MemoryUtil.memCopy(spv, copy);
+        copy.put(spv);
+        copy.flip();
+        copy.order(java.nio.ByteOrder.LITTLE_ENDIAN);
         return Dx12IntermediaryShaderModule.createFromSpirv(module.name(), copy);
     }
 

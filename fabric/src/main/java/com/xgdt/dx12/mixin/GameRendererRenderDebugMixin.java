@@ -35,7 +35,7 @@ public class GameRendererRenderDebugMixin {
     private int dx12_lastResourcesLoaded = -1;
 
     @Inject(method = "render", at = @At("HEAD"), remap = false)
-    private void dx12_renderDebug(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
+    private void dx12_renderDebug(CallbackInfo ci) {
         // P50：默认关闭。此前每帧无条件 stderr println + flush（单会话 ~1.7 万行），
         // 是渲染线程最大的 CPU 开销之一。改为仅 DX12_LOG_VERBOSE=1 时启用。
         if (!Dx12Native.LOG_VERBOSE) {
@@ -67,7 +67,6 @@ public class GameRendererRenderDebugMixin {
         if (sample) {
             System.err.println("[dx12-debug] render(): frame=" + dx12_renderFrameCount
                 + " resourcesLoaded=" + rlInt
-                + " advanceGameTime=" + advanceGameTime
                 + " levelNotNull=" + lnInt
                 + " gameTime=" + gameTime
                 + " backend=" + (Dx12Device.isInitialized() ? "DX12" : "NONE")
@@ -93,7 +92,7 @@ public class GameRendererRenderDebugMixin {
         // Always print the decision path on frame 1 (loading → loaded transition)
         if (dx12_renderFrameCount == 1) {
             System.err.println("[dx12-debug] render() frame=1: willRenderLevel="
-                + (resourcesLoaded && advanceGameTime && levelNotNull));
+                + (resourcesLoaded && levelNotNull));
             System.err.flush();
         }
     }

@@ -18,6 +18,7 @@ public class LevelRendererPrepareChunksDebugMixin {
 
     @Inject(method = "prepareChunkRenders", at = @At("TAIL"), remap = false)
     private void dx12_prepareChunkRendersDebug(org.joml.Matrix4fc modelViewMatrix,
+            boolean renderOutline,
             CallbackInfoReturnable<net.minecraft.client.renderer.chunk.ChunkSectionsToRender> cir) {
         dx12_prepareFrameCount++;
         // P54 fix：原条件逻辑反了，count>5 后每帧都打印（+ 每帧反射）→ 同步 I/O 热点。

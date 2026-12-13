@@ -28,6 +28,8 @@ import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.renderer.pipeline.RenderPipelines;
 import net.minecraft.resources.Identifier;
+import org.lwjgl.sdl.SDLError;
+import org.lwjgl.sdl.SDLVideo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -66,8 +68,12 @@ public class Dx12Backend implements GpuBackend {
 
     @Override
     public long createWindow(String title, int width, int height, long shareContext) {
-        // 26.4 的窗口由 Minecraft 自己创建，后端只需要在 createSurface 时拿句柄。
-        return 0L;
+        // 26.4 由后端创建 SDL 窗口；flags 由 Window 传入（RESIZABLE/HIGH_DPI 等）。
+        long handle = SDLVideo.SDL_CreateWindow(title, width, height, shareContext);
+        if (handle == 0L) {
+            throw new IllegalStateException("SDL_CreateWindow failed: " + SDLError.SDL_GetError());
+        }
+        return handle;
     }
 
     @Override

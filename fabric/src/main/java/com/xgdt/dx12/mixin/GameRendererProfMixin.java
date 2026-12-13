@@ -26,22 +26,22 @@ public class GameRendererProfMixin {
     }
 
     @Inject(method = "render", at = @At("HEAD"), remap = false)
-    private void dx12_profRenderHead(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
+    private void dx12_profRenderHead(CallbackInfo ci) {
         Dx12RenderProf.begin(Dx12RenderProf.RENDER);
     }
 
     @Inject(method = "render", at = @At("RETURN"), remap = false)
-    private void dx12_profRenderReturn(DeltaTracker deltaTracker, boolean advanceGameTime, CallbackInfo ci) {
+    private void dx12_profRenderReturn(CallbackInfo ci) {
         Dx12RenderProf.end(Dx12RenderProf.RENDER);
     }
 
     @Inject(method = "renderLevel", at = @At("HEAD"), remap = false)
-    private void dx12_profRenderLevelHead(DeltaTracker deltaTracker, CallbackInfo ci) {
+    private void dx12_profRenderLevelHead(CallbackInfo ci) {
         Dx12RenderProf.begin(Dx12RenderProf.WORLD);
     }
 
     @Inject(method = "renderLevel", at = @At("RETURN"), remap = false)
-    private void dx12_profRenderLevelReturn(DeltaTracker deltaTracker, CallbackInfo ci) {
+    private void dx12_profRenderLevelReturn(CallbackInfo ci) {
         Dx12RenderProf.end(Dx12RenderProf.WORLD);
     }
 }
