@@ -67,10 +67,23 @@ dependencies {
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
 }
 
+// 日志里能直接看出游戏加载的是哪一次构建。以前只能靠 jar 大小/哈希猜，
+// 出现过「改了代码、游戏里跑的还是旧 jar」而白分析半天的情况。
+def buildCommit = providers.exec {
+    commandLine 'git', 'rev-parse', '--short', 'HEAD'
+    ignoreExitValue = true
+}.standardOutput.asText.map { it.trim() }.getOrElse('unknown')
+def buildTime = new Date().format('yyyy-MM-dd HH:mm')
+
 processResources {
     inputs.property 'version', project.version
+    inputs.property 'buildCommit', buildCommit
+    inputs.property 'buildTime', buildTime
     filesMatching('fabric.mod.json') {
         expand 'version': project.version
+    }
+    filesMatching('dx12-build.properties') {
+        expand 'version': project.version, buildCommit: buildCommit, buildTime: buildTime
     }
     // VMProtect 产物只用于本地加壳实验，不进发布 jar（否则体积从 1.4MB 涨到 4MB）。
     exclude 'dx12_mc.vmp.dll'

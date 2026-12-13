@@ -1244,6 +1244,8 @@ public final class Dx12LodRenderer {
     private int voxelFrameCounter;
     /** 整份重排（所有顶点重写）累计次数。持续增长 = 面数贴着缓冲上限，会有卡顿。 */
     private long voxelRelayoutCount;
+    /** 平滑后的 LOD 自身 CPU 耗时（毫秒），只在诊断行里用。 */
+    private double lodCpuMs;
     /**
      * 网格缓存被清空（换锚点/换世界）后的雾保持截止时间。
      *
@@ -1521,10 +1523,11 @@ public final class Dx12LodRenderer {
         }
         if (!this.activeLogged) {
             this.activeLogged = true;
-            LOGGER.info("[lod] 远视距 LOD 已启用：distance={} quality={}",
+            LOGGER.info("[lod] 远视距 LOD 已启用：distance={} quality={} 构建={}",
                 Dx12Config.getInstance().getLodDistance(),
-                Dx12Config.getInstance().getLodQuality());
+                Dx12Config.getInstance().getLodQuality(), buildInfo());
         }
+        long frameStartNs = System.nanoTime();
         try {
             execute(encoder, minecraft, level, color, depth, width, height,
                 camera, renderState, levelState);
@@ -1534,6 +1537,25 @@ public final class Dx12LodRenderer {
                 this.failureLogged = true;
                 LOGGER.error("[lod] 执行远视距 LOD 失败，本帧跳过", t);
             }
+        }
+        // LOD 自身 CPU 耗时（平滑）。和诊断行的 帧= 对比：帧远大于 LOD 说明卡在
+        // GPU/原版；LOD 接近帧说明瓶颈在我们自己的录制/选择循环。
+        double lodMs = (System.nanoTime() - frameStartNs) / 1_000_000.0;
+        this.lodCpuMs = this.lodCpuMs <= 0.0 ? lodMs : this.lodCpuMs * 0.9 + lodMs * 0.1;
+    }
+
+    /** 读取 processResources 展开进 jar 的构建信息；老 jar 里没有该文件时返回 "?"。 */
+    private static String buildInfo() {
+        try (java.io.InputStream in = Dx12LodRenderer.class
+                .getResourceAsStream("/dx12-build.properties")) {
+            if (in == null) {
+                return "?";
+            }
+            java.util.Properties props = new java.util.Properties();
+            props.load(in);
+            return props.getProperty("commit", "?") + " 构建于 " + props.getProperty("built", "?");
+        } catch (Throwable t) {
+            return "?";
         }
     }
 
@@ -1595,7 +1617,7 @@ public final class Dx12LodRenderer {
         // 覆盖 —— 就是「真区块还在、LOD 还留着」的闪烁和穿模。
         updateVoxelMesh(ctx, cameraBlockX, cameraBlockZ, voxelRadius, renderDistance,
             geomRadius, level.getMinY(), level.getMaxY());
-        logVoxelDiagnostic(voxelRadius);
+        logVoxelDiagnostic(voxelRadius, camera.cullFrustum);
         // 高度场只在原版方阵之外兜底：它的角点取的是楼顶/树冠高度，在建筑群边缘
         // 会从楼顶直接斜拉到街面，近处就是一道几十格高的「布帘」。方阵内部完全
         // 交给原版真区块（任何高度都由原版画），体素从视距圈外接管。
@@ -2558,7 +2580,7 @@ public final class Dx12LodRenderer {
      * 后台建好了多少块（已建）、还有多少块确认读不到（缺）、多少块在排队（排队）、
      * 以及图集 UV 闸门是否已经打开（UV）。体素不显示时先看这几个数。
      */
-    private void logVoxelDiagnostic(int voxelRadius) {
+    private void logVoxelDiagnostic(int voxelRadius, Frustum frustum) {
         if (voxelRadius <= 0) {
             return;
         }
@@ -2575,23 +2597,37 @@ public final class Dx12LodRenderer {
         int farMeshes = 0;
         int nearFaces = 0;
         int farFaces = 0;
+        int visNearMeshes = 0;
+        int visFarMeshes = 0;
         for (MeshGpu gpu : this.voxelDrawnGpu) {
             untexturedFaces += gpu.mesh.untexturedFaces();
             glassFaces += gpu.glassDrawFaces;
+            boolean near = gpu.aabb.maxX - gpu.aabb.minX <= 16.5;
             // 近圈是按区块（16 宽）建的，远景是 4×4 区块超块（64 宽）。
-            if (gpu.aabb.maxX - gpu.aabb.minX <= 16.5) {
+            if (near) {
                 nearMeshes++;
                 nearFaces += gpu.opaqueFaces + gpu.glassDrawFaces;
             } else {
                 farMeshes++;
                 farFaces += gpu.opaqueFaces + gpu.glassDrawFaces;
             }
+            // GPU 剔除用的就是同一个视锥：这里统计「视锥内还有多少块」，
+            // 和 近块/远块 相比就能看出剔除是否真的在省几何。
+            if (frustum == null || frustum.isVisible(gpu.aabb)) {
+                if (near) {
+                    visNearMeshes++;
+                } else {
+                    visFarMeshes++;
+                }
+            }
         }
-        LOGGER.info("[lod] 体素: 帧={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
+        LOGGER.info("[lod] 体素: 帧={}ms LOD={}ms 目标半径={} 覆盖半径={} 完整环={} 远环={} 面={} 玻璃面={} 无贴图面={} 近块={} 远块={} 可见={}/{} 近面={} 远面={} 重排={} 顶点={}/{} 剔除={} 遮罩={} 缓存[已建={} 缺={} 排队={} 完成={}] 锚点=({},{}) 高度场[重建={} 采样={}/{} 可见洞={}] UV={} 存储[{}]",
             String.format(java.util.Locale.ROOT, "%.1f", Dx12RenderProf.frameMs()),
+            String.format(java.util.Locale.ROOT, "%.2f", this.lodCpuMs),
             voxelRadius, (int) this.voxelCoverRadius, this.voxelDrawnOuterRing,
             this.voxelDrawnFarOuterRing, this.voxelFaceCount, glassFaces, untexturedFaces,
-            nearMeshes, farMeshes, nearFaces, farFaces, this.voxelRelayoutCount,
+            nearMeshes, farMeshes, visNearMeshes, visFarMeshes, nearFaces, farFaces,
+            this.voxelRelayoutCount,
             this.voxelPersistentUsed, VOXEL_MAX_VERTICES,
             this.voxelCullFailed ? "CPU回退"
                 : (this.voxelCullPipeline != 0L ? "GPU" : "未启用"),
