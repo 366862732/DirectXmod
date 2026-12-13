@@ -2922,7 +2922,7 @@ public final class Dx12LodRenderer {
             this.coverageMaskPipeline != 0L ? "开" : "关",
             this.hzbDisabled ? "失败回退"
                 : (Dx12Config.getInstance().getHzb() == 1
-                    ? "开" + HZB_GRID + "²" : "关"),
+                    ? "开" + HZB_GRID + "x" + HZB_GRID : "关"),
             cache.readyCount(), cache.missingCount(), cache.pendingCount(), cache.completedCount(),
             cache.anchorX(), cache.anchorZ(),
             this.heightfieldBuilds, this.builtKnown, this.builtTotal, this.builtVisibleHoles,
