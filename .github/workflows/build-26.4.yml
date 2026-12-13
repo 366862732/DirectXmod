@@ -1,0 +1,64 @@
+name: Build 26.4 (mc/26.4)
+
+on:
+  push:
+    branches: [mc/26.4]
+  pull_request:
+    branches: [mc/26.4]
+  workflow_dispatch:
+
+concurrency:
+  group: build-26.4-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build gl4dx12 for Minecraft 26.4
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: fabric
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      # 26.4 的 LWJGL 版本号新格式需要 Loom >= 1.19.x；
+      # Loom 1.20 需要 Gradle 9.9，这里先用 9.8.1 + Loom 1.19.7 的组合。
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.1'
+
+      # 迁移期间允许失败，但结果要可见：先 compileJava，失败会把错误打到日志里；
+      # 然后把能产出的 jar 上传（迁移完成前可能没有）。
+      - name: Compile
+        id: compile
+        continue-on-error: true
+        run: gradle compileJava --no-daemon --console=plain
+
+      - name: Package
+        if: steps.compile.outcome == 'success'
+        run: gradle assemble -x test --no-daemon --console=plain
+
+      - name: Upload jar
+        if: steps.compile.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gl4dx12-26.4
+          path: fabric/build/libs/*.jar
+          if-no-files-found: warn
+
+      - name: Fail if compile failed
+        if: steps.compile.outcome != 'success'
+        run: |
+          Write-Host "26.4 分支还在迁移中：compileJava 失败，详见上面的日志。"
+          exit 1
