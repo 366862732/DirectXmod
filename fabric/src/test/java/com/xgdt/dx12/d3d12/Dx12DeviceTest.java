@@ -670,6 +670,17 @@ public class Dx12DeviceTest {
             runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
                 farOpaque, farGlass, counters, readback, vp, 0.9f, 3000.0f, 2, 3, c);
             assertEquals(1, c.innerOpaque, "inner pass must take blocks inside the radius");
+            // G：网格上方有天空，但投影矩形完全落在几何区域（第 58~60 行）→ 必须剔除。
+            //    这条守住「矩形不再向外多取一格」：多取一格就会把第 57 行天空带进来。
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 6, 3, 58, c);
+            assertEquals(0, c.restOpaque,
+                "rect fully inside covered cells must be culled even if the screen has sky above");
+            // H：天空下移一行（第 58 行也是天空）→ 矩形里有了 0，不能剔。
+            runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs,
+                farOpaque, farGlass, counters, readback, vp, 0.9f, 0.0f, 6, 3, 59, c);
+            assertEquals(1, c.restOpaque,
+                "a single sky row inside the projected rect must keep the block");
         } finally {
             if (pipeline != 0L) {
                 Dx12Native.dx12DestroyComputePipeline(pipeline);
@@ -800,13 +811,26 @@ public class Dx12DeviceTest {
                                 long farGlass, long counters, long readback, float[] vp,
                                 float gridValue, float innerRadius, int mode, int clearMask,
                                 Counters out) {
+        runCull(ctx, pipeline, entries, gridUpload, grid, opaqueArgs, glassArgs, farOpaque,
+            farGlass, counters, readback, vp, gridValue, innerRadius, mode, clearMask, 0, out);
+    }
+
+    /** 同 {@link #runCull}，但可以把网格上方 skyRows 行填成天空（深度 0）。 */
+    private static void runCull(long ctx, long pipeline, long entries, long gridUpload,
+                                long grid, long opaqueArgs, long glassArgs, long farOpaque,
+                                long farGlass, long counters, long readback, float[] vp,
+                                float gridValue, float innerRadius, int mode, int clearMask,
+                                int skyRows, Counters out) {
         final int GRID = 128;
         final long gridBytes = (long) GRID * GRID * 4L;
         ByteBuffer up = Dx12Native.dx12MapBuffer(gridUpload, 0, gridBytes, false, true);
         assertNotNull(up, "grid upload buffer must be mappable");
         up.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        for (int i = 0; i < GRID * GRID; i++) {
-            up.putFloat(i * 4, gridValue);
+        for (int y = 0; y < GRID; y++) {
+            for (int x = 0; x < GRID; x++) {
+                // skyRows 用来模拟屏幕上方那部分天空：该区域深度 0。
+                up.putFloat((y * GRID + x) * 4, y < skyRows ? 0f : gridValue);
+            }
         }
         Dx12Native.dx12UnmapBuffer(gridUpload);
 

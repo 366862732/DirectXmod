@@ -831,11 +831,13 @@ public final class Dx12LodRenderer {
         + "            {\n"
         + "                s0 = saturate(s0);\n"
         + "                s1 = saturate(s1);\n"
-        + "                // 向外多取一格：边界上的遮挡关系不精确，宁可少剔。\n"
-        + "                int gx0 = max((int)floor(s0.x * Hzb.x) - 1, 0);\n"
-        + "                int gy0 = max((int)floor(s0.y * Hzb.y) - 1, 0);\n"
-        + "                int gx1 = min((int)ceil (s1.x * Hzb.x) + 1, (int)Hzb.x - 1);\n"
-        + "                int gy1 = min((int)ceil (s1.y * Hzb.y) + 1, (int)Hzb.y - 1);\n"
+        + "                // 只取投影矩形真正覆盖的格子：floor 到 ceil-1。以前又向外多取\n"
+        + "                // 一格，结果贴着天际线的远景/外圈区块，矩形总把上面那一行天空\n"
+        + "                // (深度 0) 带进来，covered 永远是 0，一块都剔不掉。\n"
+        + "                int gx0 = max((int)floor(s0.x * Hzb.x), 0);\n"
+        + "                int gy0 = max((int)floor(s0.y * Hzb.y), 0);\n"
+        + "                int gx1 = min((int)ceil (s1.x * Hzb.x) - 1, (int)Hzb.x - 1);\n"
+        + "                int gy1 = min((int)ceil (s1.y * Hzb.y) - 1, (int)Hzb.y - 1);\n"
         + "                // 屏幕占比过大的区块不做（近距离大块，读了也剔不掉，\n"
         + "                // 反而把循环次数拉满）。\n"
         + "                if (gx1 >= gx0 && gy1 >= gy0\n"
@@ -2842,7 +2844,24 @@ public final class Dx12LodRenderer {
         this.voxelMinBlockZ = minChunkZ * 16;
         this.voxelMaxBlockZ = maxChunkZ * 16;
         // 几何变了：重建 GPU 剔除条目。只在重拼时做，不是每帧。
+        // 不透明按「由近到远」重排：间接绘制的执行顺序就是这个顺序，近处先画能
+        // 让后面被挡住的远景片元被 early-Z 直接丢掉，城市里的重复着色非常可观。
+        sortDrawnGpuFrontToBack();
         rebuildVoxelCullEntries();
+    }
+
+    /** 按 AABB 中心的水平距离由近到远排序（只影响绘制顺序，不影响覆盖面）。 */
+    private void sortDrawnGpuFrontToBack() {
+        double cx = this.voxelDrawnCenterX;
+        double cz = this.voxelDrawnCenterZ;
+        this.voxelDrawnGpu.sort((a, b) -> Double.compare(
+            centerDist2(a, cx, cz), centerDist2(b, cx, cz)));
+    }
+
+    private static double centerDist2(MeshGpu gpu, double cx, double cz) {
+        double dx = (gpu.aabb.minX + gpu.aabb.maxX) * 0.5 - cx;
+        double dz = (gpu.aabb.minZ + gpu.aabb.maxZ) * 0.5 - cz;
+        return dx * dx + dz * dz;
     }
 
     /**
@@ -3508,7 +3527,7 @@ public final class Dx12LodRenderer {
             this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
             this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
             this.voxelCullArgsCapacity * VOXEL_DRAW_ARG_INTS,
-            4
+            8
         };
         int[] uavStrides = {4, 4, 4, 4, 4};
 
