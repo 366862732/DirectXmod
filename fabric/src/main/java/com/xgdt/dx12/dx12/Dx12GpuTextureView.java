@@ -2,6 +2,7 @@ package com.xgdt.dx12.dx12;
 
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.common.BaseGpuTextureView;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 
@@ -9,7 +10,7 @@ import net.fabricmc.api.Environment;
  * D3D12-backed {@link GpuTextureView} (an SRV over a {@link Dx12GpuTexture}).
  */
 @Environment(EnvType.CLIENT)
-public class Dx12GpuTextureView extends GpuTextureView {
+public class Dx12GpuTextureView extends BaseGpuTextureView {
     private long handle;
     private boolean closed;
     /** P3b：本 view 的 base mip（render pass 绑 RTV 时须用，图集逐级上传 mip）。 */
