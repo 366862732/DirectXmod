@@ -7,7 +7,7 @@ import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.blaze3d.preprocessor.GlslPreprocessor;
 import com.mojang.blaze3d.pipeline.ShaderSource;
@@ -44,7 +44,8 @@ import net.fabricmc.api.Environment;
 import net.minecraft.client.renderer.ShaderDefines;
 import net.minecraft.resources.Identifier;
 import org.jspecify.annotations.Nullable;
-import org.lwjgl.glfw.GLFWNativeWin32;
+import org.lwjgl.sdl.SDLProperties;
+import org.lwjgl.sdl.SDLVideo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -223,9 +224,11 @@ public class Dx12Device implements GpuDeviceBackend {
 
     @Override
     public GpuSurfaceBackend createSurface(long windowHandle) {
-        long hwnd = GLFWNativeWin32.glfwGetWin32Window(windowHandle);
+        int windowProperties = SDLVideo.SDL_GetWindowProperties(windowHandle);
+        long hwnd = SDLProperties.SDL_GetPointerProperty(windowProperties,
+            SDLVideo.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0L);
         if (hwnd == 0) {
-            throw new IllegalStateException("glfwGetWin32Window returned null for window " + windowHandle);
+            throw new IllegalStateException("SDL 窗口没有 Win32 HWND（window=" + windowHandle);
         }
         return new Dx12GpuSurface(hwnd);
     }
@@ -441,7 +444,7 @@ public class Dx12Device implements GpuDeviceBackend {
             LOGGER.error("Couldn't find source for {} shader ({})", key.type(), key.id());
             return Dx12IntermediaryShaderModule.INVALID;
         }
-        String sourceWithDefines = GlslPreprocessor.injectDefines(source, key.defines());
+        String sourceWithDefines = injectDefines(source, key.defines());
         try {
             return this.getOrCreateCompiler().createIntermediary(
                 key.id().toDebugFileName(), sourceWithDefines, key.type());
@@ -704,5 +707,22 @@ public class Dx12Device implements GpuDeviceBackend {
             new HintsAndWorkarounds(false, false, false, false),
             DeviceType.DISCRETE  // heuristic; refine via DXGI adapter info
         );
+    }
+
+    /** 26.4 删除了 GlslPreprocessor；这里保留旧行为的最小实现，SPIR-V 路径接上后会被替换。 */
+    private static String injectDefines(String source,
+                                        java.util.Map<String, String> defines) {
+        if (defines == null || defines.isEmpty()) {
+            return source;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, String> e : defines.entrySet()) {
+            sb.append("#define ").append(e.getKey()).append(' ').append(e.getValue()).append('\n');
+        }
+        int versionEnd = source.indexOf('\n');
+        if (source.startsWith("#version") && versionEnd > 0) {
+            return source.substring(0, versionEnd + 1) + sb + source.substring(versionEnd + 1);
+        }
+        return sb + source;
     }
 }

@@ -1,6 +1,5 @@
 package com.xgdt.dx12.dx12;
 
-import com.mojang.blaze3d.GLFWErrorCapture;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -26,7 +25,7 @@ import java.util.Locale;
 import java.util.OptionalDouble;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
-import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.pipeline.RenderPipelines;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,15 +59,7 @@ public class Dx12Backend implements GpuBackend {
     }
 
     @Override
-    public void handleWindowCreationErrors(GLFWErrorCapture.Error error) throws BackendCreationException {
-        if (error != null) {
-            throw new BackendCreationException(
-                String.format(Locale.ROOT, "GLFW_ERROR: 0x%X", error.error()),
-                BackendCreationException.Reason.GLFW_ERROR);
-        }
-        throw new BackendCreationException(
-            "Failed to create window for DX12", BackendCreationException.Reason.GLFW_ERROR);
-    }
+
 
     @Override
     public GpuDevice createDevice(long window, ShaderSource defaultShaderSource,
