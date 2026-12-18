@@ -332,9 +332,16 @@ public class Dx12Device implements GpuDeviceBackend {
                 entries.add(new Dx12BindGroupEntry(type, uniform.name(),
                     type == Dx12BindGroupEntry.Type.TEXEL_BUFFER ? uniform.gpuFormat() : null));
             }
+            // 26.4 improvedFog 路径把天空渲染到离屏 sky target 再经 blit_sky 采样回主目标。
+            // sky target 在 D3D12 中是 top-down 存储，而 blit_sky（screentriangle + blit_screen）
+            // 按 GL bottom-up 的 v 约定采样，结果整幅天空被上下镜像：太阳/月亮/星空/天色
+            // 全部倒置，抬头时太阳从下方进入视野。仅对读取离屏纹理的 blit_screen 系列
+            // （blit_sky / entity_outline_blit）在顶点着色器翻转 gl_Position.y，使采样行序
+            // 与 D3D12 存储一致。主画面直接渲染到 main target 的路径不受影响。
+            boolean flipY = isOffscreenScreenBlit(info.name());
             Dx12CompiledShader compiled = this.getOrCreateCompiler()
-                .compile(info, vertexShader, fragmentShader, entries, false);
-            ByteBuffer desc = buildNativeDesc(compiled, info, entries, false);
+                .compile(info, vertexShader, fragmentShader, entries, flipY);
+            ByteBuffer desc = buildNativeDesc(compiled, info, entries, flipY);
             long handle = Dx12Native.dx12CreateGraphicsPipeline(desc);
             if (handle == 0) {
                 LOGGER.error("[dx12-java] {} COMPILE FAILED (native): dx12CreateGraphicsPipeline returned 0",
@@ -348,6 +355,16 @@ public class Dx12Device implements GpuDeviceBackend {
             LOGGER.error("[dx12-java] {} COMPILE FAILED (compile): {}", info.name(), e.getMessage());
             return new Dx12CompiledRenderPipeline(info, 0L, vertexShader, fragmentShader, "", "");
         }
+    }
+
+    /**
+     * 26.4 improvedFog 路径的 blit 管线：把离屏 D3D12 纹理（天空/发光轮廓）用
+     * screentriangle + blit_screen 采样回主目标。离屏纹理在 D3D12 中是 top-down，
+     * 而这类管线沿用 GL bottom-up 的 v 约定，需要在顶点阶段翻转 Y。
+     */
+    private static boolean isOffscreenScreenBlit(String pipelineName) {
+        return "minecraft:pipeline/blit_sky".equals(pipelineName)
+            || "minecraft:pipeline/entity_outline_blit".equals(pipelineName);
     }
 
     private static Dx12IntermediaryShaderModule fromSpvModule(SpvModule module)

@@ -11,6 +11,7 @@ import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.buffers.TransientMemory;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.blaze3d.systems.RenderSystem;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -534,13 +535,24 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             x, y, width, height, bufferHandle(destination), offset);
         // 延迟到「下一帧开头、且拷贝所在的列表已经 submit 之后」再执行。
         // 见 {@link #flushDeferredCallbacks()}。
+        int blockSize = source.getFormat().blockSize();
         if (callback == null) {
+            // 26.4 原版 Screenshot/存档图标改走无回调重载：先 copyTextureToBuffer，
+            // 再自行 RenderSystem.queueFencedTask(runnable) 读回并写 NativeImage。
+            // 那条路径默认 GL 的自底向上行序（setPixelABGR(..., height-y-1, ...)），
+            // 而 D3D12 读回是自顶向下；这里在拷贝后、原版回调前排队一个同样等 fence
+            // 的行翻转任务（FIFO），否则截图/存档缩略图会上下颠倒。
+            try {
+                RenderSystem.queueFencedTask(() ->
+                    flipReadbackRows(destination, offset, width, height, blockSize));
+            } catch (Throwable t) {
+                System.err.println("[dx12-java] queue screenshot row flip failed: " + t);
+            }
             return;
         }
         // D3D12 的 CopyTextureRegion 输出是「自顶向下」的行序（第 0 行 = 屏幕顶部），
         // 而 MC 的截图代码沿用 GL 习惯会再翻一次 Y（setPixelABGR(..., height-y-1, ...)），
         // 结果截图上下颠倒。这里在回调前把读回缓冲的行序翻成自底向上，抵消那次翻转。
-        int blockSize = source.getFormat().blockSize();
         Runnable deferred = () -> {
             flipReadbackRows(destination, offset, width, height, blockSize);
             callback.run();
