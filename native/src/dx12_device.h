@@ -598,6 +598,9 @@ struct PipelineDesc {
     int depthCompareOp = 0;
     int topology = 0;       // PrimitiveTopology ordinal
     bool cullEnabled = false;
+    // True when the vertex shader mirrors clip-space Y (OpenGL bottom-up Iris
+    // targets); front-face winding must be reversed to match culling/gl_FrontFacing.
+    bool flipWinding = false;
     int polygonMode = 0;    // PolygonMode ordinal（0=FILL, 1=WIREFRAME）
     std::vector<InputElement> inputElements;
     std::vector<Binding> bindings;  // 按 shader 声明顺序（register = 序号）

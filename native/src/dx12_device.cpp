@@ -3370,7 +3370,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     rs.FillMode = (desc.polygonMode == 1) ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
     rs.CullMode = desc.cullEnabled ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
     // MC 前端为逆时针（官方 Vulkan frontFace=CCW），D3D12 默认按顺时针判定，需翻转。
-    rs.FrontCounterClockwise = TRUE;
+    rs.FrontCounterClockwise = desc.flipWinding ? FALSE : TRUE;
     rs.DepthBias = desc.depthBiasConstant != 0.0f
         ? (INT)std::lround(desc.depthBiasConstant) : 0;                    // P6 细化 depthBiasConstant/ScaleFactor
     rs.DepthBiasClamp = 0.0f;

@@ -101,9 +101,11 @@ final class Dx12IrisPipelineBuilder {
         RenderPipeline vanilla = state.vanillaPipeline();
         int topology = vanilla != null ? vanilla.getPrimitiveTopology().ordinal() : 4; // TRIANGLES
         boolean cull = PipelineState.cull(vanilla, state.shadowPass());
+        boolean flipWinding = !Dx12IrisShaderCompiler.isMainTargetProgram(name);
         int polygon = vanilla != null ? vanilla.getPolygonMode().ordinal() : 0;
         w.i32(topology);
-        w.u8(cull ? 1 : 0);
+        // bit 0 = cull, bit 1 = flipped clip-space Y (reverse front face winding)
+        w.u8((cull ? 1 : 0) | (flipWinding ? 2 : 0));
         w.i32(polygon);
 
         w.i32(attrs.size());

@@ -103,7 +103,12 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
         remaining -= 6;
     }
     d.topology = readI32(p); remaining -= 4;
-    d.cullEnabled = readU8(p) != 0; remaining -= 1;
+    {
+        uint8_t cullMode = readU8(p);
+        d.cullEnabled = (cullMode & 1) != 0;
+        d.flipWinding = (cullMode & 2) != 0;
+    }
+    remaining -= 1;
     d.polygonMode = readI32(p); remaining -= 4;
 
     int elemCount = readI32(p); remaining -= 4;

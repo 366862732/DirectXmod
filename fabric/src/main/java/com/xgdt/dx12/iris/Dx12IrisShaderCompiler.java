@@ -163,10 +163,15 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         }
         String vs = compileStage(name, "vertex", vsSource, Shaderc.shaderc_vertex_shader,
             plan, true);
-        if (isFullscreenProgram(name)) {
-            // Fullscreen composite/final passes are authored with Vulkan-style
-            // clip space (-1 = top). Flip Y so D3D12 (+1 = top) matches the
-            // top-left texture coordinates used by both backends.
+        boolean mainTarget = isMainTargetProgram(name);
+        if (!mainTarget) {
+            // Shader packs are authored against OpenGL's bottom-left framebuffer
+            // convention. Render every shader-pack pass into D3D12 render targets
+            // bottom-up (memory row 0 = GL bottom) by negating clip-space Y. That
+            // keeps gl_FragCoord, gl_Position, projection matrices, texelFetch and
+            // texture sampling consistent with OpenGL/Iris without per-shader
+            // coordinate fixes. Only the final pass writes upright to Minecraft's
+            // main target and is left unflipped.
             vs = flipClipSpaceY(vs);
         }
         String fs;
@@ -175,6 +180,9 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                 plan, false);
         } else {
             fs = "float4 main() : SV_Target0 { return float4(0.0, 0.0, 0.0, 1.0); }\n";
+        }
+        if (mainTarget) {
+            fs = rewriteMainTargetFragCoordY(fs);
         }
         return new CompiledGraphics(vs, fs, plan);
     }
@@ -818,22 +826,24 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         return args;
     }
 
-    private static boolean isFullscreenProgram(String name) {
+    /**
+     * Programs that render directly into Minecraft's window/main render target.
+     * All other shader-pack programs render into Iris render targets and use
+     * the bottom-up OpenGL emulation; the final pass writes upright (top-down)
+     * to the main target.
+     */
+    static boolean isMainTargetProgram(String name) {
         if (name == null) {
             return false;
         }
         String lower = name.toLowerCase(java.util.Locale.ROOT);
-        return lower.equals("final") || lower.equals("final_copy")
-            || lower.equals("centerdepth") || lower.equals("colorspace")
-            || lower.startsWith("composite") || lower.startsWith("deferred")
-            || lower.startsWith("prepare") || lower.startsWith("begin")
-            || lower.startsWith("shadowcomp");
+        return lower.equals("final") || lower.equals("final_copy");
     }
 
     /**
-     * Fullscreen composite/final passes assume Vulkan clip space where -Y is
-     * the top of the target. D3D12 clip space has +Y up, so negate Y on the
-     * vertex output.
+     * Negate clip-space Y on the vertex output so rasterization produces an
+     * OpenGL-style bottom-up render target (memory row 0 = bottom of the
+     * image), matching the coordinate conventions assumed by shader packs.
      */
     private static String flipClipSpaceY(String hlsl) {
         String needle = "stage_output.gl_Position = gl_Position;";
@@ -857,6 +867,34 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         }
         return hlsl.replace("return stage_output;",
             "gl_Position.y = -gl_Position.y;\n    return stage_output;");
+    }
+
+    /**
+     * The final pass writes to Minecraft's top-down main target without the
+     * bottom-up flip. Its fragment shader still expects OpenGL's bottom-left
+     * gl_FragCoord, so convert the D3D top-left Y once after SV_Position is
+     * loaded.
+     */
+    private static String rewriteMainTargetFragCoordY(String hlsl) {
+        if (hlsl == null || !hlsl.contains("gl_FragCoord")) {
+            return hlsl;
+        }
+        String load = "gl_FragCoord = stage_input.gl_FragCoord;";
+        String flipped = load + "\n    gl_FragCoord.y = iris_frameData_viewHeight - gl_FragCoord.y;";
+        if (hlsl.contains(load)) {
+            return hlsl.replace(load, flipped);
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(?m)^(\\s*)(\\w+\\.)?gl_FragCoord\\s*=\\s*stage_input\\.gl_FragCoord;")
+            .matcher(hlsl);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String repl = m.group(0)
+                + "\n    gl_FragCoord.y = iris_frameData_viewHeight - gl_FragCoord.y;";
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(repl));
+        }
+        m.appendTail(sb);
+        return sb.toString();
     }
 
     private static final Pattern SPACE_PATTERN = Pattern.compile(",\\s*space\\d+");
