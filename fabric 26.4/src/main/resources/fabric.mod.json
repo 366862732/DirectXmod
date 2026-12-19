@@ -20,6 +20,9 @@
     ],
     "modmenu": [
       "com.xgdt.dx12.ModMenuIntegration"
+    ],
+    "sodium:config_api_user": [
+      "com.xgdt.dx12.compat.SodiumConfigIntegration"
     ]
   },
   "depends": {
@@ -29,9 +32,13 @@
     "fabric-api": "*"
   },
   "mixins": [
-    "gl4dx12.mixins.json"
+    "gl4dx12.mixins.json",
+    "gl4dx12.iris.mixins.json",
+    "gl4dx12.sodium.mixins.json"
   ],
   "suggests": {
-    "flamingo": "*"
+    "flamingo": "*",
+    "sodium": ">=0.9.4",
+    "iris": ">=1.12.5"
   }
 }

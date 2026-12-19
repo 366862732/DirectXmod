@@ -30,6 +30,8 @@ import org.jspecify.annotations.Nullable;
 @Environment(EnvType.CLIENT)
 public final class Dx12CompiledRenderPipeline
     implements CompiledRenderPipeline, BackendRenderPipeline, AutoCloseable {
+    /** Synthetic UBO binding used to carry SPIR-V push constants into HLSL. */
+    public static final String PUSH_CONSTANT_BINDING = "__gl4dx12_push_constants";
     private final @Nullable RenderPipeline info;
     private final CompiledRenderPipeline.@Nullable CreateInfo createInfo;
     private final String name;
@@ -179,6 +181,10 @@ public final class Dx12CompiledRenderPipeline
             entries.add(new Dx12BindGroupEntry(type, uniform.name(),
                 type == Dx12BindGroupEntry.Type.TEXEL_BUFFER ? uniform.gpuFormat() : null));
         }
+        if (createInfo.pushConstantsSize() > 0) {
+            entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.UNIFORM_BUFFER,
+                PUSH_CONSTANT_BINDING, null));
+        }
         return entries;
     }
 
@@ -214,6 +220,10 @@ public final class Dx12CompiledRenderPipeline
                     entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.SAMPLED_IMAGE, name, null));
                 }
             }
+        }
+        if (info.pushConstantSize() > 0) {
+            entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.UNIFORM_BUFFER,
+                PUSH_CONSTANT_BINDING, null));
         }
         return entries;
     }

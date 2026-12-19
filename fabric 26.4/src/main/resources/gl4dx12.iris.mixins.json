@@ -1,0 +1,16 @@
+{
+    "required": true,
+    "package": "com.xgdt.dx12.iris.mixin",
+    "plugin": "com.xgdt.dx12.iris.mixin.IrisMixinPlugin",
+    "compatibilityLevel": "JAVA_25",
+    "client": [
+        "GraphicsBackendMixin",
+        "IrisBackendMixin",
+        "IrisLimitsMixin",
+        "VulkanShaderFeaturesMixin",
+        "FrameUniformsProjYMixin"
+    ],
+    "injectors": {
+        "defaultRequire": 1
+    }
+}

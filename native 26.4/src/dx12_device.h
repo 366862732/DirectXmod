@@ -89,16 +89,21 @@ struct DeviceContext {
     ComPtr<ID3D12DescriptorHeap> frameRtvHeap; // 帧级瞬态 RTV（每帧从 0 复用）
     ComPtr<ID3D12DescriptorHeap> dsvHeap;      // DSV
     ComPtr<ID3D12DescriptorHeap> samplerHeap;  // Sampler（SHADER_VISIBLE）
+    ComPtr<ID3D12DescriptorHeap> samplerCpuHeap; // Sampler CPU-only 镜像堆（CopyDescriptorsSimple 复制源）
     ComPtr<ID3D12DescriptorHeap> drawHeap;     // P6：每帧瞬时 CBV/SRV 描述符（SHADER_VISIBLE，ring x2）
 
     // P33 async：开启异步分区后，drawHeap 的每个帧段被划出一部分给 worker 分区，
     // 同步 ring 只允许使用每段起始的 syncRingReserve 个槽位。0 = 未开启异步分区
     // （同步 ring 可用整段 kDrawHeapPerFrame）。由 dx12AsyncDescriptorCreate 设置。
+    // Iris/DX12: per-frame transient sampler descriptors.
+    ComPtr<ID3D12DescriptorHeap> drawSamplerHeap;
+
     UINT syncRingReserve = 0;
 
     // P6：ExecuteIndirect 用 command signature（DrawIndexedInstanced / DrawInstanced）
     ComPtr<ID3D12CommandSignature> cmdSigIndexed;
     ComPtr<ID3D12CommandSignature> cmdSigNonIndexed;
+    ComPtr<ID3D12CommandSignature> cmdSigDispatch;
 
     UINT srvInc = 0, rtvInc = 0, dsvInc = 0, samplerInc = 0;
     UINT drawInc = 0;  // == srvInc（同属 CBV_SRV_UAV 堆类型）
@@ -219,6 +224,9 @@ Dx12Object* createTexture(int usage, int format, int width, int height,
 Dx12Object* createBuffer(int usage, long long size, std::string& err);
 Dx12Object* createSampler(int addressU, int addressV, int minFilter,
     int magFilter, int maxAnisotropy, float maxLod, std::string& err);
+// Iris sampler description: full filter / mip / comparison control.
+Dx12Object* createSamplerEx(int addressMode, int minLinear, int magLinear,
+    int mipLinear, int mipmapped, int comparison, float maxLod, std::string& err);
 Dx12Object* createTextureView(Dx12Object* texture, int baseMipLevel,
     int mipLevels, std::string& err);
 void destroyObject(Dx12Object* obj);
@@ -298,6 +306,9 @@ struct CommandContext {
     // 帧 N+2 重写帧 N 半区时 submit 已等 N 完成，故 x2 足够）
     UINT drawHeapSlotBase = 0;
     UINT nextDrawSlot = 0;
+    // Iris/DX12: per-frame transient sampler ring.
+    UINT drawSamplerSlotBase = 0;
+    UINT nextSamplerSlot = 0;
 
     // P33 async：记录上一次 submitCommandList 写入的 queue fence 值。
     // beginCommandListWithWait 据此等待 GPU 完成上一帧后再 Reset allocator，
@@ -563,9 +574,19 @@ struct PipelineDesc {
     struct Binding {
         // 0=CBV，1=SRV+static sampler，2=SRV(texel)，3=SRV+linear/CLAMP，
         // 4=SRV+point/mip-linear，5=UAV（结构化缓冲 / SSBO）
+        // Iris/DX12 additions:
+        // 8=SRV(texture)+dynamic sampler, 9=UAV raw ByteAddressBuffer,
+        // 10=SRV raw ByteAddressBuffer, 11=UAV texture (RWTexture2D/3D)
         uint8_t type = 0;
         uint8_t reg = 0;
     };
+    // Optional Iris pipeline extensions (defaults keep vanilla behaviour).
+    float depthBiasConstant = 0.0f;
+    float depthBiasSlope = 0.0f;
+    std::vector<std::pair<int, int>> strideOverrides;
+    // Iris shaders are plain D3D12 HLSL (no SM5.1-only features); compiling
+    // them as SM5.0 via FXC is several times faster than SM5.1.
+    bool irisStyle = false;
 
     std::vector<uint8_t> vsBytes;  // HLSL 源码（vs_5_1 编译）
     std::vector<uint8_t> psBytes;  // HLSL 源码（ps_5_1 编译）
@@ -700,6 +721,7 @@ struct DrawBinding {
     long long offset = 0;           // CBV offset / SSBO 起始字节
     long long length = 0;           // CBV length（内部向上取整 256）/ SSBO 总字节
     int texelFormat = 0;            // TEXEL SRV 的 GpuFormat ordinal / SSBO 元素字节数
+    Dx12Object* sampler = nullptr;  // Iris type 8: dynamic sampler object
     Dx12Object* view = nullptr;     // SAMPLED_IMAGE 的 texture view
 };
 // B（拆根签名）：CBV 走 root descriptor（SetGraphicsRootConstantBufferView，不占堆
@@ -707,6 +729,25 @@ struct DrawBinding {
 // SetGraphicsRootDescriptorTable(cbvCount) / (cbvCount + (srvCount > 0 ? 1 : 0))。
 bool pushDescriptors(CommandContext* ctx, const std::vector<DrawBinding>& bindings,
     std::string& err);
+// Iris/DX12: extended descriptor binding (supports dynamic samplers, raw SSBO,
+// storage images and texture UAVs). Same order as the pipeline descriptor bindings.
+bool pushDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bindings,
+    std::string& err);
+
+// Iris/DX12 extensions: viewport, mip generation, generic compute pipeline.
+bool setViewport(CommandContext* ctx, int x, int y, int w, int h, std::string& err);
+bool generateMipmaps(CommandContext* ctx, Dx12Object* texture, bool linear,
+    std::string& err);
+
+struct Dx12ComputePipelineEx {
+    ComPtr<ID3D12RootSignature> rootSig;
+    ComPtr<ID3D12PipelineState> pso;
+};
+Dx12ComputePipelineEx* createIrisComputePipeline(const PipelineDesc& desc, std::string& err);
+void destroyIrisComputePipeline(Dx12ComputePipelineEx* pipeline);
+bool irisComputeDispatch(CommandContext* ctx, Dx12ComputePipelineEx* pipeline,
+    const std::vector<DrawBinding>& bindings, bool indirect, Dx12Object* indirectBuffer,
+    long long indirectOffset, int groupX, int groupY, int groupZ, std::string& err);
 
 bool drawIndexedInstanced(CommandContext* ctx, UINT indexCount, UINT instanceCount,
     INT startIndexLocation, INT baseVertexLocation, UINT startInstanceLocation,

@@ -61,6 +61,8 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
 
     private @Nullable Dx12CompiledRenderPipeline pipeline;
     private boolean anyDescriptorDirty = false;
+    private IndexType indexType = IndexType.INT;
+    private @Nullable GpuBufferSlice pushConstantSlice;
     private final Map<String, GpuBufferSlice> uniforms = new HashMap<>();
     private final Map<String, TextureViewAndSampler> textures = new HashMap<>();
     /** P22：帧计数，用于每帧打印一次 DynamicTransforms offset 诊断（确认 ring buffer rotate 生效）。 */
@@ -93,6 +95,10 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
     /** P27：本 pass 的 color[0] 纹理 native handle。 */
     public long colorTargetHandle() {
         return this.colorTargetHandle;
+    }
+
+    public boolean hasDepth() {
+        return this.hasDepth;
     }
 
     /** P27：本 pass 的渲染输出尺寸（用于 dump tag 区分不同图集）。 */
@@ -128,7 +134,25 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
 
     @Override
     public void pushConstants(java.nio.ByteBuffer data) {
-        // 原生层尚未提供 root constants 通道；vanilla 管线当前不使用 push constants。
+        if (data == null || data.remaining() <= 0) {
+            return;
+        }
+        int len = data.remaining();
+        int size = Math.max(256, (len + 15) & ~15);
+        byte[] bytes = new byte[len];
+        data.duplicate().get(bytes);
+        Dx12Device dev = this.device != null ? this.device : Dx12Device.current();
+        if (dev == null) {
+            return;
+        }
+        Dx12CommandEncoderBackend encoder = dev.dx12Encoder();
+        encoder.dx12EnsureOpen();
+        try (GpuBufferSlice.MappedView view = encoder.dx12TransientMemory()
+            .allocateGpuMapped(size, 256L, GpuBuffer.USAGE_UNIFORM, 256L, 16L)) {
+            view.data().put(bytes);
+            this.pushConstantSlice = view.slice();
+        }
+        this.anyDescriptorDirty = true;
     }
 
     @Override
@@ -293,12 +317,28 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
             Dx12BindGroupEntry entry = bindings.get(i);
             switch (entry.type()) {
                 case UNIFORM_BUFFER -> {
-                    GpuBufferSlice value = requireUniform(entry.name());
+                    GpuBufferSlice value;
+                    if (Dx12CompiledRenderPipeline.PUSH_CONSTANT_BINDING.equals(entry.name())) {
+                        value = this.pushConstantSlice;
+                        if (value == null) {
+                            Dx12Device dev = this.device != null ? this.device : Dx12Device.current();
+                            Dx12CommandEncoderBackend enc = dev.dx12Encoder();
+                            enc.dx12EnsureOpen();
+                            try (GpuBufferSlice.MappedView view = enc.dx12TransientMemory()
+                                .allocateGpuMapped(256, 256L, GpuBuffer.USAGE_UNIFORM, 256L, 16L)) {
+                                view.data().put(new byte[256]);
+                                value = view.slice();
+                            }
+                            this.pushConstantSlice = value;
+                        }
+                    } else {
+                        value = requireUniform(entry.name());
+                    }
                     GpuBuffer buffer = value.buffer();
                     types[i] = 0;
                     buffers[i] = ((Dx12GpuBuffer) buffer).handle();
                     offsets[i] = value.offset();
-                    lengths[i] = value.length();
+                    lengths[i] = Math.max(256L, value.length());
                     // P20：诊断 binding 的 buffer 句柄、offset 和长度（P29：仅 verbose）
                     // P22：打印 DynamicTransforms 的 offset，验证 ring buffer rotate 是否生效
                     if (Dx12Native.LOG_VERBOSE && System.err instanceof java.io.PrintStream) {
@@ -444,6 +484,7 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
         if ((indexBuffer.usage() & USAGE_INDEX) == 0) {
             throw new IllegalStateException("Index buffer doesn't have GpuBuffer.USAGE_INDEX flag!");
         }
+        this.indexType = indexType;
         if (!Dx12Native.dx12SetIndexBuffer(this.ctx, ((Dx12GpuBuffer) indexBuffer).handle(),
             indexType == IndexType.INT ? 1 : 0)) {
             throw new IllegalStateException("dx12SetIndexBuffer failed");
@@ -528,8 +569,16 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
     @Override
     public void multiDrawIndexed(PointerBuffer firstIndexOffsets, IntBuffer indexCounts,
         IntBuffer vertexOffsets, int drawCount) {
-        throw new UnsupportedOperationException(
-            "multiDrawDirectSeparate is not supported by the D3D12 backend");
+        int baseOff = firstIndexOffsets.position();
+        int baseCnt = indexCounts.position();
+        int baseV = vertexOffsets.position();
+        int indexSize = this.indexType == IndexType.INT ? 4 : 2;
+        for (int i = 0; i < drawCount; i++) {
+            int indexCount = indexCounts.get(baseCnt + i);
+            int firstIndex = (int) (firstIndexOffsets.get(baseOff + i) / indexSize);
+            int vertexOffset = vertexOffsets.get(baseV + i);
+            this.drawIndexed(indexCount, 1, firstIndex, vertexOffset, 0);
+        }
     }
 
     @Override
@@ -568,8 +617,11 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
 
     @Override
     public void multiDraw(IntBuffer firstVertices, IntBuffer vertexCounts, int drawCount) {
-        throw new UnsupportedOperationException(
-            "multiDrawDirectSeparate is not supported by the D3D12 backend");
+        for (int i = 0; i < drawCount; i++) {
+            int firstVertex = firstVertices.get();
+            int vertexCount = vertexCounts.get();
+            this.draw(vertexCount, 1, firstVertex, 0);
+        }
     }
 
     @Override

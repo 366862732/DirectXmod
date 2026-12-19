@@ -119,8 +119,13 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
     }
 
     /** Native CommandContext* handle (used by surface blit + render pass). */
-    long nativeHandle() {
+    public long nativeHandle() {
         return this.ctx;
+    }
+
+    /** Expose the transient allocator for Iris uniform uploads. */
+    public Dx12TransientMemory dx12TransientMemory() {
+        return this.transientMemory;
     }
 
     /**
@@ -128,6 +133,11 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
      * 则跳过 Reset），因此重复调用安全；列表未打开时会执行 allocator reset（内部按
      * fenceValue-2 等待 GPU 释放该 allocator）并 Reset 命令列表，随后录制命令。
      */
+    /** Open the underlying command list if needed (used by the Iris backend). */
+    public void dx12EnsureOpen() {
+        this.ensureListOpen();
+    }
+
     private void ensureListOpen() {
         // P61：结算上一帧挂起的提交。必须在读取 listOpen **之前**完成——渲染线程
         // 的 submitCommandList 会 Close 旧列表（listOpen 1→0），若先读 listOpen
@@ -454,6 +464,9 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
 
     @Override
     public void writeToBuffer(GpuBufferSlice destination, ByteBuffer data) {
+        if (data == null || data.remaining() == 0) {
+            return;
+        }
         // P33：确保命令列表已打开
         this.ensureListOpen();
         // 与官方 VulkanCommandEncoder.writeToBuffer 对齐：直接上传，不做 NaN 检测/替换。

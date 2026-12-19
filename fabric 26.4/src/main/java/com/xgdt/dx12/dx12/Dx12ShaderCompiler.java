@@ -165,6 +165,10 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         List<Dx12BindGroupEntry> entries = new ArrayList<>();
         addToBindGroup(entries, vertex, pipeline);
         addToBindGroup(entries, fragment, pipeline);
+        if (pipeline.pushConstantSize() > 0) {
+            entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.UNIFORM_BUFFER,
+                Dx12CompiledRenderPipeline.PUSH_CONSTANT_BINDING, null));
+        }
 
         List<String> vertexInputNames = new ArrayList<>();
         for (VertexFormat vertexFormat : pipeline.getVertexFormatBindings()) {
@@ -215,10 +219,22 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         Dx12IntermediaryShaderModule vertexWork = vertex.cloneForCompile();
         Dx12IntermediaryShaderModule fragmentWork = fragment.cloneForCompile();
         vertexWork.rebind(vertexInputNames, entries);
-        fragmentWork.rebind(vertexOutputNames, entries);
+        fragmentWork.rebind(vertexOutputNames, entries, true);
 
         String vertexHlsl = vertexWork.toHlsl(true);
         String fragmentHlsl = fragmentWork.toHlsl(false);
+        int pushConstantRegister = -1;
+        if (!entries.isEmpty()) {
+            Dx12BindGroupEntry last = entries.get(entries.size() - 1);
+            if (last.type() == Dx12BindGroupEntry.Type.UNIFORM_BUFFER
+                && Dx12CompiledRenderPipeline.PUSH_CONSTANT_BINDING.equals(last.name())) {
+                pushConstantRegister = entries.size() - 1;
+            }
+        }
+        if (pushConstantRegister >= 0) {
+            vertexHlsl = assignPushConstantRegister(vertexHlsl, pushConstantRegister);
+            fragmentHlsl = assignPushConstantRegister(fragmentHlsl, pushConstantRegister);
+        }
         // P31/P31c：在 GUI 离屏 pass（flipY=true，仅 GuiItemAtlas / PictureInPicture 离屏图集）
         // 中，对该 pass 内**所有**管线注入 gl_Position.y 翻转，抵消这些 pass 的 invertY=true
         // 正交投影在 D3D12（NDC Y 向上）下多出的一次 Y 镜像。
@@ -375,6 +391,26 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             semanticNames.add(i == 0 ? "POSITION" : ("TEXCOORD" + (i - 1)));
         }
         return new Dx12CompiledShader(vertexHlsl, fragmentHlsl, entries, vertexInputNames, semanticNames);
+    }
+
+    private static final java.util.regex.Pattern AUTO_CBUFFER_PATTERN = java.util.regex.Pattern
+        .compile("(?m)^(cbuffer\\s+[A-Za-z_][A-Za-z0-9_]*)(\\s*\\r?\\n?\\s*)\\{");
+
+    /**
+     * SPIRV-Cross emits push constant blocks as auto-numbered cbuffers without
+     * a register. Bind them to the synthetic push-constant CBV slot so D3DCompile
+     * and the root signature agree on the register.
+     */
+    private static String assignPushConstantRegister(String hlsl, int register) {
+        java.util.regex.Matcher m = AUTO_CBUFFER_PATTERN.matcher(hlsl);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String replacement = m.group(1) + " : register(b" + register + ", space0)"
+                + m.group(2) + "{";
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString();
     }
 
     /** 26.4 删除了 GlslPreprocessor，这里把 #define 指令插到 #version 之后。 */

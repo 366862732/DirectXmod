@@ -40,7 +40,7 @@ public class Dx12TransientMemory implements TransientMemory {
     /** allocateGpuMapped ring buffer 路数（镜像 MappableRingBuffer.BUFFER_COUNT=3）。 */
     private static final int UBO_RING_COUNT = 3;
     /** 每路 allocateGpuMapped 缓冲大小（4KB，足够容纳多组 std140 uniform 块）。 */
-    private static final long UBO_RING_BLOCK_SIZE = 4096L;
+    private static final long UBO_RING_BLOCK_SIZE = 2L * 1024L * 1024L;
 
     /** P54：staging 块的基准大小（对齐官方 TransientBlockAllocator 的 512KB）。 */
     private static final long STAGING_BLOCK_SIZE = 512L * 1024L;
@@ -112,7 +112,6 @@ public class Dx12TransientMemory implements TransientMemory {
         for (int i = 0; i < UBO_RING_COUNT; i++) {
             uboRing[i] = new Dx12GpuBuffer(
                 GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_SRC, UBO_RING_BLOCK_SIZE);
-            register(uboRing[i]);
         }
     }
 
@@ -463,6 +462,11 @@ public class Dx12TransientMemory implements TransientMemory {
             }
         }
         this.frames.clear();
+        for (Dx12GpuBuffer buffer : this.uboRing) {
+            if (buffer != null) {
+                buffer.close();
+            }
+        }
         // P54：池内常驻块与尚未归还的当前块/退役块不在 frames 队列里，需显式释放。
         for (ArrayDeque<Dx12GpuBuffer> pool : this.stagingPools) {
             for (Dx12GpuBuffer buffer : pool) {

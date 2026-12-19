@@ -5,6 +5,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.VideoSettingsScreen;
+import net.fabricmc.loader.api.FabricLoader;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
@@ -25,6 +26,11 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 public abstract class GuiSetScreenMixin {
     @ModifyVariable(method = "setScreen", at = @At("HEAD"), argsOnly = true)
     private Screen gl4dx12$replaceVideoSettings(Screen screen) {
+        // 安装 Sodium 时把原版视频设置入口让给 Sodium（其界面会通过
+        // com.xgdt.dx12.compat.SodiumConfigIntegration 注册我们的外部页面）。
+        if (FabricLoader.getInstance().isModLoaded("sodium")) {
+            return screen;
+        }
         if (screen != null && screen.getClass() == VideoSettingsScreen.class) {
             Minecraft minecraft = Minecraft.getInstance();
             return new Dx12VideoSettingsScreen(minecraft.gui.screen(), minecraft, minecraft.options);

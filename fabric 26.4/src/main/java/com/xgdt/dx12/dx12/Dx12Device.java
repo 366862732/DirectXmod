@@ -129,7 +129,14 @@ public class Dx12Device implements GpuDeviceBackend {
     @Nullable
     private final ShaderSource defaultShaderSource;
 
+    private static volatile @Nullable Dx12Device currentInstance;
+
+    public static @Nullable Dx12Device current() {
+        return currentInstance;
+    }
+
     public Dx12Device(@Nullable ShaderSource defaultShaderSource) {
+        currentInstance = this;
         this.defaultShaderSource = defaultShaderSource;
         String probe = Dx12Native.dx12CreateDevice();
         LOGGER.info("[dx12] Device probe + resource self-test: {}", probe);
@@ -199,7 +206,8 @@ public class Dx12Device implements GpuDeviceBackend {
 
     @Override
     public GpuBuffer createBuffer(@Nullable Supplier<String> label, @GpuBuffer.Usage int usage, long size) {
-        return new Dx12GpuBuffer(usage, size);
+        // D3D12 buffers cannot have zero size; Iris may request empty frame UBOs.
+        return new Dx12GpuBuffer(usage, Math.max(16L, size));
     }
 
     @Override
@@ -207,13 +215,14 @@ public class Dx12Device implements GpuDeviceBackend {
         ByteBuffer data) {
         // Mirror of the official VulkanDevice.createBuffer(data): allocate a buffer
         // with COPY_DST and upload the data through the command encoder.
-        GpuBuffer buffer = this.createBuffer(label, usage | GpuBuffer.USAGE_COPY_DST, data.remaining());
-        Dx12CommandEncoderBackend encoder = new Dx12CommandEncoderBackend();
-        try {
-            encoder.writeToBuffer(buffer.slice(), data);
-            encoder.submit();
-        } finally {
-            encoder.close();
+        ByteBuffer source = data.duplicate();
+        int length = source.remaining();
+        GpuBuffer buffer = this.createBuffer(label, usage | GpuBuffer.USAGE_COPY_DST, length);
+        if (length > 0) {
+            // Upload through the shared encoder instead of a one-shot encoder:
+            // submitting an extra command list while the async frame is still in
+            // flight fails with "previous frame not complete".
+            this.createCommandEncoder().writeToBuffer(buffer.slice(0L, length), source);
         }
         return buffer;
     }
@@ -244,6 +253,10 @@ public class Dx12Device implements GpuDeviceBackend {
             sharedEncoder = encoder;
         }
         return encoder;
+    }
+
+    public Dx12CommandEncoderBackend dx12Encoder() {
+        return (Dx12CommandEncoderBackend) this.createCommandEncoder();
     }
 
     /** P31：管线+flipY 的组合缓存键。 */
@@ -331,6 +344,10 @@ public class Dx12Device implements GpuDeviceBackend {
                 };
                 entries.add(new Dx12BindGroupEntry(type, uniform.name(),
                     type == Dx12BindGroupEntry.Type.TEXEL_BUFFER ? uniform.gpuFormat() : null));
+            }
+            if (info.pushConstantsSize() > 0) {
+                entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.UNIFORM_BUFFER,
+                    Dx12CompiledRenderPipeline.PUSH_CONSTANT_BINDING, null));
             }
             // 26.4 improvedFog 路径把天空渲染到离屏 sky target 再经 blit_sky 采样回主目标。
             // sky target 在 D3D12 中是 top-down 存储，而 blit_sky（screentriangle + blit_screen）
@@ -816,7 +833,7 @@ public class Dx12Device implements GpuDeviceBackend {
             return;
         }
         desc.putInt(format.ordinal());
-        desc.put((byte) state.writeMask());
+        desc.put((byte) (state.writeMask() & 0xF));
         desc.put((byte) (state.blendFunction().isPresent() ? 1 : 0));
         if (state.blendFunction().isPresent()) {
             BlendFunction blend = state.blendFunction().get();
@@ -874,7 +891,7 @@ public class Dx12Device implements GpuDeviceBackend {
             "DX12",       // backendName
             timestampPeriod,
             new DeviceLimits(16, 256, 16384, Long.MAX_VALUE, 4096, 4096, 65536),
-            new DeviceFeatures(true, true, true, false, false, true, true, true, true),
+            new DeviceFeatures(true, true, true, false, true, true, true, true, true),
             Set.of(),
             new HintsAndWorkarounds(false, false, false, false),
             DeviceType.DISCRETE  // heuristic; refine via DXGI adapter info
