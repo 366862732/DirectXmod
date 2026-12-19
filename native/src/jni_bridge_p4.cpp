@@ -45,6 +45,8 @@ bool readBytes(const uint8_t*& p, jsize remaining, int len, std::vector<uint8_t>
     return true;
 }
 
+thread_local std::string gLastGraphicsPipelineError;
+
 }  // namespace
 
 extern "C" {
@@ -53,9 +55,11 @@ extern "C" {
 // 失败不抛异常：记录 stderr 并返回 0（Java 侧视为无效管线）。
 JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPipeline(
     JNIEnv* env, jclass, jobject desc) {
+    gLastGraphicsPipelineError.clear();
     jsize total = 0;
     const uint8_t* p = readBuffer(env, desc, total);
     if (!p) {
+        gLastGraphicsPipelineError = "buffer is not direct";
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: buffer is not direct\n");
         return 0;
     }
@@ -190,6 +194,17 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
                         d.irisStyle = true;
                     }
                 }
+                if (remaining >= 4) {
+                    int gsLen = readI32(p);
+                    remaining -= 4;
+                    if (gsLen < 0 || !readBytes(p, remaining, gsLen, d.gsBytes)) {
+                        std::fprintf(stderr,
+                            "[dx12] dx12CreateGraphicsPipeline: bad gsLen %d (remaining %d)\n",
+                            gsLen, remaining);
+                        return 0;
+                    }
+                    remaining -= gsLen;
+                }
             }
         }
     }
@@ -199,10 +214,16 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
     std::string err;
     dx12mc::Dx12Pipeline* pipeline = dx12mc::createGraphicsPipeline(d, err);
     if (!pipeline) {
+        gLastGraphicsPipelineError = err;
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: %s\n", err.c_str());
         return 0;
     }
     return reinterpret_cast<jlong>(pipeline);
+}
+
+JNIEXPORT jstring JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetLastGraphicsPipelineError(
+    JNIEnv* env, jclass) {
+    return env->NewStringUTF(gLastGraphicsPipelineError.c_str());
 }
 
 // void dx12DestroyPipeline(long pipeline)

@@ -26,7 +26,8 @@ final class Dx12IrisPipelineBuilder {
     }
 
     static long createGraphics(String name, PipelineState state, BitSet written,
-        Dx12IrisShaderCompiler.Plan plan, String vertexHlsl, String fragmentHlsl) {
+        Dx12IrisShaderCompiler.Plan plan, String vertexHlsl, String geometryHlsl,
+        String fragmentHlsl) {
         byte[] vs = vertexHlsl.getBytes(StandardCharsets.UTF_8);
         byte[] fs = fragmentHlsl.getBytes(StandardCharsets.UTF_8);
         FramebufferDescription fb = state.framebuffer();
@@ -159,14 +160,18 @@ final class Dx12IrisPipelineBuilder {
             w.i32(e.getKey());
             w.i32(e.getValue());
         }
-        // Iris extension flags: bit 0 = compile HLSL as SM5.0 (much faster
-        // FXC path for generated shader-pack HLSL).
+        // Iris extension flags: bit 0 = Iris HLSL (DXC SM6.0 path).
         w.i32(1);
+        byte[] gs = geometryHlsl == null ? new byte[0]
+            : geometryHlsl.getBytes(StandardCharsets.UTF_8);
+        w.i32(gs.length);
+        w.bytes(gs);
 
         long handle = Dx12Native.dx12CreateGraphicsPipeline(w.direct());
         if (handle == 0L) {
+            String detail = Dx12Native.dx12GetLastGraphicsPipelineError();
             throw new IllegalStateException("dx12CreateGraphicsPipeline failed for Iris shader "
-                + name);
+                + name + (detail != null && !detail.isEmpty() ? ": " + detail : ""));
         }
         return handle;
     }

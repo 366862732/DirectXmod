@@ -553,6 +553,7 @@ struct Dx12Pipeline {
     ComPtr<ID3D12PipelineState> withDepth;     // 总是创建；DSV=D32_FLOAT（镜像官方 depthAttachmentFormat=126）
     ComPtr<ID3D12PipelineState> withoutDepth;  // 仅 depthState==null 时创建；DSV=UNKNOWN
     int topology = 4;  // MC PrimitiveTopology ordinal（setPipeline 时 IASetPrimitiveTopology 用）
+    bool suppressDraw = false;  // GS input primitive incompatible with draw topology
     // P6：per-slot 修正 stride（由 inputElements 实际格式推算，覆盖 Java 侧 getVertexSize() 的错误值）
     std::unordered_map<int, UINT> vertexStrides;
 };
@@ -590,6 +591,7 @@ struct PipelineDesc {
 
     std::vector<uint8_t> vsBytes;  // HLSL 源码（vs_5_1 编译）
     std::vector<uint8_t> psBytes;  // HLSL 源码（ps_5_1 编译）
+    std::vector<uint8_t> gsBytes;  // HLSL 源码（gs 阶段，Iris 可选扩展）
     int colorCount = 0;
     std::vector<ColorTarget> colorTargets;
     bool hasDepth = false;
@@ -745,6 +747,7 @@ bool generateMipmaps(CommandContext* ctx, Dx12Object* texture, bool linear,
 struct Dx12ComputePipelineEx {
     ComPtr<ID3D12RootSignature> rootSig;
     ComPtr<ID3D12PipelineState> pso;
+    UINT numWorkgroupsParam = static_cast<UINT>(-1);
 };
 Dx12ComputePipelineEx* createIrisComputePipeline(const PipelineDesc& desc, std::string& err);
 void destroyIrisComputePipeline(Dx12ComputePipelineEx* pipeline);

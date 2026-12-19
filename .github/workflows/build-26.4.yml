@@ -82,6 +82,18 @@ jobs:
           name: dx12-native-26.4
           path: fabric/src/main/resources
 
+      # DXC SM6 runtime for Iris shader-pack HLSL compilation.
+      - name: Download DXC runtime
+        shell: powershell
+        run: |
+          $ver = '1.9.2609.5'
+          $nupkg = Join-Path $env:RUNNER_TEMP 'dxc.zip'
+          $dxcDir = Join-Path $env:RUNNER_TEMP 'dxc'
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DXC/$ver" -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath $dxcDir -Force
+          Copy-Item (Join-Path $dxcDir 'bin\x64\dxcompiler.dll') fabric/src/main/resources/
+          Copy-Item (Join-Path $dxcDir 'bin\x64\dxil.dll') fabric/src/main/resources/
+
       # 迁移期间编译允许失败，但结果要可见：失败时日志里有 javac 的完整错误。
       - name: Compile
         id: compile

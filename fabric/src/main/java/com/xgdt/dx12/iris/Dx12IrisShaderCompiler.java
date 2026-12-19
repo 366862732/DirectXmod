@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import net.irisshaders.iris.pipeline.transform.PatchShaderType;
@@ -62,7 +63,8 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         }
     }
 
-    record CompiledGraphics(String vertexHlsl, String fragmentHlsl, Plan plan) {
+    record CompiledGraphics(String vertexHlsl, String geometryHlsl, String fragmentHlsl,
+                            Plan plan) {
     }
 
     record CompiledCompute(String computeHlsl, Plan plan, int localX, int localY, int localZ) {
@@ -157,34 +159,105 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         Plan plan = buildPlan(patched);
         Map<PatchShaderType, String> sources = patched.sources();
         String vsSource = sources.get(PatchShaderType.VERTEX);
+        String gsSource = sources.get(PatchShaderType.GEOMETRY);
         String fsSource = sources.get(PatchShaderType.FRAGMENT);
         if (vsSource == null) {
             throw new ShaderCompileException("Iris shader " + name + " has no vertex stage");
         }
-        String vs = compileStage(name, "vertex", vsSource, Shaderc.shaderc_vertex_shader,
-            plan, true);
-        boolean mainTarget = isMainTargetProgram(name);
-        if (!mainTarget) {
-            // Shader packs are authored against OpenGL's bottom-left framebuffer
-            // convention. Render every shader-pack pass into D3D12 render targets
-            // bottom-up (memory row 0 = GL bottom) by negating clip-space Y. That
-            // keeps gl_FragCoord, gl_Position, projection matrices, texelFetch and
-            // texture sampling consistent with OpenGL/Iris without per-shader
-            // coordinate fixes. Only the final pass writes upright to Minecraft's
-            // main target and is left unflipped.
-            vs = flipClipSpaceY(vs);
+        ByteBuffer vsSpirv = compileSpirv(name + "_vertex",
+            rewriteIntegerSamplerReads(vsSource), Shaderc.shaderc_vertex_shader);
+        ByteBuffer gsSpirv = null;
+        ByteBuffer fsSpirv = null;
+        try {
+            if (gsSource != null) {
+                gsSpirv = compileSpirv(name + "_geometry",
+                    rewriteIntegerSamplerReads(gsSource), Shaderc.shaderc_geometry_shader);
+            }
+            if (fsSource != null) {
+                fsSpirv = compileSpirv(name + "_fragment",
+                    rewriteIntegerSamplerReads(fsSource), Shaderc.shaderc_fragment_shader);
+            }
+            // HLSL semantics cannot represent GLSL component packing. Allocate
+            // TEXCOORD slots for all stages in one pass from the original
+            // (location, component) keys so linked interfaces keep matching even
+            // when the pack renames varyings between stages.
+            List<VaryingTarget> varyingTargets = new ArrayList<>();
+            varyingTargets.add(new VaryingTarget(vsSpirv, 3)); // vertex Output
+            if (gsSpirv != null) {
+                varyingTargets.add(new VaryingTarget(gsSpirv, 1)); // geometry Input
+                varyingTargets.add(new VaryingTarget(gsSpirv, 3)); // geometry Output
+            }
+            if (fsSpirv != null) {
+                varyingTargets.add(new VaryingTarget(fsSpirv, 1)); // fragment Input
+            }
+            remapVaryingLocations(varyingTargets);
+
+            String vs = finishStage(name, "vertex", vsSpirv, plan, true);
+            String gs = null;
+            if (gsSpirv != null) {
+                gs = finishStage(name, "geometry", gsSpirv, plan, false);
+            }
+            String fs;
+            if (fsSpirv != null) {
+                fs = finishStage(name, "fragment", fsSpirv, plan, false);
+            } else {
+                fs = "float4 main() : SV_Target0 { return float4(0.0, 0.0, 0.0, 1.0); }\n";
+            }
+            // D3D12 links stages by matching semantic signatures in declaration
+            // order. SPIRV-Cross prunes unused outputs/inputs independently per
+            // stage, which shifts hardware registers and fails PSO creation
+            // (especially GS->PS where the geometry stage outputs extra
+            // attributes). Normalize each producer/consumer pair to the same
+            // shared semantic list and order.
+            if (gs != null) {
+                String[] vsGs = normalizeStageInterface(vs, gs, name + " vs->gs");
+                vs = vsGs[0];
+                gs = vsGs[1];
+                String[] gsFs = normalizeStageInterface(gs, fs, name + " gs->fs");
+                gs = gsFs[0];
+                fs = gsFs[1];
+            } else {
+                String[] vsFs = normalizeStageInterface(vs, fs, name + " vs->fs");
+                vs = vsFs[0];
+                fs = vsFs[1];
+            }
+            boolean mainTarget = isMainTargetProgram(name);
+            boolean hasGeometry = gsSpirv != null;
+            if (!mainTarget && !hasGeometry) {
+                // Shader packs are authored against OpenGL's bottom-left framebuffer
+                // convention. Render every shader-pack pass into D3D12 render targets
+                // bottom-up (memory row 0 = GL bottom) by negating clip-space Y. That
+                // keeps gl_FragCoord, gl_Position, projection matrices, texelFetch and
+                // texture sampling consistent with OpenGL/Iris without per-shader
+                // coordinate fixes. Only the final pass writes upright to Minecraft's
+                // main target and is left unflipped. When a geometry stage exists it
+                // must see unmodified GL clip positions, so the flip moves to the
+                // geometry stage's EmitVertex output instead.
+                vs = flipClipSpaceY(vs);
+            }
+            if (hasGeometry && !mainTarget) {
+                gs = flipClipSpaceY(gs);
+            }
+            if (mainTarget) {
+                fs = rewriteMainTargetFragCoordY(fs);
+            }
+            if (System.getenv("DX12_DUMP_IRIS_HLSL") != null) {
+                dumpHlsl(name, "vertex", vs);
+                if (gs != null) {
+                    dumpHlsl(name, "geometry", gs);
+                }
+                dumpHlsl(name, "fragment", fs);
+            }
+            return new CompiledGraphics(vs, gs, fs, plan);
+        } finally {
+            MemoryUtil.memFree(vsSpirv);
+            if (gsSpirv != null) {
+                MemoryUtil.memFree(gsSpirv);
+            }
+            if (fsSpirv != null) {
+                MemoryUtil.memFree(fsSpirv);
+            }
         }
-        String fs;
-        if (fsSource != null) {
-            fs = compileStage(name, "fragment", fsSource, Shaderc.shaderc_fragment_shader,
-                plan, false);
-        } else {
-            fs = "float4 main() : SV_Target0 { return float4(0.0, 0.0, 0.0, 1.0); }\n";
-        }
-        if (mainTarget) {
-            fs = rewriteMainTargetFragCoordY(fs);
-        }
-        return new CompiledGraphics(vs, fs, plan);
     }
 
     CompiledCompute compileCompute(String name, PatchedShader patched) throws ShaderCompileException {
@@ -194,88 +267,85 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
             throw new ShaderCompileException("Iris compute shader " + name + " has no compute stage");
         }
         int[] local = new int[] { 1, 1, 1 };
-        String hlsl = compileStage(name, "compute", source, Shaderc.shaderc_compute_shader,
-            plan, false, local);
-        return new CompiledCompute(hlsl, plan, local[0], local[1], local[2]);
-    }
-
-    private String compileStage(String name, String stageLabel, String source, int shaderKind,
-                                Plan plan, boolean vertex) throws ShaderCompileException {
-        return compileStage(name, stageLabel, source, shaderKind, plan, vertex, null);
-    }
-
-    private String compileStage(String name, String stageLabel, String source, int shaderKind,
-                                Plan plan, boolean vertex, int[] localSizeOut)
-        throws ShaderCompileException {
-        source = rewriteIntegerSamplerReads(source);
-        ByteBuffer spirv = compileSpirv(name + "_" + stageLabel, source, shaderKind);
+        ByteBuffer spirv = compileSpirv(name + "_compute",
+            rewriteIntegerSamplerReads(source), Shaderc.shaderc_compute_shader);
         try {
-            if (vertex) {
-                unpackVaryingLocations(spirv, true);
-            } else if ("fragment".equals(stageLabel)) {
-                unpackVaryingLocations(spirv, false);
-            }
-            if (localSizeOut != null) {
-                parseLocalSize(spirv, localSizeOut);
-            }
-            IntBuffer words = spirv.asIntBuffer();
-            List<ResourceRef> resources = reflectResources(spirv);
-            for (ResourceRef ref : resources) {
-                switch (ref.type()) {
-                    case SPVC_RESOURCE_UNIFORM_BUFFER -> {
-                        Slot slot = plan.slot(ref.name());
-                        if (slot == null || slot.kind() != SlotKind.UNIFORM_BUFFER) {
-                            throw new ShaderCompileException("Iris shader " + name
-                                + " stage " + stageLabel + ": unknown uniform buffer '"
-                                + ref.name() + "'");
-                        }
-                        words.put(ref.bindingOffset(), slot.reg());
-                    }
-                    case SPVC_RESOURCE_SAMPLED_IMAGE -> {
-                        Slot slot = plan.slot(ref.name());
-                        if (slot == null || slot.kind() != SlotKind.SAMPLER) {
-                            throw new ShaderCompileException("Iris shader " + name
-                                + " stage " + stageLabel + ": unknown sampler '"
-                                + ref.name() + "'");
-                        }
-                        words.put(ref.bindingOffset(), slot.reg());
-                    }
-                    case SPVC_RESOURCE_STORAGE_IMAGE -> {
-                        Slot slot = plan.slot(ref.name());
-                        if (slot == null || slot.kind() != SlotKind.IMAGE) {
-                            throw new ShaderCompileException("Iris shader " + name
-                                + " stage " + stageLabel + ": unknown image '"
-                                + ref.name() + "'");
-                        }
-                        words.put(ref.bindingOffset(), slot.reg());
-                    }
-                    case SPVC_RESOURCE_STORAGE_BUFFER -> {
-                        Slot slot = plan.slot(ref.name());
-                        if (slot == null || slot.kind() != SlotKind.STORAGE_BUFFER) {
-                            throw new ShaderCompileException("Iris shader " + name
-                                + " stage " + stageLabel + ": unknown storage buffer '"
-                                + ref.name() + "'");
-                        }
-                        words.put(ref.bindingOffset(), slot.reg());
-                    }
-                    default -> {
-                        // push constants / stage IO have no binding remap
-                    }
-                }
-            }
-            String hlsl = generateHlsl(spirv, name, stageLabel, vertex, resources);
-            if (System.getenv("DX12_DUMP_IRIS_HLSL") != null) {
-                try {
-                    Path dir = Path.of(System.getProperty("user.dir"), "logs", "iris-hlsl");
-                    Files.createDirectories(dir);
-                    Files.writeString(dir.resolve(name + "_" + stageLabel + ".hlsl"), hlsl);
-                } catch (Exception ignored) {
-                    // Debug-only dump; never fail shader compilation because of it.
-                }
-            }
-            return hlsl;
+            parseLocalSize(spirv, local);
+            String hlsl = finishStage(name, "compute", spirv, plan, false);
+            return new CompiledCompute(hlsl, plan, local[0], local[1], local[2]);
         } finally {
             MemoryUtil.memFree(spirv);
+        }
+    }
+
+    private record VaryingTarget(ByteBuffer spirv, int storage) {
+    }
+
+    private String finishStage(String name, String stageLabel, ByteBuffer spirv, Plan plan,
+                               boolean vertex) throws ShaderCompileException {
+        IntBuffer words = spirv.asIntBuffer();
+        List<ResourceRef> resources = reflectResources(spirv);
+        for (ResourceRef ref : resources) {
+            switch (ref.type()) {
+                case SPVC_RESOURCE_UNIFORM_BUFFER -> {
+                    Slot slot = plan.slot(ref.name());
+                    if (slot == null || slot.kind() != SlotKind.UNIFORM_BUFFER) {
+                        throw new ShaderCompileException("Iris shader " + name
+                            + " stage " + stageLabel + ": unknown uniform buffer '"
+                            + ref.name() + "'");
+                    }
+                    words.put(ref.bindingOffset(), slot.reg());
+                }
+                case SPVC_RESOURCE_SAMPLED_IMAGE -> {
+                    Slot slot = plan.slot(ref.name());
+                    if (slot == null || slot.kind() != SlotKind.SAMPLER) {
+                        throw new ShaderCompileException("Iris shader " + name
+                            + " stage " + stageLabel + ": unknown sampler '"
+                            + ref.name() + "'");
+                    }
+                    words.put(ref.bindingOffset(), slot.reg());
+                }
+                case SPVC_RESOURCE_STORAGE_IMAGE -> {
+                    Slot slot = plan.slot(ref.name());
+                    if (slot == null || slot.kind() != SlotKind.IMAGE) {
+                        throw new ShaderCompileException("Iris shader " + name
+                            + " stage " + stageLabel + ": unknown image '"
+                            + ref.name() + "'");
+                    }
+                    words.put(ref.bindingOffset(), slot.reg());
+                }
+                case SPVC_RESOURCE_STORAGE_BUFFER -> {
+                    Slot slot = plan.slot(ref.name());
+                    if (slot == null || slot.kind() != SlotKind.STORAGE_BUFFER) {
+                        throw new ShaderCompileException("Iris shader " + name
+                            + " stage " + stageLabel + ": unknown storage buffer '"
+                            + ref.name() + "'");
+                    }
+                    words.put(ref.bindingOffset(), slot.reg());
+                }
+                default -> {
+                    // push constants / stage IO have no binding remap
+                }
+            }
+        }
+        sanitizeReservedIdentifiers(spirv);
+        String hlsl = generateHlsl(spirv, name, stageLabel, vertex, resources);
+        if (!"vertex".equals(stageLabel) && !"fragment".equals(stageLabel)) {
+            dumpHlsl(name, stageLabel, hlsl);
+        }
+        return hlsl;
+    }
+
+    private static void dumpHlsl(String name, String stageLabel, String hlsl) {
+        if (System.getenv("DX12_DUMP_IRIS_HLSL") == null) {
+            return;
+        }
+        try {
+            Path dir = Path.of(System.getProperty("user.dir"), "logs", "iris-hlsl");
+            Files.createDirectories(dir);
+            Files.writeString(dir.resolve(name + "_" + stageLabel + ".hlsl"), hlsl);
+        } catch (Exception ignored) {
+            // Debug-only dump; never fail shader compilation because of it.
         }
     }
 
@@ -287,19 +357,59 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
      * unique location, consistently across stages by sorted variable name, and
      * nop out Component decorations before generating HLSL.
      */
-    private static void unpackVaryingLocations(ByteBuffer spirv, boolean vertexOutputs) {
+    private record VaryingVar(long key, int span, List<Integer> locationWords,
+                              List<Integer> componentHeads) {
+    }
+
+    private static void remapVaryingLocations(List<VaryingTarget> targets) {
+        List<List<VaryingVar>> perTarget = new ArrayList<>();
+        TreeMap<Long, Integer> keySpans = new TreeMap<>();
+        for (VaryingTarget target : targets) {
+            List<VaryingVar> vars = collectVaryingVars(target.spirv(), target.storage());
+            perTarget.add(vars);
+            for (VaryingVar v : vars) {
+                keySpans.merge(v.key(), Math.max(1, v.span()), Math::max);
+            }
+        }
+        if (keySpans.isEmpty()) {
+            return;
+        }
+        Map<Long, Integer> slots = new HashMap<>();
+        int nextSlot = 0;
+        for (Map.Entry<Long, Integer> e : keySpans.entrySet()) {
+            slots.put(e.getKey(), nextSlot);
+            nextSlot += e.getValue();
+        }
+        for (int t = 0; t < targets.size(); t++) {
+            IntBuffer w = targets.get(t).spirv().asIntBuffer();
+            for (VaryingVar v : perTarget.get(t)) {
+                int slot = slots.get(v.key());
+                for (int word : v.locationWords()) {
+                    w.put(word, slot);
+                }
+                for (int headIndex : v.componentHeads()) {
+                    int count = w.get(headIndex) >>> 16;
+                    for (int k = 0; k < count; k++) {
+                        w.put(headIndex + k, 0x00010000); // OpNop
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<VaryingVar> collectVaryingVars(ByteBuffer spirv, int targetStorage) {
         IntBuffer w = spirv.asIntBuffer();
         int limit = w.limit();
-        int targetStorage = vertexOutputs ? 3 : 1; // SPIR-V Output=3, Input=1
-        Map<Integer, String> names = new HashMap<>();
         Map<Integer, Integer> storage = new HashMap<>();
         Map<Integer, Integer> variableType = new HashMap<>();
         Map<Integer, List<Integer>> locationLiterals = new HashMap<>();
         Map<Integer, List<Integer>> componentInstructions = new HashMap<>();
+        Map<Integer, Integer> componentValue = new HashMap<>();
         Set<Integer> builtins = new HashSet<>();
         Map<Integer, Integer> pointerPointee = new HashMap<>();
         Map<Integer, Integer> matrixColumns = new HashMap<>();
         Map<Integer, Integer> matrixColumnType = new HashMap<>();
+        Map<Integer, Integer> vectorSizes = new HashMap<>();
         Map<Integer, int[]> arrayInfo = new HashMap<>(); // [elemType, lengthId]
         Map<Integer, int[]> structMembers = new HashMap<>();
         Map<Integer, Integer> constants = new HashMap<>();
@@ -311,9 +421,7 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
             if (count <= 0 || i + count > limit) {
                 break;
             }
-            if (op == 5 && count >= 3) { // OpName
-                names.put(w.get(i + 1), decodeSpirvString(w, i + 2, i + count));
-            } else if (op == 59 && count >= 4) { // OpVariable
+            if (op == 59 && count >= 4) { // OpVariable
                 storage.put(w.get(i + 2), w.get(i + 3));
                 variableType.put(w.get(i + 2), w.get(i + 1));
             } else if (op == 71 && count >= 4) { // OpDecorate
@@ -323,11 +431,14 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                     locationLiterals.computeIfAbsent(id, k -> new ArrayList<>()).add(i + 3);
                 } else if (decoration == 31) { // Component
                     componentInstructions.computeIfAbsent(id, k -> new ArrayList<>()).add(i);
+                    componentValue.putIfAbsent(id, w.get(i + 3));
                 } else if (decoration == 11) { // BuiltIn
                     builtins.add(id);
                 }
             } else if (op == 32 && count >= 4) { // OpTypePointer
                 pointerPointee.put(w.get(i + 1), w.get(i + 3));
+            } else if (op == 23 && count >= 4) { // OpTypeVector
+                vectorSizes.put(w.get(i + 1), w.get(i + 3));
             } else if (op == 24 && count >= 4) { // OpTypeMatrix
                 matrixColumnType.put(w.get(i + 1), w.get(i + 2));
                 matrixColumns.put(w.get(i + 1), w.get(i + 3));
@@ -344,57 +455,39 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
             }
             i += count;
         }
-        List<Integer> ids = new ArrayList<>();
-        for (int id : locationLiterals.keySet()) {
+        List<VaryingVar> out = new ArrayList<>();
+        Map<Integer, Integer> spanCache = new HashMap<>();
+        for (Map.Entry<Integer, List<Integer>> e : locationLiterals.entrySet()) {
+            int id = e.getKey();
             if (builtins.contains(id)) {
                 continue;
             }
             Integer sc = storage.get(id);
-            if (sc != null && sc == targetStorage) {
-                ids.add(id);
+            if (sc == null || sc != targetStorage) {
+                continue;
             }
-        }
-        if (ids.isEmpty()) {
-            return;
-        }
-        Map<Integer, Integer> spanCache = new HashMap<>();
-        Map<Integer, Integer> locSpan = new HashMap<>();
-        for (int id : ids) {
+            List<Integer> locWords = e.getValue();
+            if (locWords.isEmpty()) {
+                continue;
+            }
+            int location = w.get(locWords.get(0));
+            int component = componentValue.getOrDefault(id, 0);
             Integer typeId = variableType.get(id);
-            locSpan.put(id, typeId == null ? 1
+            int span = typeId == null ? 1
                 : locationSpan(typeId, pointerPointee, matrixColumns, matrixColumnType,
-                    arrayInfo, structMembers, constants, spanCache));
+                    vectorSizes, arrayInfo, structMembers, constants, spanCache);
+            long key = ((long) location << 32) | (component & 0xFFFFFFFFL);
+            out.add(new VaryingVar(key, Math.max(1, span), locWords,
+                componentInstructions.getOrDefault(id, List.of())));
         }
-        ids.sort((a, b) -> {
-            int cmp = names.getOrDefault(a, "").compareTo(names.getOrDefault(b, ""));
-            return cmp != 0 ? cmp : Integer.compare(a, b);
-        });
-        // Matrices (and arrays/structs) consume multiple consecutive locations;
-        // give each variable a disjoint slot range so SPIRV-Cross cannot emit
-        // duplicate TEXCOORD semantics.
-        int slot = 0;
-        for (int id : ids) {
-            int span = Math.max(1, locSpan.getOrDefault(id, 1));
-            for (int offset : locationLiterals.get(id)) {
-                w.put(offset, slot);
-            }
-            List<Integer> components = componentInstructions.get(id);
-            if (components != null) {
-                for (int headIndex : components) {
-                    int count = w.get(headIndex) >>> 16;
-                    for (int k = 0; k < count; k++) {
-                        w.put(headIndex + k, 0x00010000); // OpNop
-                    }
-                }
-            }
-            slot += span;
-        }
+        return out;
     }
 
     private static int locationSpan(int typeId, Map<Integer, Integer> pointerPointee,
         Map<Integer, Integer> matrixColumns, Map<Integer, Integer> matrixColumnType,
-        Map<Integer, int[]> arrayInfo, Map<Integer, int[]> structMembers,
-        Map<Integer, Integer> constants, Map<Integer, Integer> cache) {
+        Map<Integer, Integer> vectorSizes, Map<Integer, int[]> arrayInfo,
+        Map<Integer, int[]> structMembers, Map<Integer, Integer> constants,
+        Map<Integer, Integer> cache) {
         Integer cached = cache.get(typeId);
         if (cached != null) {
             return cached;
@@ -406,21 +499,24 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         int[] members = structMembers.get(typeId);
         if (pointee != null) {
             span = locationSpan(pointee, pointerPointee, matrixColumns, matrixColumnType,
-                arrayInfo, structMembers, constants, cache);
+                vectorSizes, arrayInfo, structMembers, constants, cache);
         } else if (cols != null) {
-            int colSpan = locationSpan(matrixColumnType.get(typeId), pointerPointee,
-                matrixColumns, matrixColumnType, arrayInfo, structMembers, constants, cache);
-            span = Math.max(1, cols) * Math.max(1, colSpan);
+            // SPIRV-Cross emits SPIR-V matrix(columns x vecsize) as HLSL
+            // float<columns>x<vecsize>. DXC packs matrix stage signatures into
+            // one semantic per row, i.e. vecsize consecutive semantic indices.
+            Integer colType = matrixColumnType.get(typeId);
+            Integer vecSize = colType == null ? null : vectorSizes.get(colType);
+            span = Math.max(1, vecSize != null ? vecSize : cols);
         } else if (array != null) {
             int length = Math.max(1, constants.getOrDefault(array[1], 1));
             int elemSpan = locationSpan(array[0], pointerPointee, matrixColumns,
-                matrixColumnType, arrayInfo, structMembers, constants, cache);
+                matrixColumnType, vectorSizes, arrayInfo, structMembers, constants, cache);
             span = length * Math.max(1, elemSpan);
         } else if (members != null) {
             int total = 0;
             for (int member : members) {
                 total += Math.max(1, locationSpan(member, pointerPointee, matrixColumns,
-                    matrixColumnType, arrayInfo, structMembers, constants, cache));
+                    matrixColumnType, vectorSizes, arrayInfo, structMembers, constants, cache));
             }
             span = Math.max(1, total);
         }
@@ -446,6 +542,7 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
 
     private ByteBuffer compileSpirv(String filename, String source, int shaderKind)
         throws ShaderCompileException {
+        source = rewriteUnsupportedBuiltins(source, shaderKind);
         ByteBuffer sourceBuffer = MemoryUtil.memUTF8(source, false);
         ByteBuffer filenameBuffer = MemoryUtil.memUTF8(filename);
         ByteBuffer entryBuffer = MemoryUtil.memUTF8("main");
@@ -563,6 +660,131 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         return out;
     }
 
+    /**
+     * GLSL permits identifiers that are reserved words in HLSL/C++. SPIRV-Cross
+     * copies those names into the generated HLSL verbatim, which FXC/DXC then
+     * reject (e.g. {@code bool new = ...}). Rename them in the debug names of
+     * the SPIR-V module before emitting HLSL; names are replaced in place with
+     * equal-length collision-free identifiers so all SPIR-V word offsets stay
+     * valid. Resource descriptors were already bound by register, so renaming
+     * does not affect the Java-side binding plan.
+     */
+    private static void sanitizeReservedIdentifiers(ByteBuffer spirv) {
+        IntBuffer w = spirv.asIntBuffer();
+        int limit = w.limit();
+        Set<String> used = new HashSet<>();
+        int i = 5;
+        while (i + 1 < limit) {
+            int head = w.get(i);
+            int count = head >>> 16;
+            int op = head & 0xFFFF;
+            if (count <= 0 || i + count > limit) {
+                break;
+            }
+            if (op == 5 && count >= 3) { // OpName
+                used.add(decodeSpirvString(w, i + 2, i + count));
+            } else if (op == 6 && count >= 3) { // OpMemberName
+                used.add(decodeSpirvString(w, i + 3, i + count));
+            }
+            i += count;
+        }
+        int serial = 0;
+        i = 5;
+        while (i + 1 < limit) {
+            int head = w.get(i);
+            int count = head >>> 16;
+            int op = head & 0xFFFF;
+            if (count <= 0 || i + count > limit) {
+                break;
+            }
+            if (op == 5 && count >= 3) { // OpName
+                String old = decodeSpirvString(w, i + 2, i + count);
+                if (isHlslReserved(old)) {
+                    String repl = nextSafeIdentifier(old.length(), used, serial++);
+                    writeAsciiInPlace(w, i + 2, repl);
+                }
+            } else if (op == 6 && count >= 3) { // OpMemberName
+                String old = decodeSpirvString(w, i + 3, i + count);
+                if (isHlslReserved(old)) {
+                    String repl = nextSafeIdentifier(old.length(), used, serial++);
+                    writeAsciiInPlace(w, i + 3, repl);
+                }
+            }
+            i += count;
+        }
+    }
+
+    private static boolean isHlslReserved(String name) {
+        return HLSL_RESERVED.contains(name);
+    }
+
+    private static String nextSafeIdentifier(int len, Set<String> used, int serial) {
+        if (len < 2) {
+            len = 2;
+        }
+        for (int attempt = serial; ; attempt++) {
+            String digits = Integer.toString(attempt, 36);
+            if (digits.length() > len - 1) {
+                throw new IllegalStateException("exhausted HLSL identifier rename space");
+            }
+            StringBuilder sb = new StringBuilder(len);
+            sb.append('_');
+            for (int k = digits.length(); k < len - 1; k++) {
+                sb.append('0');
+            }
+            sb.append(digits);
+            String candidate = sb.toString();
+            if (!used.contains(candidate) && !isHlslReserved(candidate)) {
+                used.add(candidate);
+                return candidate;
+            }
+        }
+    }
+
+    private static void writeAsciiInPlace(IntBuffer w, int stringWordStart, String value) {
+        for (int k = 0; k < value.length(); k++) {
+            int wordIndex = stringWordStart + (k >>> 2);
+            int shift = (k & 3) * 8;
+            int word = w.get(wordIndex);
+            word = (word & ~(0xFF << shift)) | ((value.charAt(k) & 0xFF) << shift);
+            w.put(wordIndex, word);
+        }
+    }
+
+    private static final Set<String> HLSL_RESERVED = Set.of(
+        "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch", "char",
+        "char16_t", "char32_t", "class", "const", "const_cast", "continue", "decltype",
+        "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
+        "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline",
+        "int", "long", "mutable", "namespace", "new", "noexcept", "nullptr", "operator",
+        "private", "protected", "public", "register", "reinterpret_cast", "return", "short",
+        "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch",
+        "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid",
+        "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t",
+        "while",
+        // HLSL-specific keywords and legacy effect/object types.
+        "AppendStructuredBuffer", "BlendState", "Buffer", "ByteAddressBuffer", "CompileShader",
+        "ComputeShader", "ConsumeStructuredBuffer", "DepthStencilState", "DepthStencilView",
+        "DomainShader", "GeometryShader", "HullShader", "InputPatch", "LineStream",
+        "OutputPatch", "PixelShader", "PointStream", "RasterizerState", "RenderTargetView",
+        "RWBuffer", "RWByteAddressBuffer", "RWStructuredBuffer", "RWTexture1D",
+        "RWTexture1DArray", "RWTexture2D", "RWTexture2DArray", "RWTexture3D",
+        "SamplerComparisonState", "SamplerState", "ShaderModel", "StructuredBuffer", "Texture1D",
+        "Texture1DArray", "Texture2D", "Texture2DArray", "Texture2DMS", "Texture2DMSArray",
+        "Texture3D", "TextureCube", "TextureCubeArray", "TriangleStream", "VertexShader",
+        "centroid", "column_major", "compile", "compile_fragment", "discard", "dword",
+        "groupshared", "half", "in", "inout", "interface", "line", "lineadj", "linear",
+        "matrix", "min10float", "min12int", "min16float", "min16int", "min16uint",
+        "nointerpolation", "noperspective", "out", "packoffset", "pass", "pixelfragment",
+        "point", "precise", "row_major", "sample", "sampler", "sampler1D", "sampler2D",
+        "sampler3D", "samplerCUBE", "sampler_state", "shared", "snorm", "stateblock",
+        "stateblock_state", "string", "tbuffer", "technique", "technique10", "technique11",
+        "texture", "triangle",
+        "triangleadj", "unorm", "vector", "vertexfragment",
+        "saturate", "lerp", "frac", "mul", "rsqrt", "ddx", "ddy", "fwidth", "tex2D", "tex2Dlod",
+        "tex2Dproj"
+    );
+
     private String generateHlsl(ByteBuffer spirv, String name, String stageLabel,
                                 boolean vertex, List<ResourceRef> resources)
         throws ShaderCompileException {
@@ -581,7 +803,7 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                     "Iris spvc options failed");
                 long options = ptr.get(0);
                 checkSpvc(Spvc.spvc_compiler_options_set_uint(options,
-                    Spvc.SPVC_COMPILER_OPTION_HLSL_SHADER_MODEL, 51),
+                    Spvc.SPVC_COMPILER_OPTION_HLSL_SHADER_MODEL, 60),
                     "Iris spvc set shader model failed");
                 checkSpvc(Spvc.spvc_compiler_options_set_uint(options,
                     Spvc.SPVC_COMPILER_OPTION_HLSL_POINT_SIZE_COMPAT, 1),
@@ -591,6 +813,13 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                     "Iris spvc point coord compat failed");
                 checkSpvc(Spvc.spvc_compiler_install_compiler_options(compiler, options),
                     "Iris spvc install options failed");
+                if ("compute".equals(stageLabel)) {
+                    int nwId = Spvc.spvc_compiler_hlsl_remap_num_workgroups_builtin(compiler);
+                    if (nwId != 0) {
+                        // Dedicated root-constant CBV slot consumed per dispatch.
+                        Spvc.spvc_compiler_set_decoration(compiler, nwId, 33, 15);
+                    }
+                }
                 if (vertex) {
                     Set<Integer> locations = new HashSet<>();
                     for (ResourceRef ref : resources) {
@@ -620,6 +849,28 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                 Spvc.spvc_context_destroy(context);
             }
         }
+    }
+
+    /**
+     * SPIRV-Cross' HLSL backend implements gl_SubgroupSize and
+     * gl_SubgroupInvocationID directly, but rejects several subgroup builtins
+     * that the Vulkan GLSL front-end accepts (e.g. gl_NumSubgroups). Rewrite
+     * those to equivalent expressions over supported builtins before SPIR-V.
+     */
+    private static String rewriteUnsupportedBuiltins(String source, int shaderKind) {
+        if (source == null || shaderKind != Shaderc.shaderc_compute_shader) {
+            return source;
+        }
+        if (source.contains("gl_SubgroupID")) {
+            source = source.replaceAll("\\bgl_SubgroupID\\b",
+                "(gl_LocalInvocationIndex / gl_SubgroupSize)");
+        }
+        if (source.contains("gl_NumSubgroups")) {
+            source = source.replaceAll("\\bgl_NumSubgroups\\b",
+                "(((gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z)"
+                    + " + gl_SubgroupSize - 1u) / gl_SubgroupSize)");
+        }
+        return source;
     }
 
     private static final Set<String> INTEGER_SAMPLE_FUNCTIONS = Set.of(
@@ -897,12 +1148,314 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         return sb.toString();
     }
 
+    private record InterfaceField(String line, String name, String semanticName,
+                                  int semanticIndex) {
+        String key() {
+            return semanticName + "#" + semanticIndex;
+        }
+    }
+
+    private static String[] normalizeStageInterface(String producerHlsl, String consumerHlsl,
+                                                     String context) {
+        // First collect producer interface so consumer can be matched to it.
+        List<InterfaceField> producerFields = parseStageStruct(producerHlsl,
+            "SPIRV_Cross_Output");
+        List<InterfaceField> consumerFields = parseStageStruct(consumerHlsl,
+            "SPIRV_Cross_Input");
+        if (producerFields == null || consumerFields == null) {
+            if (System.getenv("DX12_DUMP_IRIS_HLSL") != null) {
+                System.err.println("[dx12-iris] normalize " + context + ": parse failed p="
+                    + producerFields + " c=" + consumerFields);
+            }
+            return new String[] { producerHlsl, consumerHlsl };
+        }
+        Map<String, InterfaceField> producerByKey = new LinkedHashMap<>();
+        for (InterfaceField f : producerFields) {
+            producerByKey.put(f.key(), f);
+        }
+        Map<String, InterfaceField> consumerByKey = new LinkedHashMap<>();
+        for (InterfaceField f : consumerFields) {
+            consumerByKey.put(f.key(), f);
+        }
+        for (String key : consumerByKey.keySet()) {
+            if (!producerByKey.containsKey(key)
+                && !consumerByKey.get(key).semanticName().startsWith("SV_")) {
+                // Invalid or unparsed interface; leave untouched so the native
+                // compiler reports the concrete linkage error.
+                if (System.getenv("DX12_DUMP_IRIS_HLSL") != null) {
+                    System.err.println("[dx12-iris] normalize " + context
+                        + ": consumer key missing in producer: " + key
+                        + " producer=" + producerByKey.keySet());
+                }
+                return new String[] { producerHlsl, consumerHlsl };
+            }
+        }
+        List<String> sharedKeys = new ArrayList<>();
+        for (String key : producerByKey.keySet()) {
+            if (consumerByKey.containsKey(key)) {
+                sharedKeys.add(key);
+            }
+        }
+        sharedKeys.sort((a, b) -> {
+            InterfaceField fa = producerByKey.get(a);
+            InterfaceField fb = producerByKey.get(b);
+            int c = Long.compare(semanticOrder(fa.semanticName(), fa.semanticIndex()),
+                semanticOrder(fb.semanticName(), fb.semanticIndex()));
+            return c != 0 ? c : a.compareTo(b);
+        });
+        if (sharedKeys.isEmpty()) {
+            return new String[] { producerHlsl, consumerHlsl };
+        }
+        Set<String> sharedSet = new HashSet<>(sharedKeys);
+        List<String> producerKeys = new ArrayList<>(sharedKeys);
+        // SV_Position and other system semantics are part of the producer's
+        // rasterization contract even when the consumer never reads them.
+        for (InterfaceField f : producerFields) {
+            if (!sharedSet.contains(f.key()) && f.semanticName().startsWith("SV_")) {
+                producerKeys.add(f.key());
+            }
+        }
+        producerKeys.sort((a, b) -> {
+            InterfaceField fa = producerByKey.get(a);
+            InterfaceField fb = producerByKey.get(b);
+            int c = Long.compare(semanticOrder(fa.semanticName(), fa.semanticIndex()),
+                semanticOrder(fb.semanticName(), fb.semanticIndex()));
+            return c != 0 ? c : a.compareTo(b);
+        });
+        // Pixel-shader system inputs such as SV_IsFrontFace are generated by
+        // the rasterizer/geometry stage and are not linked to VS outputs.
+        List<String> consumerKeys = new ArrayList<>(sharedKeys);
+        for (InterfaceField f : consumerFields) {
+            if (!sharedSet.contains(f.key()) && f.semanticName().startsWith("SV_")) {
+                consumerKeys.add(f.key());
+            }
+        }
+        consumerKeys.sort((a, b) -> {
+            InterfaceField fa = consumerByKey.get(a);
+            InterfaceField fb = consumerByKey.get(b);
+            int c = Long.compare(semanticOrder(fa.semanticName(), fa.semanticIndex()),
+                semanticOrder(fb.semanticName(), fb.semanticIndex()));
+            return c != 0 ? c : a.compareTo(b);
+        });
+        List<String> producerLines = new ArrayList<>(producerKeys.size());
+        List<String> consumerLines = new ArrayList<>(consumerKeys.size());
+        for (String key : producerKeys) {
+            producerLines.add(producerByKey.get(key).line());
+        }
+        for (String key : consumerKeys) {
+            consumerLines.add(consumerByKey.get(key).line());
+        }
+        StringBuilder removedNamesPattern = new StringBuilder();
+        for (InterfaceField f : producerFields) {
+            if (!sharedSet.contains(f.key()) && !f.semanticName().startsWith("SV_")) {
+                if (removedNamesPattern.length() > 0) {
+                    removedNamesPattern.append('|');
+                }
+                removedNamesPattern.append(Pattern.quote(f.name()));
+            }
+        }
+        String newProducer = replaceStageStruct(producerHlsl, "SPIRV_Cross_Output",
+            producerLines);
+        if (newProducer == null) {
+            return new String[] { producerHlsl, consumerHlsl };
+        }
+        if (removedNamesPattern.length() > 0) {
+            Pattern assignment = Pattern.compile(
+                "(?m)^[ \\t]*stage_output\\.(?:"
+                    + removedNamesPattern + ")[ \\t]*=[^\\r\\n]*;[ \\t]*\\r?\\n?");
+            newProducer = assignment.matcher(newProducer).replaceAll("");
+        }
+        String newConsumer = replaceStageStruct(consumerHlsl, "SPIRV_Cross_Input",
+            consumerLines);
+        if (newConsumer == null) {
+            return new String[] { producerHlsl, consumerHlsl };
+        }
+        return new String[] { newProducer, newConsumer };
+    }
+
+    private static long semanticOrder(String name, int index) {
+        long rank;
+        if ("SV_Position".equals(name)) {
+            // Place SV_Position immediately after the regular varyings; extra
+            // pixel-shader system inputs such as SV_IsFrontFace follow it so
+            // they do not shift SV_Position's hardware register slot.
+            rank = 800000L;
+        } else if (name.startsWith("SV_")) {
+            rank = 900000L;
+        } else if ("POSITION".equals(name)) {
+            rank = 100000L;
+        } else if ("COLOR".equals(name)) {
+            rank = 300000L;
+        } else if (name.startsWith("TEXCOORD")) {
+            rank = 400000L;
+        } else {
+            rank = 500000L;
+        }
+        String digits = name.replaceAll("\\D+$", "");
+        long nameSuffix = digits.isEmpty() ? 0 : Long.parseLong(digits) * 100000L;
+        return rank * 100000L + nameSuffix * 1000L + index;
+    }
+
+    private static List<InterfaceField> parseStageStruct(String hlsl, String structName) {
+        String[] lines = hlsl.split("\n", -1);
+        int open = findStructOpen(lines, structName);
+        if (open < 0) {
+            return null;
+        }
+        int brace = findStructBrace(lines, open);
+        List<InterfaceField> fields = new ArrayList<>();
+        for (int i = brace + 1; i < lines.length; i++) {
+            String raw = lines[i].replace("\r", "");
+            String trimmed = raw.trim();
+            if (trimmed.startsWith("};")) {
+                break;
+            }
+            if (trimmed.isEmpty() || trimmed.startsWith("//")) {
+                continue;
+            }
+            InterfaceField f = parseInterfaceField(trimmed);
+            if (f == null) {
+                return null;
+            }
+            fields.add(f);
+        }
+        return fields;
+    }
+
+    private static InterfaceField parseInterfaceField(String line) {
+        int colon = line.indexOf(':');
+        int semi = line.lastIndexOf(';');
+        if (colon <= 0 || semi <= colon) {
+            return null;
+        }
+        String semantic = line.substring(colon + 1, semi).trim();
+        Matcher sm = Pattern.compile("^([A-Za-z_][A-Za-z0-9_]*?)([0-9]+)?$")
+            .matcher(semantic);
+        if (!sm.matches()) {
+            return null;
+        }
+        String left = line.substring(0, colon).trim();
+        int sp = Math.max(left.lastIndexOf(' '), left.lastIndexOf('\t'));
+        if (sp < 0 || sp + 1 >= left.length()) {
+            return null;
+        }
+        String name = left.substring(sp + 1).trim();
+        if (!name.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            return null;
+        }
+        int index = sm.group(2) == null ? 0 : Integer.parseInt(sm.group(2));
+        return new InterfaceField(line, name, sm.group(1), index);
+    }
+
+    private static int findStructOpen(String[] lines, String structName) {
+        Pattern p = Pattern.compile("^\\s*struct\\s+" + Pattern.quote(structName) + "\\b");
+        for (int i = 0; i < lines.length; i++) {
+            if (p.matcher(lines[i]).find()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int findStructBrace(String[] lines, int open) {
+        for (int i = open; i < Math.min(lines.length, open + 3); i++) {
+            if (lines[i].indexOf('{') >= 0) {
+                return i;
+            }
+        }
+        return open;
+    }
+
+    private static String replaceStageStruct(String hlsl, String structName,
+        List<String> newFields) {
+        String[] lines = hlsl.replace("\r\n", "\n").split("\n", -1);
+        int open = findStructOpen(lines, structName);
+        if (open < 0) {
+            return null;
+        }
+        int brace = findStructBrace(lines, open);
+        int close = -1;
+        for (int i = brace + 1; i < lines.length; i++) {
+            if (lines[i].trim().startsWith("};")) {
+                close = i;
+                break;
+            }
+        }
+        if (close < 0) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i <= brace; i++) {
+            sb.append(lines[i]).append('\n');
+        }
+        for (String field : newFields) {
+            sb.append("    ").append(field).append('\n');
+        }
+        for (int i = close; i < lines.length; i++) {
+            sb.append(lines[i]);
+            if (i + 1 < lines.length) {
+                sb.append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
     private static final Pattern SPACE_PATTERN = Pattern.compile(",\\s*space\\d+");
     private static final Pattern LOOP_PATTERN =
         Pattern.compile("(?m)^(\\s*)(for\\s*\\(|while\\s*\\()");
+    private static final Pattern GEOMETRY_GL_IN_POSITION =
+        Pattern.compile("gl_in\\s*\\[([^\\]]+)\\]\\s*\\.\\s*gl_Position\\b");
+
+    private static final Pattern STATIC_ARRAY_DECL =
+        Pattern.compile("(?m)^\\s*static\\s+\\w+\\s+(\\w+)\\s*\\[\\s*(\\d+)\\s*\\]\\s*;");
+    private static final Pattern GEO_BLOCK_INPUT_ASSIGN =
+        Pattern.compile("(?m)^([ \\t]*)(\\w+)\\.(\\w+)[ \\t]*=[ \\t]*stage_input\\.(\\w+)"
+            + "[ \\t]*;[ \\t]*\\r?\\n?");
+
+    private static String fixGeometryBlockInputCopies(String hlsl) {
+        Matcher decl = STATIC_ARRAY_DECL.matcher(hlsl);
+        Map<String, Integer> arraySizes = new HashMap<>();
+        while (decl.find()) {
+            arraySizes.put(decl.group(1), Integer.parseInt(decl.group(2)));
+        }
+        if (arraySizes.isEmpty()) {
+            return hlsl;
+        }
+        Matcher m = GEO_BLOCK_INPUT_ASSIGN.matcher(hlsl);
+        StringBuffer sb = new StringBuffer();
+        boolean changed = false;
+        while (m.find()) {
+            String indent = m.group(1);
+            String var = m.group(2);
+            Integer count = arraySizes.get(var);
+            if (count == null) {
+                continue;
+            }
+            String field = m.group(3);
+            String rhsField = m.group(4);
+            String repl = indent + "for (int _dx_geo_i = 0; _dx_geo_i < " + count
+                + "; _dx_geo_i++)\n"
+                + indent + "{\n"
+                + indent + "    " + var + "[_dx_geo_i]." + field
+                + " = stage_input[_dx_geo_i]." + rhsField + ";\n"
+                + indent + "}\n";
+            m.appendReplacement(sb, Matcher.quoteReplacement(repl));
+            changed = true;
+        }
+        if (!changed) {
+            return hlsl;
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
 
     private static String postProcessHlsl(String hlsl) {
         String out = SPACE_PATTERN.matcher(hlsl).replaceAll("");
+        // Older SPIRV-Cross HLSL geometry output still references gl_in[i].
+        // gl_Position while declaring the flattened global gl_PositionIn[] and
+        // copying SV_Position into it from the stage input array.
+        out = GEOMETRY_GL_IN_POSITION.matcher(out).replaceAll("gl_PositionIn[$1]");
+        out = fixGeometryBlockInputCopies(out);
         out = out.replace("cbuffer iris_Draw\r\n",
             "cbuffer iris_Draw : register(b0)\r\n");
         out = out.replace("cbuffer iris_Draw\n",

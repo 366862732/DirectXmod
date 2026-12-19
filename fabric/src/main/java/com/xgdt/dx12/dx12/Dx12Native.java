@@ -49,6 +49,10 @@ public final class Dx12Native {
             Files.createDirectories(dllDir);
             Path dllPath = dllDir.resolve(libName);
 
+            // DXC runtime DLLs sit next to dx12_mc.dll; extract them if bundled.
+            extractResourceIfChanged("dxil.dll", dllDir.resolve("dxil.dll"));
+            extractResourceIfChanged("dxcompiler.dll", dllDir.resolve("dxcompiler.dll"));
+
             // 与 JAR 内资源做**内容比对**：只有本地文件与 JAR 内字节完全相同时才
             // 跳过提取，否则一律用 JAR 里的 DLL 覆盖本地。
             // 早期用「本地 mtime 更新 且 大小相同」判定，但 JAR 条目时间戳固定为
@@ -87,6 +91,26 @@ public final class Dx12Native {
             System.out.println("[dx12] 诊断 WHITE 着色器注入已关闭，如需开启请设置环境变量 DX12_DIAG_WHITE=1");
         } catch (Exception e) {
             System.err.println("[dx12] Failed to load native library: " + e.getMessage());
+        }
+    }
+
+    private static void extractResourceIfChanged(String name, Path target) {
+        try (InputStream in = Dx12Native.class.getResourceAsStream("/" + name)) {
+            if (in == null) return;
+            byte[] jarBytes = in.readAllBytes();
+            if (Files.exists(target)) {
+                try {
+                    byte[] localBytes = Files.readAllBytes(target);
+                    if (java.util.Arrays.equals(jarBytes, localBytes)) {
+                        return;
+                    }
+                } catch (Exception ignored) {
+                    // Fall through and overwrite.
+                }
+            }
+            Files.write(target, jarBytes);
+        } catch (Exception e) {
+            System.err.println("[dx12] Failed to extract " + name + ": " + e.getMessage());
         }
     }
 
@@ -595,6 +619,9 @@ public final class Dx12Native {
      * @return native Dx12Pipeline* handle; 0 on failure (error logged natively)
      */
     public static native long dx12CreateGraphicsPipeline(ByteBuffer desc);
+
+    /** Last error from dx12CreateGraphicsPipeline on the calling thread. */
+    public static native String dx12GetLastGraphicsPipelineError();
 
     /** Destroy a pipeline created by {@link #dx12CreateGraphicsPipeline}. */
     public static native void dx12DestroyPipeline(long pipeline);

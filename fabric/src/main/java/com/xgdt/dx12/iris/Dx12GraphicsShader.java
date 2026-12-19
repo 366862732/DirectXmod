@@ -97,7 +97,7 @@ final class Dx12GraphicsShader implements GraphicsShader {
             try {
                 handle = Dx12IrisPipelineBuilder.createGraphics(this.name, state, written,
                     this.compiled.plan(), this.compiled.vertexHlsl(),
-                    this.compiled.fragmentHlsl());
+                    this.compiled.geometryHlsl(), this.compiled.fragmentHlsl());
             } catch (Throwable t) {
                 LOGGER.error("Iris DX12: failed to compile pipeline {} ({})", this.name, state,
                     t);
@@ -110,6 +110,7 @@ final class Dx12GraphicsShader implements GraphicsShader {
         this.pending.add(future);
         future.whenComplete((result, failure) -> this.pending.remove(future));
         long weight = (long) this.compiled.vertexHlsl().length()
+            + (this.compiled.geometryHlsl() == null ? 0 : this.compiled.geometryHlsl().length())
             + this.compiled.fragmentHlsl().length();
         PIPELINE_EXECUTOR.execute(new CompileJob(JOB_SEQ.getAndIncrement(), weight, () -> {
             long handle = 0L;
@@ -117,7 +118,7 @@ final class Dx12GraphicsShader implements GraphicsShader {
                 if (!this.closed) {
                     handle = Dx12IrisPipelineBuilder.createGraphics(this.name, state, written,
                         this.compiled.plan(), this.compiled.vertexHlsl(),
-                        this.compiled.fragmentHlsl());
+                        this.compiled.geometryHlsl(), this.compiled.fragmentHlsl());
                 }
             } catch (Throwable t) {
                 LOGGER.error("Iris DX12: failed to compile pipeline {} ({})", this.name, state,
