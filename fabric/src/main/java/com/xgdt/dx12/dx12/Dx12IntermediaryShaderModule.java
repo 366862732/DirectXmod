@@ -163,6 +163,16 @@ public record Dx12IntermediaryShaderModule(
      */
     public void rebind(List<String> inputVariables, List<Dx12BindGroupEntry> entries)
         throws ShaderCompileException {
+        rebind(inputVariables, entries, false);
+    }
+
+    /**
+     * @param indexLocations true 时把输入 location 直接设为该变量在 inputVariables 中的
+     *        下标（片元输入必须与顶点输出下标 location 对齐；顶点输出在 createFromSpirv
+     *        中已按 outputs 列表下标 0..n-1 重排）。false 时按顺序连续分配。
+     */
+    public void rebind(List<String> inputVariables, List<Dx12BindGroupEntry> entries,
+        boolean indexLocations) throws ShaderCompileException {
         if (this.spirv == null) {
             throw new IllegalStateException("Attempt to use invalid shader");
         }
@@ -186,7 +196,8 @@ public record Dx12IntermediaryShaderModule(
             SpvVariable inputVariable = this.getInputVariable(variableName);
             if (inputVariable == null) continue;
             if (!variableName.equals(previousName)) {
-                spvAsIntBuffer.put(inputVariable.locationOffset(), attribLocation);
+                int location = indexLocations ? i : attribLocation;
+                spvAsIntBuffer.put(inputVariable.locationOffset(), location);
                 remainingInputs.remove(variableName);
             }
             ++attribLocation;

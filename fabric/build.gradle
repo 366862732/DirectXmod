@@ -64,6 +64,9 @@ dependencies {
     // Sodium 0.9.x 配置 API（可选联动，运行期由玩家自行安装 Sodium / Iris）。
     compileOnly files('libs/sodium-fabric-0.9.4+mc26.4.jar')
 
+    // Iris 1.12.5 兼容 API：可选依赖，仅在安装 Iris 时通过 mixin/适配层启用
+    compileOnly files('libs/iris-fabric-1.12.5+mc26.4.1.jar')
+
     // Pure-Java D3D12 backend via JNA
     implementation "net.java.dev.jna:jna:5.17.0"
 

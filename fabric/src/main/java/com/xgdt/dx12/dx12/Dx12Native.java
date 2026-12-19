@@ -600,6 +600,38 @@ public final class Dx12Native {
     public static native void dx12DestroyPipeline(long pipeline);
 
     // -----------------------------------------------------------------------
+    // Iris/DX12 extensions
+    // -----------------------------------------------------------------------
+
+    /** Create a sampler with full filter/mip/comparison control (Iris sampler description). */
+    public static native long dx12CreateSamplerEx(int addressMode, int minLinear,
+        int magLinear, int mipLinear, int mipmapped, int comparison, float maxLod);
+
+    /** Extended descriptor binding supporting dynamic samplers, raw SSBOs and storage images. */
+    public static native boolean dx12PushDescriptorsEx(long ctx, int[] types,
+        long[] buffers, long[] offsets, long[] lengths, int[] texelFormats,
+        long[] views, long[] samplers);
+
+    /** Dynamic viewport (top-left origin). */
+    public static native void dx12SetViewport(long ctx, int x, int y, int width, int height);
+
+    /** Generate a simple mip chain for a texture. */
+    public static native void dx12GenerateMipmaps(long ctx, long texture, boolean linear);
+
+    /** Create a generic compute pipeline from a packed descriptor (cs bytes + entries). */
+    public static native long dx12CreateComputePipelineEx(ByteBuffer desc);
+
+    /** Destroy a compute pipeline created by {@link #dx12CreateComputePipelineEx}. */
+    public static native void dx12DestroyComputePipelineEx(long pipeline);
+
+    /** Dispatch a generic compute pipeline with extended bindings. */
+    public static native boolean dx12IrisComputeDispatch(long ctx, long pipeline,
+        int[] types, long[] buffers, long[] offsets, long[] lengths,
+        int[] texelFormats, long[] views, long[] samplers,
+        boolean indirect, long indirectBuffer, long indirectOffset,
+        int groupX, int groupY, int groupZ);
+
+    // -----------------------------------------------------------------------
     // P69: compute pipeline（GPU 侧几何生成）
     // -----------------------------------------------------------------------
 

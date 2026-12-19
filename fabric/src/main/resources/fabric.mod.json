@@ -32,10 +32,12 @@
     "fabric-api": "*"
   },
   "mixins": [
-    "gl4dx12.mixins.json"
+    "gl4dx12.mixins.json",
+    "gl4dx12.iris.mixins.json"
   ],
   "suggests": {
     "flamingo": "*",
-    "sodium": ">=0.9.4"
+    "sodium": ">=0.9.4",
+    "iris": ">=1.12.5"
   }
 }

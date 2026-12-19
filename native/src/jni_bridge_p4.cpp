@@ -31,6 +31,13 @@ uint8_t readU8(const uint8_t*& p) {
     return *p++;
 }
 
+float readF32(const uint8_t*& p) {
+    float v;
+    std::memcpy(&v, p, sizeof(v));
+    p += sizeof(v);
+    return v;
+}
+
 bool readBytes(const uint8_t*& p, jsize remaining, int len, std::vector<uint8_t>& out) {
     if (len < 0 || len > remaining) return false;
     out.assign(p, p + len);
@@ -100,7 +107,7 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
     d.polygonMode = readI32(p); remaining -= 4;
 
     int elemCount = readI32(p); remaining -= 4;
-    if (elemCount < 0 || elemCount > 64) {
+    if (elemCount < 0 || elemCount > 128) {
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: bad inputElementCount %d\n", elemCount);
         return 0;
     }
@@ -117,7 +124,7 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
     remaining -= (jsize)elemCount * 24;
 
     int semanticCount = readI32(p); remaining -= 4;
-    if (semanticCount < 0 || semanticCount > 64) {
+    if (semanticCount < 0 || semanticCount > 128) {
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: bad semanticCount %d\n", semanticCount);
         return 0;
     }
@@ -141,7 +148,7 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
     }
 
     int entryCount = readI32(p); remaining -= 4;
-    if (entryCount < 0 || entryCount > 64) {
+    if (entryCount < 0 || entryCount > 128) {
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: bad entryCount %d\n", entryCount);
         return 0;
     }
@@ -151,6 +158,29 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
         d.bindings[i].reg = readU8(p);
     }
     remaining -= (jsize)entryCount * 2;
+
+    // Optional Iris extension block: magic, depth bias, explicit slot strides.
+    if (remaining >= 4) {
+        int magic = readI32(p);
+        remaining -= 4;
+        if (magic == 0x49524958) {  // "XIRI" little-endian marker
+            if (remaining >= 12) {
+                d.depthBiasConstant = readF32(p);
+                d.depthBiasSlope = readF32(p);
+                remaining -= 8;
+                int strideCount = readI32(p);
+                remaining -= 4;
+                if (strideCount >= 0 && strideCount <= 64 && remaining >= strideCount * 8) {
+                    for (int i = 0; i < strideCount; ++i) {
+                        int slot = readI32(p);
+                        int stride = readI32(p);
+                        d.strideOverrides.emplace_back(slot, stride);
+                    }
+                    remaining -= strideCount * 8;
+                }
+            }
+        }
+    }
 
     (void)remaining;  // 剩余字节允许非零（预留扩展）
 
