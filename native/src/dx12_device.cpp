@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace dx12mc {
 
@@ -2869,22 +2870,83 @@ D3D12_PRIMITIVE_TOPOLOGY toPrimitiveTopology(int t) {
     }
 }
 
+struct ShaderCompileSlot {
+    bool done = false;
+    bool ok = false;
+    ComPtr<ID3DBlob> blob;
+    std::string error;
+};
+
 bool compileShaderBytecode(const std::vector<uint8_t>& src, const char* stageName,
     const char* target, ComPtr<ID3DBlob>& out, std::string& err) {
+    // Iris/sodium pipeline preparation invokes createGraphicsPipeline once per
+    // PSO variant, and several shader programs share identical HLSL. Cache the
+    // compiled DXBC by stage+target+source and deduplicate concurrent requests,
+    // so large shader-pack fragments are compiled once instead of per state.
+    std::string key;
+    key.reserve(src.size() + 32);
+    key.append(stageName);
+    key.push_back('\0');
+    key.append(target);
+    key.push_back('\0');
+    key.append(reinterpret_cast<const char*>(src.data()), src.size());
+
+    static std::mutex cacheMutex;
+    static std::condition_variable cacheCv;
+    static std::unordered_map<std::string, std::shared_ptr<ShaderCompileSlot>> cache;
+    std::shared_ptr<ShaderCompileSlot> slot;
+    bool leader = false;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(key);
+        if (it == cache.end()) {
+            slot = std::make_shared<ShaderCompileSlot>();
+            cache.emplace(key, slot);
+            leader = true;
+        } else {
+            slot = it->second;
+        }
+    }
+    if (!leader) {
+        std::unique_lock<std::mutex> lock(cacheMutex);
+        cacheCv.wait(lock, [&slot]() { return slot->done; });
+        if (!slot->ok) {
+            err = slot->error;
+            return false;
+        }
+        out = slot->blob;
+        return true;
+    }
+
+    ComPtr<ID3DBlob> resultBlob;
     ComPtr<ID3DBlob> errBlob;
     HRESULT hr = D3DCompile(src.data(), src.size(), stageName, nullptr, nullptr,
-        "main", target, 0, 0, &out, &errBlob);
-    if (FAILED(hr)) {
+        "main", target, 0, 0, &resultBlob, &errBlob);
+    bool ok = SUCCEEDED(hr);
+    std::string message;
+    if (!ok) {
         std::string msg;
         if (errBlob && errBlob->GetBufferSize() > 0) {
             const char* m = static_cast<const char*>(errBlob->GetBufferPointer());
             msg.assign(m, errBlob->GetBufferSize());
         }
-        err = std::string("D3DCompile(") + target + ") hr=0x" + hrText(hr)
+        message = std::string("D3DCompile(") + target + ") hr=0x" + hrText(hr)
             + (msg.empty() ? "" : "\n" + msg);
         std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, msg.c_str());
+    }
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        slot->ok = ok;
+        slot->blob = resultBlob;
+        slot->error = message;
+        slot->done = true;
+    }
+    cacheCv.notify_all();
+    if (!ok) {
+        err = message;
         return false;
     }
+    out = resultBlob;
     return true;
 }
 
@@ -2910,9 +2972,12 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         }
     }
     // 1) HLSL -> DXBC（vs_5_1 / ps_5_1，入口 main）
+    // Iris uses faster SM5.0 FXC path; vanilla keeps SM5.1.
+    const char* vsTarget = desc.irisStyle ? "vs_5_0" : "vs_5_1";
+    const char* psTarget = desc.irisStyle ? "ps_5_0" : "ps_5_1";
     ComPtr<ID3DBlob> vsBlob, psBlob;
-    if (!compileShaderBytecode(vsBytes, "vertex", "vs_5_1", vsBlob, err)) return nullptr;
-    if (!compileShaderBytecode(psBytes, "fragment", "ps_5_1", psBlob, err)) return nullptr;
+    if (!compileShaderBytecode(vsBytes, "vertex", vsTarget, vsBlob, err)) return nullptr;
+    if (!compileShaderBytecode(psBytes, "fragment", psTarget, psBlob, err)) return nullptr;
 
     // 2) root signature：CBV 走 root descriptor（每 draw 直接
     //    SetGraphicsRootConstantBufferView，地址烘焙进命令列表，零描述符堆写入）；

@@ -584,6 +584,9 @@ struct PipelineDesc {
     float depthBiasConstant = 0.0f;
     float depthBiasSlope = 0.0f;
     std::vector<std::pair<int, int>> strideOverrides;
+    // Iris shaders are plain D3D12 HLSL (no SM5.1-only features); compiling
+    // them as SM5.0 via FXC is several times faster than SM5.1.
+    bool irisStyle = false;
 
     std::vector<uint8_t> vsBytes;  // HLSL 源码（vs_5_1 编译）
     std::vector<uint8_t> psBytes;  // HLSL 源码（ps_5_1 编译）

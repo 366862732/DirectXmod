@@ -4,7 +4,6 @@ import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.xgdt.dx12.dx12.DlssFrameCapture;
 import com.xgdt.dx12.dx12.Dx12Device;
 import com.xgdt.dx12.dx12.Dx12LodRenderer;
-import com.xgdt.dx12.dx12.Dx12ShaderPackRenderer;
 import com.xgdt.dx12.dx12.OfflineRender;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.renderer.GameRenderer;
@@ -86,6 +85,5 @@ public class GameRendererShaderPackMixin {
         // 再补远视距 LOD（只读深度做遮挡、自身写深度），最后执行光影 pass 链。
         DlssFrameCapture.captureWorldDepth();
         Dx12LodRenderer.getInstance().renderFrame();
-        Dx12ShaderPackRenderer.getInstance().renderFrame();
     }
 }

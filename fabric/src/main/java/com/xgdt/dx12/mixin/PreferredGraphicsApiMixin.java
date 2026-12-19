@@ -4,6 +4,7 @@ import com.mojang.renderpearl.api.device.GpuBackend;
 import com.xgdt.dx12.config.Dx12Config;
 import com.xgdt.dx12.dx12.Dx12Backend;
 import net.minecraft.client.PreferredGraphicsApi;
+import net.minecraft.network.chat.Component;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.Mixin;
@@ -25,6 +26,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(PreferredGraphicsApi.class)
 public abstract class PreferredGraphicsApiMixin {
     private static final Logger LOGGER = LoggerFactory.getLogger("gl4dx12-lod");
+
+    @Inject(method = "caption", at = @At("HEAD"), cancellable = true)
+    private void gl4dx12$caption(CallbackInfoReturnable<Component> cir) {
+        if (Dx12Config.getInstance().isPreferDx12()) {
+            cir.setReturnValue(Component.literal("DirectX 12"));
+        }
+    }
 
     @Inject(method = "getBackendsToTry", at = @At("RETURN"), cancellable = true)
     private void gl4dx12$injectDx12Backend(CallbackInfoReturnable<GpuBackend[]> cir) {

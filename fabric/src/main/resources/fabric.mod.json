@@ -33,7 +33,8 @@
   },
   "mixins": [
     "gl4dx12.mixins.json",
-    "gl4dx12.iris.mixins.json"
+    "gl4dx12.iris.mixins.json",
+    "gl4dx12.sodium.mixins.json"
   ],
   "suggests": {
     "flamingo": "*",

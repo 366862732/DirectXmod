@@ -178,6 +178,13 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
                     }
                     remaining -= strideCount * 8;
                 }
+                if (remaining >= 4) {
+                    int flags = readI32(p);
+                    remaining -= 4;
+                    if (flags & 1) {
+                        d.irisStyle = true;
+                    }
+                }
             }
         }
     }

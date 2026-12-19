@@ -16,7 +16,5 @@
   "options.gl4dx12.lod_enabled": "Distant LOD",
   "options.gl4dx12.lod_distance": "LOD Render Distance",
   "options.gl4dx12.lod_quality": "LOD Mesh Quality",
-  "options.gl4dx12.sodium.video": "DirectX Video Settings",
-  "options.gl4dx12.sodium.shader_packs": "HLSL Shader Packs",
-  "options.gl4dx12.sodium.settings": "DirectX Mod Settings"
+  "options.gl4dx12.sodium.enhancements": "Graphics Enhancements"
 }

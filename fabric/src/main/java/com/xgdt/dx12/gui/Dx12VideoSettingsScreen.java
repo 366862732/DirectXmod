@@ -8,8 +8,6 @@ import com.mojang.serialization.Codec;
 import com.xgdt.dx12.config.Dx12Config;
 import com.xgdt.dx12.dx12.Dx12Backend;
 import com.xgdt.dx12.dx12.Dx12Native;
-import com.xgdt.dx12.shaderpack.ShaderPack;
-import com.xgdt.dx12.shaderpack.ShaderPackManager;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -94,8 +92,8 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     /** 底部按钮与光影页按钮的悬停缓动。 */
     private final Anim applyAnim = new Anim();
     private final Anim doneAnim = new Anim();
-    private final Anim shaderAnim = new Anim();
 
+    private final boolean startOnEnhancements;
     private Category category = Category.DISPLAY;
     private OptionInstance<Integer> fullscreenResolution;
 
@@ -147,11 +145,6 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private int closeX;
     private int closeY;
 
-    private int shaderButtonX;
-    private int shaderButtonY;
-    private int shaderButtonW;
-    private int shaderButtonH;
-
     private int applyX;
     private int applyY;
     private int applyW;
@@ -167,7 +160,16 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private Capabilities capabilityCache;
 
     public Dx12VideoSettingsScreen(Screen lastScreen, Minecraft minecraft, Options options) {
+        this(lastScreen, minecraft, options, false);
+    }
+
+    public Dx12VideoSettingsScreen(Screen lastScreen, Minecraft minecraft, Options options,
+                                   boolean startOnEnhancements) {
         super(lastScreen, minecraft, options);
+        this.startOnEnhancements = startOnEnhancements;
+        if (startOnEnhancements) {
+            this.category = Category.UPSCALING;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -646,18 +648,11 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         this.applyX = this.doneX - PANEL_GAP - this.applyW;
         this.applyY = this.doneY;
 
-        this.shaderButtonW = Math.min(240, this.contentW - 48);
-        this.shaderButtonH = BUTTON_HEIGHT;
-        this.shaderButtonX = this.contentX + (this.contentW - this.shaderButtonW) / 2;
-        this.shaderButtonY = this.contentY + 78;
-
         List<Row> shown = this.shownRows();
         if (this.isSupportPage()) {
             int visible = Math.max(0, this.listBottom - this.supportListTop());
             this.maxScroll = Math.max(0,
                 this.supportEntries().size() * ROW_PITCH - ROW_GAP - visible);
-        } else if (this.isShaderPage()) {
-            this.maxScroll = 0;
         } else {
             int visible = Math.max(0, this.listBottom - this.rowsTop());
             this.maxScroll = Math.max(0, shown.size() * ROW_PITCH - ROW_GAP - visible);
@@ -777,11 +772,6 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
         if (this.isSupportPage()) {
             this.drawSupportPage(graphics);
-            pose.popMatrix();
-            return;
-        }
-        if (this.isShaderPage()) {
-            this.drawShaderPage(graphics, mouseX, mouseY);
             pose.popMatrix();
             return;
         }
@@ -983,44 +973,6 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     private boolean isSupportPage() {
         return this.search.isEmpty() && this.category == Category.DX_SUPPORT;
-    }
-
-    private boolean isShaderPage() {
-        return this.search.isEmpty() && this.category == Category.SHADERS;
-    }
-
-    private void drawShaderPage(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
-        boolean chinese = this.isChinese();
-        int centerX = this.contentX + this.contentW / 2;
-        int titleX = this.contentX + PANEL_PADDING;
-        graphics.text(this.font, this.category.label(chinese), titleX, this.contentY + 20, TEXT);
-
-        ShaderPackManager manager = ShaderPackManager.getInstance();
-        ShaderPack pack = manager.activePack();
-        String status;
-        if (!manager.isEnabled() || pack == null) {
-            status = chinese ? "光影：已关闭" : "Shaders: Disabled";
-        } else {
-            status = (chinese ? "当前光影：" : "Active pack: ") + pack.displayName()
-                + "  (" + pack.manifest().passes().size() + (chinese ? " 个 pass)" : " passes)");
-        }
-        graphics.text(this.font, Component.literal(status), titleX, this.contentY + 34,
-            manager.isEnabled() && pack != null ? ACCENT : TEXT_DIM);
-
-        this.drawButton(graphics, this.shaderAnim,
-            chinese ? "打开光影设置…" : "Open Shader Pack Settings...",
-            this.shaderButtonX, this.shaderButtonY, this.shaderButtonW, this.shaderButtonH,
-            this.isInside(mouseX, mouseY, this.shaderButtonX, this.shaderButtonY,
-                this.shaderButtonW, this.shaderButtonH));
-
-        String hint = chinese
-            ? "光影包（.zip）放在 shaderpacks/ 目录，支持 Iris 风格的 shaders.properties。"
-            : "Shader packs (.zip) live in shaderpacks/ and use Iris-style shaders.properties.";
-        int y = this.shaderButtonY + this.shaderButtonH + 12;
-        for (String line : this.wrapText(hint, Math.max(80, this.contentW - 20))) {
-            graphics.centeredText(this.font, Component.literal(line), centerX, y, TEXT_DIM);
-            y += this.font.lineHeight + 1;
-        }
     }
 
     /** 跟随游戏语言：zh* 显示中文，其余显示英文。 */
@@ -1394,19 +1346,10 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
                     this.category = cat;
                     this.scroll = 0;
                     this.playClick();
-                    if (cat == Category.SHADERS) {
-                        this.minecraft.setScreenAndShow(new Dx12ShaderPackScreen(this));
-                    }
                     return true;
                 }
                 navItemY += NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
             }
-        }
-
-        if (this.isShaderPage() && this.isInside(mx, my, this.shaderButtonX,
-            this.shaderButtonY, this.shaderButtonW, this.shaderButtonH)) {
-            this.minecraft.setScreenAndShow(new Dx12ShaderPackScreen(this));
-            return true;
         }
 
         Row row = this.rowAt(mx, my);
@@ -1719,7 +1662,6 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         QUALITY("options.video.quality.header", "质量", "Quality"),
         UPSCALING(null, "图形增强", "Graphics Enhancements"),
         PREFERENCES("options.video.preferences.header", "偏好", "Preferences"),
-        SHADERS(null, "光影", "Shaders"),
         DX_SUPPORT(null, "DX 支持", "DX Support");
 
         private final String translationKey;

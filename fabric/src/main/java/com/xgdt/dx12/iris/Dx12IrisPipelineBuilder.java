@@ -157,6 +157,9 @@ final class Dx12IrisPipelineBuilder {
             w.i32(e.getKey());
             w.i32(e.getValue());
         }
+        // Iris extension flags: bit 0 = compile HLSL as SM5.0 (much faster
+        // FXC path for generated shader-pack HLSL).
+        w.i32(1);
 
         long handle = Dx12Native.dx12CreateGraphicsPipeline(w.direct());
         if (handle == 0L) {

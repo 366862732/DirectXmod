@@ -4,6 +4,8 @@ import com.mojang.renderpearl.util.ShaderCompileException;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -252,7 +254,17 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                     }
                 }
             }
-            return generateHlsl(spirv, name, stageLabel, vertex, resources);
+            String hlsl = generateHlsl(spirv, name, stageLabel, vertex, resources);
+            if (System.getenv("DX12_DUMP_IRIS_HLSL") != null) {
+                try {
+                    Path dir = Path.of(System.getProperty("user.dir"), "logs", "iris-hlsl");
+                    Files.createDirectories(dir);
+                    Files.writeString(dir.resolve(name + "_" + stageLabel + ".hlsl"), hlsl);
+                } catch (Exception ignored) {
+                    // Debug-only dump; never fail shader compilation because of it.
+                }
+            }
+            return hlsl;
         } finally {
             MemoryUtil.memFree(spirv);
         }
@@ -272,9 +284,16 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         int targetStorage = vertexOutputs ? 3 : 1; // SPIR-V Output=3, Input=1
         Map<Integer, String> names = new HashMap<>();
         Map<Integer, Integer> storage = new HashMap<>();
+        Map<Integer, Integer> variableType = new HashMap<>();
         Map<Integer, List<Integer>> locationLiterals = new HashMap<>();
         Map<Integer, List<Integer>> componentInstructions = new HashMap<>();
         Set<Integer> builtins = new HashSet<>();
+        Map<Integer, Integer> pointerPointee = new HashMap<>();
+        Map<Integer, Integer> matrixColumns = new HashMap<>();
+        Map<Integer, Integer> matrixColumnType = new HashMap<>();
+        Map<Integer, int[]> arrayInfo = new HashMap<>(); // [elemType, lengthId]
+        Map<Integer, int[]> structMembers = new HashMap<>();
+        Map<Integer, Integer> constants = new HashMap<>();
         int i = 5;
         while (i + 1 < limit) {
             int head = w.get(i);
@@ -287,6 +306,7 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                 names.put(w.get(i + 1), decodeSpirvString(w, i + 2, i + count));
             } else if (op == 59 && count >= 4) { // OpVariable
                 storage.put(w.get(i + 2), w.get(i + 3));
+                variableType.put(w.get(i + 2), w.get(i + 1));
             } else if (op == 71 && count >= 4) { // OpDecorate
                 int id = w.get(i + 1);
                 int decoration = w.get(i + 2);
@@ -297,6 +317,21 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                 } else if (decoration == 11) { // BuiltIn
                     builtins.add(id);
                 }
+            } else if (op == 32 && count >= 4) { // OpTypePointer
+                pointerPointee.put(w.get(i + 1), w.get(i + 3));
+            } else if (op == 24 && count >= 4) { // OpTypeMatrix
+                matrixColumnType.put(w.get(i + 1), w.get(i + 2));
+                matrixColumns.put(w.get(i + 1), w.get(i + 3));
+            } else if (op == 28 && count >= 4) { // OpTypeArray
+                arrayInfo.put(w.get(i + 1), new int[] { w.get(i + 2), w.get(i + 3) });
+            } else if (op == 30 && count >= 2) { // OpTypeStruct
+                int[] members = new int[count - 2];
+                for (int k = 0; k < members.length; k++) {
+                    members[k] = w.get(i + 2 + k);
+                }
+                structMembers.put(w.get(i + 1), members);
+            } else if (op == 43 && count >= 4) { // OpConstant
+                constants.put(w.get(i + 2), w.get(i + 3));
             }
             i += count;
         }
@@ -313,12 +348,24 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         if (ids.isEmpty()) {
             return;
         }
+        Map<Integer, Integer> spanCache = new HashMap<>();
+        Map<Integer, Integer> locSpan = new HashMap<>();
+        for (int id : ids) {
+            Integer typeId = variableType.get(id);
+            locSpan.put(id, typeId == null ? 1
+                : locationSpan(typeId, pointerPointee, matrixColumns, matrixColumnType,
+                    arrayInfo, structMembers, constants, spanCache));
+        }
         ids.sort((a, b) -> {
             int cmp = names.getOrDefault(a, "").compareTo(names.getOrDefault(b, ""));
             return cmp != 0 ? cmp : Integer.compare(a, b);
         });
-        for (int slot = 0; slot < ids.size(); slot++) {
-            int id = ids.get(slot);
+        // Matrices (and arrays/structs) consume multiple consecutive locations;
+        // give each variable a disjoint slot range so SPIRV-Cross cannot emit
+        // duplicate TEXCOORD semantics.
+        int slot = 0;
+        for (int id : ids) {
+            int span = Math.max(1, locSpan.getOrDefault(id, 1));
             for (int offset : locationLiterals.get(id)) {
                 w.put(offset, slot);
             }
@@ -331,7 +378,45 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                     }
                 }
             }
+            slot += span;
         }
+    }
+
+    private static int locationSpan(int typeId, Map<Integer, Integer> pointerPointee,
+        Map<Integer, Integer> matrixColumns, Map<Integer, Integer> matrixColumnType,
+        Map<Integer, int[]> arrayInfo, Map<Integer, int[]> structMembers,
+        Map<Integer, Integer> constants, Map<Integer, Integer> cache) {
+        Integer cached = cache.get(typeId);
+        if (cached != null) {
+            return cached;
+        }
+        int span = 1;
+        Integer pointee = pointerPointee.get(typeId);
+        Integer cols = matrixColumns.get(typeId);
+        int[] array = arrayInfo.get(typeId);
+        int[] members = structMembers.get(typeId);
+        if (pointee != null) {
+            span = locationSpan(pointee, pointerPointee, matrixColumns, matrixColumnType,
+                arrayInfo, structMembers, constants, cache);
+        } else if (cols != null) {
+            int colSpan = locationSpan(matrixColumnType.get(typeId), pointerPointee,
+                matrixColumns, matrixColumnType, arrayInfo, structMembers, constants, cache);
+            span = Math.max(1, cols) * Math.max(1, colSpan);
+        } else if (array != null) {
+            int length = Math.max(1, constants.getOrDefault(array[1], 1));
+            int elemSpan = locationSpan(array[0], pointerPointee, matrixColumns,
+                matrixColumnType, arrayInfo, structMembers, constants, cache);
+            span = length * Math.max(1, elemSpan);
+        } else if (members != null) {
+            int total = 0;
+            for (int member : members) {
+                total += Math.max(1, locationSpan(member, pointerPointee, matrixColumns,
+                    matrixColumnType, arrayInfo, structMembers, constants, cache));
+            }
+            span = Math.max(1, total);
+        }
+        cache.put(typeId, span);
+        return span;
     }
 
     private static String decodeSpirvString(IntBuffer words, int start, int end) {
@@ -570,6 +655,8 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
     }
 
     private static final Pattern SPACE_PATTERN = Pattern.compile(",\\s*space\\d+");
+    private static final Pattern LOOP_PATTERN =
+        Pattern.compile("(?m)^(\\s*)(for\\s*\\(|while\\s*\\()");
 
     private static String postProcessHlsl(String hlsl) {
         String out = SPACE_PATTERN.matcher(hlsl).replaceAll("");
@@ -577,6 +664,9 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
             "cbuffer iris_Draw : register(b0)\r\n");
         out = out.replace("cbuffer iris_Draw\n",
             "cbuffer iris_Draw : register(b0)\n");
+        // FXC otherwise tries to fully unroll complex shader-pack loops (e.g.
+        // volumetric cloud marching) and fails with X3511. Keep them as loops.
+        out = LOOP_PATTERN.matcher(out).replaceAll("$1[loop]\n$1$2");
         return out;
     }
 
