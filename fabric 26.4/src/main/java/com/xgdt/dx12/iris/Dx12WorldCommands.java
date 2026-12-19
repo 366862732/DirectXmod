@@ -283,12 +283,10 @@ public final class Dx12WorldCommands implements WorldPassCommands {
 
     @Override
     public void enableScissor(int x, int y, int width, int height) {
-        int scissorY = this.outputHeight - y - height;
-        if (scissorY < 0) {
-            scissorY = 0;
-        }
-        if (!Dx12Native.dx12SetScissor(this.ctx, x, scissorY, width, height)) {
-            LOGGER.error("Iris DX12: dx12SetScissor failed ({}, {}, {}, {})", x, scissorY,
+        // Iris targets are stored OpenGL bottom-up (row 0 = bottom), so GL
+        // scissor coordinates map directly onto the D3D scissor rectangle.
+        if (!Dx12Native.dx12SetScissor(this.ctx, x, y, width, height)) {
+            LOGGER.error("Iris DX12: dx12SetScissor failed ({}, {}, {}, {})", x, y,
                 width, height);
         }
     }

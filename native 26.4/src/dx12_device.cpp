@@ -2,6 +2,7 @@
 #include "dx12_rt_scene.h"
 #include "ngx_dlss.h"
 #include "ngx_dlss_render.h"
+#include "dxcapi.h"
 
 #include <dxgi.h>
 
@@ -229,8 +230,9 @@ constexpr UINT kDrawHeapPerFrame = kAsyncSyncRingReserve + kAsyncWorkerSlotsPerS
 constexpr UINT kDrawHeapSections = 4;
 constexpr UINT kDrawHeapSize = kDrawHeapPerFrame * kDrawHeapSections;
 // Iris/DX12: transient sampler descriptor ring (separate SAMPLER heap, 2048 max).
-constexpr UINT kDrawSamplerPerFrame = 512;
-constexpr UINT kDrawSamplerHeapSize = kDrawSamplerPerFrame * kDrawHeapSections;
+constexpr UINT kDrawSamplerSections = 2;
+constexpr UINT kDrawSamplerPerFrame = 1024;
+constexpr UINT kDrawSamplerHeapSize = kDrawSamplerPerFrame * kDrawSamplerSections; // 试试把硬上限拉到2048
 
 // P33 async：同步 ring 在当前帧段内可用的槽位数。
 // 未开启异步分区（syncRingReserve==0）时同步路径独占整段；开启后每段起始的
@@ -1909,7 +1911,7 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     // fenceValue % 4 保证帧 N+2 写入的半区 ≠ 帧 N/N+1 GPU 正在读的半区。
     ctx->drawHeapSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawHeapPerFrame;
     ctx->nextDrawSlot = 0;
-    ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawSamplerPerFrame;
+    ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawSamplerSections) * kDrawSamplerPerFrame;
     ctx->nextSamplerSlot = 0;
     // RTV/DSV 是 CPU-only 描述符堆：命令列表提交时驱动已捕获描述符内容，
     // 双 allocator + value-2 完成等待保证旧命令已结束，可每帧从 0 复用。
@@ -2881,14 +2883,174 @@ struct ShaderCompileSlot {
     std::string error;
 };
 
-bool compileShaderBytecode(const std::vector<uint8_t>& src, const char* stageName,
-    const char* target, ComPtr<ID3DBlob>& out, std::string& err) {
+struct DxcRuntime {
+    HMODULE dxcModule = nullptr;
+    HMODULE dxilModule = nullptr;
+    DxcCreateInstanceProc createInstance = nullptr;
+    bool attempted = false;
+    std::string error;
+};
+
+DxcRuntime& dxcRuntime() {
+    static DxcRuntime rt;
+    return rt;
+}
+
+std::wstring nativeModuleDirectory() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&nativeModuleDirectory), &self) || !self) {
+        return L"";
+    }
+    std::vector<wchar_t> buf(4096);
+    DWORD n = GetModuleFileNameW(self, buf.data(), (DWORD)buf.size());
+    if (n == 0 || n >= buf.size()) return L"";
+    std::wstring path(buf.data(), n);
+    size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L"";
+    return path.substr(0, slash);
+}
+
+std::string wideToUtf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0,
+        nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n,
+        nullptr, nullptr);
+    return out;
+}
+
+bool ensureDxcLoaded(std::string& err) {
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    DxcRuntime& rt = dxcRuntime();
+    if (!rt.attempted) {
+        rt.attempted = true;
+        std::wstring dir = nativeModuleDirectory();
+        if (dir.empty()) {
+            rt.error = "cannot locate dx12_mc.dll directory for DXC";
+        } else {
+            std::wstring dxilPath = dir + L"\\dxil.dll";
+            std::wstring dxcPath = dir + L"\\dxcompiler.dll";
+            // Preload dxil.dll from the same directory; dxcompiler loads it
+            // lazily during validation/signing.
+            HMODULE dxil = LoadLibraryW(dxilPath.c_str());
+            if (!dxil) {
+                rt.error = "failed to load " + wideToUtf8(dxilPath)
+                    + " (GetLastError=" + std::to_string(GetLastError()) + ")";
+            } else {
+                HMODULE dxc = LoadLibraryW(dxcPath.c_str());
+                if (!dxc) {
+                    rt.error = "failed to load " + wideToUtf8(dxcPath)
+                        + " (GetLastError=" + std::to_string(GetLastError()) + ")";
+                } else {
+                    auto proc = reinterpret_cast<DxcCreateInstanceProc>(
+                        GetProcAddress(dxc, "DxcCreateInstance"));
+                    if (!proc) {
+                        rt.error = "GetProcAddress(DxcCreateInstance) failed";
+                    } else {
+                        rt.dxilModule = dxil;
+                        rt.dxcModule = dxc;
+                        rt.createInstance = proc;
+                    }
+                }
+            }
+        }
+    }
+    if (rt.createInstance) return true;
+    err = rt.error.empty() ? "DXC runtime unavailable" : rt.error;
+    return false;
+}
+
+bool compileWithDxc(const std::vector<uint8_t>& src, const char* stageName,
+    const char* target, ComPtr<ID3DBlob>& out, std::string& err, std::string& message) {
+    (void)stageName;
+    if (!ensureDxcLoaded(err)) {
+        message = "DXC load failed: " + err;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s: %s\n", target, err.c_str());
+        return false;
+    }
+    DxcRuntime& rt = dxcRuntime();
+    ComPtr<IDxcCompiler3> compiler;
+    HRESULT hr = rt.createInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler));
+    if (FAILED(hr) || !compiler) {
+        message = "DxcCreateInstance failed: " + hrText(hr);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s: %s\n", target, message.c_str());
+        return false;
+    }
+    std::wstring wtarget;
+    for (const char* p = target; *p; ++p) {
+        wtarget.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
+    }
+    LPCWSTR args[] = { L"-E", L"main", L"-T", wtarget.c_str(), L"-HV", L"2018",
+        L"-Wno-return-type" };
+    DxcBuffer source{};
+    source.Ptr = src.data();
+    source.Size = src.size();
+    source.Encoding = DXC_CP_UTF8;
+    ComPtr<IDxcResult> result;
+    hr = compiler->Compile(&source, args, static_cast<UINT32>(sizeof(args) / sizeof(args[0])),
+        nullptr, IID_PPV_ARGS(&result));
+    if (FAILED(hr) || !result) {
+        message = "DXC Compile call failed: " + hrText(hr);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s: %s\n", target, message.c_str());
+        return false;
+    }
+    HRESULT status = E_FAIL;
+    result->GetStatus(&status);
+    std::string log;
+    ComPtr<IDxcBlobEncoding> errors;
+    if (SUCCEEDED(result->GetErrorBuffer(&errors)) && errors && errors->GetBufferSize() > 0) {
+        log.assign(static_cast<const char*>(errors->GetBufferPointer()),
+            errors->GetBufferSize());
+    }
+    if (FAILED(status)) {
+        message = std::string("DXC(") + target + ") " + hrText(status)
+            + (log.empty() ? "" : "\n" + log);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, log.c_str());
+        return false;
+    }
+    ComPtr<IDxcBlob> blob;
+    hr = result->GetResult(&blob);
+    if (FAILED(hr) || !blob || blob->GetBufferSize() == 0) {
+        message = std::string("DXC(") + target + ") GetResult failed: "
+            + hrText(hr) + (log.empty() ? "" : "\n" + log);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, message.c_str());
+        return false;
+    }
+    ComPtr<ID3DBlob> d3dBlob;
+    hr = D3DCreateBlob(blob->GetBufferSize(), &d3dBlob);
+    if (FAILED(hr) || !d3dBlob) {
+        message = std::string("DXC(") + target + ") D3DCreateBlob failed: " + hrText(hr);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s: %s\n", target, message.c_str());
+        return false;
+    }
+    std::memcpy(d3dBlob->GetBufferPointer(), blob->GetBufferPointer(), blob->GetBufferSize());
+    if (!log.empty()) {
+        std::fprintf(stderr, "[dx12] DXC %s warnings:\n%s\n", target, log.c_str());
+    }
+    out = d3dBlob;
+    return true;
+}
+
+bool compileShaderBytecodeEx(const std::vector<uint8_t>& src, const char* stageName,
+    const char* target, bool useDxc, ComPtr<ID3DBlob>& out, std::string& err) {
     // Iris/sodium pipeline preparation invokes createGraphicsPipeline once per
     // PSO variant, and several shader programs share identical HLSL. Cache the
-    // compiled DXBC by stage+target+source and deduplicate concurrent requests,
-    // so large shader-pack fragments are compiled once instead of per state.
+    // compiled bytecode by compiler+stage+target+source and deduplicate
+    // concurrent requests, so large shader-pack fragments compile once.
     std::string key;
     key.reserve(src.size() + 32);
+    key.append(useDxc ? "dxc" : "fxc");
+    key.push_back('\0');
     key.append(stageName);
     key.push_back('\0');
     key.append(target);
@@ -2923,20 +3085,26 @@ bool compileShaderBytecode(const std::vector<uint8_t>& src, const char* stageNam
     }
 
     ComPtr<ID3DBlob> resultBlob;
-    ComPtr<ID3DBlob> errBlob;
-    HRESULT hr = D3DCompile(src.data(), src.size(), stageName, nullptr, nullptr,
-        "main", target, 0, 0, &resultBlob, &errBlob);
-    bool ok = SUCCEEDED(hr);
     std::string message;
-    if (!ok) {
-        std::string msg;
-        if (errBlob && errBlob->GetBufferSize() > 0) {
-            const char* m = static_cast<const char*>(errBlob->GetBufferPointer());
-            msg.assign(m, errBlob->GetBufferSize());
+    bool ok = false;
+    if (useDxc) {
+        ok = compileWithDxc(src, stageName, target, resultBlob, err, message);
+        if (!ok && err.empty()) err = message;
+    } else {
+        ComPtr<ID3DBlob> errBlob;
+        HRESULT hr = D3DCompile(src.data(), src.size(), stageName, nullptr, nullptr,
+            "main", target, 0, 0, &resultBlob, &errBlob);
+        ok = SUCCEEDED(hr);
+        if (!ok) {
+            std::string msg;
+            if (errBlob && errBlob->GetBufferSize() > 0) {
+                const char* m = static_cast<const char*>(errBlob->GetBufferPointer());
+                msg.assign(m, errBlob->GetBufferSize());
+            }
+            message = std::string("D3DCompile(") + target + ") " + hrText(hr)
+                + (msg.empty() ? "" : "\n" + msg);
+            std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, msg.c_str());
         }
-        message = std::string("D3DCompile(") + target + ") hr=0x" + hrText(hr)
-            + (msg.empty() ? "" : "\n" + msg);
-        std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, msg.c_str());
     }
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
@@ -2947,14 +3115,36 @@ bool compileShaderBytecode(const std::vector<uint8_t>& src, const char* stageNam
     }
     cacheCv.notify_all();
     if (!ok) {
-        err = message;
+        if (err.empty()) err = message;
         return false;
     }
     out = resultBlob;
     return true;
 }
 
+bool compileShaderBytecode(const std::vector<uint8_t>& src, const char* stageName,
+    const char* target, ComPtr<ID3DBlob>& out, std::string& err) {
+    return compileShaderBytecodeEx(src, stageName, target, false, out, err);
+}
+
+bool compileShaderBytecodeDxc(const std::vector<uint8_t>& src, const char* stageName,
+    const char* target, ComPtr<ID3DBlob>& out, std::string& err) {
+    return compileShaderBytecodeEx(src, stageName, target, true, out, err);
+}
+
 }  // namespace
+
+D3D12_PRIMITIVE_TOPOLOGY_TYPE detectGsInputTopologyType(
+    const std::vector<uint8_t>& gsBytes) {
+    std::string src(reinterpret_cast<const char*>(gsBytes.data()), gsBytes.size());
+    auto has = [&](const char* prim) {
+        return src.find(std::string(prim) + " SPIRV_Cross_Input") != std::string::npos;
+    };
+    if (has("triangleadj") || has("triangle")) return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    if (has("lineadj") || has("line")) return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    if (has("point")) return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+}
 
 Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err) {
     std::lock_guard<std::mutex> pipelineCreateLock(gPipelineCreateMutex);
@@ -2962,6 +3152,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
 
     std::vector<uint8_t> vsBytes = desc.vsBytes;
     std::vector<uint8_t> psBytes = desc.psBytes;
+    std::vector<uint8_t> gsBytes = desc.gsBytes;
     // P7 诊断：打印前 2 个真实管线 HLSL（stderr 输出，帮助排查着色器数据流问题）
     {
         static int hlslDump = 0;
@@ -2977,12 +3168,23 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         }
     }
     // 1) HLSL -> DXBC（vs_5_1 / ps_5_1，入口 main）
-    // Iris uses faster SM5.0 FXC path; vanilla keeps SM5.1.
-    const char* vsTarget = desc.irisStyle ? "vs_5_0" : "vs_5_1";
-    const char* psTarget = desc.irisStyle ? "ps_5_0" : "ps_5_1";
-    ComPtr<ID3DBlob> vsBlob, psBlob;
-    if (!compileShaderBytecode(vsBytes, "vertex", vsTarget, vsBlob, err)) return nullptr;
-    if (!compileShaderBytecode(psBytes, "fragment", psTarget, psBlob, err)) return nullptr;
+    // Iris shader packs compile with DXC SM6.0 so full SPIR-V features (wave
+    // ops, NumWorkgroups, structured control flow) translate cleanly; vanilla
+    // pipelines keep the FXC SM5.1 path.
+    ComPtr<ID3DBlob> vsBlob, psBlob, gsBlob;
+    if (desc.irisStyle) {
+        if (!compileShaderBytecodeDxc(vsBytes, "vertex", "vs_6_0", vsBlob, err)) return nullptr;
+        if (!gsBytes.empty()) {
+            if (!compileShaderBytecodeDxc(gsBytes, "geometry", "gs_6_0", gsBlob, err)) return nullptr;
+        }
+        if (!compileShaderBytecodeDxc(psBytes, "fragment", "ps_6_0", psBlob, err)) return nullptr;
+    } else {
+        if (!compileShaderBytecode(vsBytes, "vertex", "vs_5_1", vsBlob, err)) return nullptr;
+        if (!gsBytes.empty()) {
+            if (!compileShaderBytecode(gsBytes, "geometry", "gs_5_1", gsBlob, err)) return nullptr;
+        }
+        if (!compileShaderBytecode(psBytes, "fragment", "ps_5_1", psBlob, err)) return nullptr;
+    }
 
     // 2) root signature：CBV 走 root descriptor（每 draw 直接
     //    SetGraphicsRootConstantBufferView，地址烘焙进命令列表，零描述符堆写入）；
@@ -3370,7 +3572,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     rs.FillMode = (desc.polygonMode == 1) ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
     rs.CullMode = desc.cullEnabled ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
     // MC 前端为逆时针（官方 Vulkan frontFace=CCW），D3D12 默认按顺时针判定，需翻转。
-    rs.FrontCounterClockwise = TRUE;
+    rs.FrontCounterClockwise = desc.flipWinding ? FALSE : TRUE;
     rs.DepthBias = desc.depthBiasConstant != 0.0f
         ? (INT)std::lround(desc.depthBiasConstant) : 0;                    // P6 细化 depthBiasConstant/ScaleFactor
     rs.DepthBiasClamp = 0.0f;
@@ -3383,9 +3585,22 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
 
     // 5) 双 PSO：withDepth 总是创建（DSV=D32_FLOAT，镜像官方 depthAttachmentFormat=126）；
     //    仅当管线无深度状态时再创建 withoutDepth（DSV=UNKNOWN，无深度附件）。
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE psoTopologyType = toTopologyType(desc.topology);
+    bool suppressDraw = false;
+    if (!gsBytes.empty()) {
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE gsType = detectGsInputTopologyType(gsBytes);
+        if (gsType != psoTopologyType) {
+            dbgLog("createGraphicsPipeline: GS input primitive type %d differs from pipeline "
+                "topology type %d; suppressing draws for this pipeline",
+                (int)gsType, (int)psoTopologyType);
+            psoTopologyType = gsType;
+            suppressDraw = true;
+        }
+    }
     auto pipeline = std::make_unique<Dx12Pipeline>();
     pipeline->rootSignature = rootSig;
     pipeline->topology = desc.topology;
+    pipeline->suppressDraw = suppressDraw;
 
     // 记录 per-slot 修正 stride，供 setVertexBuffer 覆盖 Java 传入的错误值。
     for (const auto& ie : inputLayout) {
@@ -3421,6 +3636,10 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         pso.pRootSignature = rootSig.Get();
         pso.VS.pShaderBytecode = vsBlob->GetBufferPointer();
         pso.VS.BytecodeLength = vsBlob->GetBufferSize();
+        if (gsBlob) {
+            pso.GS.pShaderBytecode = gsBlob->GetBufferPointer();
+            pso.GS.BytecodeLength = gsBlob->GetBufferSize();
+        }
         pso.PS.pShaderBytecode = psBlob->GetBufferPointer();
         pso.PS.BytecodeLength = psBlob->GetBufferSize();
         pso.InputLayout.NumElements = (UINT)inputLayout.size();
@@ -3429,7 +3648,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         pso.BlendState = blend;
         pso.RasterizerState = rs;
         pso.DepthStencilState = ds;
-        pso.PrimitiveTopologyType = toTopologyType(desc.topology);
+        pso.PrimitiveTopologyType = psoTopologyType;
         pso.NumRenderTargets = (UINT)numRT;
         for (int i = 0; i < desc.colorCount; ++i) {
             const PipelineDesc::ColorTarget& ct = desc.colorTargets[i];
@@ -4272,6 +4491,7 @@ bool drawIndexedInstanced(CommandContext* ctx, UINT indexCount, UINT instanceCou
     INT startIndexLocation, INT baseVertexLocation, UINT startInstanceLocation, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndexed: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "drawIndexed: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     // P17 诊断：每次 drawIndexed 都记录（验证 GUI pass 是否有实际 draw call）
     // 使用静态计数器区分同一 command list 内的多个 pass（如 512x256 + 854x480）
     static UINT64 lastFence = 0;
@@ -4322,6 +4542,7 @@ bool drawInstanced(CommandContext* ctx, UINT vertexCount, UINT instanceCount,
     UINT firstVertex, UINT startInstanceLocation, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "draw: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "draw: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     DBG_LOG_DEBUG("draw: vertexCount=%u instance=%u firstVertex=%u",
         vertexCount, instanceCount, firstVertex);
     ctx->commandList->DrawInstanced(vertexCount, instanceCount, firstVertex, startInstanceLocation);
@@ -4332,6 +4553,7 @@ bool drawIndexedIndirect(CommandContext* ctx, Dx12Object* commands, long long of
     UINT drawCount, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndexedIndirect: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "drawIndexedIndirect: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     if (!commands || commands->kind != Dx12Object::Kind::Buffer) {
         err = "drawIndexedIndirect: invalid buffer handle"; return false;
     }
@@ -4349,6 +4571,7 @@ bool drawIndexedIndirectCount(CommandContext* ctx, Dx12Object* commands, long lo
     std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndexedIndirectCount: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "drawIndexedIndirectCount: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     if (!commands || commands->kind != Dx12Object::Kind::Buffer) {
         err = "drawIndexedIndirectCount: invalid commands buffer"; return false;
     }
@@ -4372,6 +4595,7 @@ bool drawIndirect(CommandContext* ctx, Dx12Object* commands, long long offset,
     UINT drawCount, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndirect: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "drawIndirect: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     if (!commands || commands->kind != Dx12Object::Kind::Buffer) {
         err = "drawIndirect: invalid buffer handle"; return false;
     }
@@ -6411,10 +6635,11 @@ bool generateMipmaps(CommandContext* ctx, Dx12Object* tex, bool linear,
 }
 
 Dx12ComputePipelineEx* createIrisComputePipeline(const PipelineDesc& desc, std::string& err) {
+    std::lock_guard<std::mutex> pipelineCreateLock(gPipelineCreateMutex);
     if (!ensureDevice(err)) return nullptr;
     std::vector<uint8_t> csBytes = desc.vsBytes;
     ComPtr<ID3DBlob> csBlob;
-    if (!compileShaderBytecode(csBytes, "compute", "cs_5_1", csBlob, err)) return nullptr;
+    if (!compileShaderBytecodeDxc(csBytes, "compute", "cs_6_0", csBlob, err)) return nullptr;
 
     std::vector<uint8_t> cbvRegs;
     std::vector<D3D12_DESCRIPTOR_RANGE> srvRanges, uavRanges, samplerRanges;
@@ -6472,6 +6697,20 @@ Dx12ComputePipelineEx* createIrisComputePipeline(const PipelineDesc& desc, std::
     addTable(uavRanges);
     addTable(samplerRanges);
 
+    // Dedicated root-constant CBV at b15 for gl_NumWorkGroups (uint3).
+    // It is appended after the plan-derived parameters so bindDescriptorsEx
+    // parameter indexing is unchanged; irisComputeDispatch updates it per call.
+    const UINT numWorkgroupsParam = (UINT)params.size();
+    {
+        D3D12_ROOT_PARAMETER p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p.Constants.ShaderRegister = 15;
+        p.Constants.RegisterSpace = 0;
+        p.Constants.Num32BitValues = 3;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    }
+
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
     rsDesc.NumParameters = (UINT)params.size();
     rsDesc.pParameters = params.empty() ? nullptr : params.data();
@@ -6508,6 +6747,7 @@ Dx12ComputePipelineEx* createIrisComputePipeline(const PipelineDesc& desc, std::
     auto pipeline = std::make_unique<Dx12ComputePipelineEx>();
     pipeline->rootSig = rootSig;
     pipeline->pso = pso;
+    pipeline->numWorkgroupsParam = numWorkgroupsParam;
     return pipeline.release();
 }
 
@@ -6525,6 +6765,15 @@ bool irisComputeDispatch(CommandContext* ctx, Dx12ComputePipelineEx* pipeline,
     ctx->commandList->SetComputeRootSignature(pipeline->rootSig.Get());
     ctx->commandList->SetPipelineState(pipeline->pso.Get());
     if (!bindDescriptorsEx(ctx, bindings, true, err)) return false;
+    if (pipeline->numWorkgroupsParam != static_cast<UINT>(-1)) {
+        UINT groups[3] = {
+            (UINT)std::max(0, groupX),
+            (UINT)std::max(0, groupY),
+            (UINT)std::max(0, groupZ),
+        };
+        ctx->commandList->SetComputeRoot32BitConstants(
+            pipeline->numWorkgroupsParam, 3, groups, 0);
+    }
     if (indirect) {
         if (!indirectBuffer || indirectBuffer->kind != Dx12Object::Kind::Buffer ||
             !indirectBuffer->resource) {

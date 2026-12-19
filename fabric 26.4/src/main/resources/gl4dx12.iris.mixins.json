@@ -7,8 +7,7 @@
         "GraphicsBackendMixin",
         "IrisBackendMixin",
         "IrisLimitsMixin",
-        "VulkanShaderFeaturesMixin",
-        "FrameUniformsProjYMixin"
+        "VulkanShaderFeaturesMixin"
     ],
     "injectors": {
         "defaultRequire": 1
