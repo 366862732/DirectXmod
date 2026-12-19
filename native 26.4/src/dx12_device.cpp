@@ -230,9 +230,10 @@ constexpr UINT kDrawHeapPerFrame = kAsyncSyncRingReserve + kAsyncWorkerSlotsPerS
 constexpr UINT kDrawHeapSections = 4;
 constexpr UINT kDrawHeapSize = kDrawHeapPerFrame * kDrawHeapSections;
 // Iris/DX12: transient sampler descriptor ring (separate SAMPLER heap, 2048 max).
-constexpr UINT kDrawSamplerSections = 2;
-constexpr UINT kDrawSamplerPerFrame = 1024;
-constexpr UINT kDrawSamplerHeapSize = kDrawSamplerPerFrame * kDrawSamplerSections; // 试试把硬上限拉到2048
+//改回去，因为上一次提交的1024存在隐患，回退原来的
+constexpr UINT kDrawSamplerPerFrame = 512;
+constexpr UINT kDrawSamplerHeapSize = kDrawSamplerPerFrame * kDrawHeapSections;
+// ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawSamplerPerFrame;
 
 // P33 async：同步 ring 在当前帧段内可用的槽位数。
 // 未开启异步分区（syncRingReserve==0）时同步路径独占整段；开启后每段起始的
@@ -1911,8 +1912,13 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     // fenceValue % 4 保证帧 N+2 写入的半区 ≠ 帧 N/N+1 GPU 正在读的半区。
     ctx->drawHeapSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawHeapPerFrame;
     ctx->nextDrawSlot = 0;
-    ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawSamplerSections) * kDrawSamplerPerFrame;
+    // sampler 堆与 drawHeap 同样按 kDrawHeapSections（4 段）切分，帧 N 与 N+2
+    // 落在不同半区，配合 beginCommandListWithWait 的 fence 等待避免 GPU 正在
+    // 读的段被下一帧重写。每段容量 kDrawSamplerPerFrame（512），总堆 4×512=2048
+    // 正好用满 SAMPLER 堆硬上限。
+    ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawSamplerPerFrame;
     ctx->nextSamplerSlot = 0;
+    ctx->frameSamplerCache.clear();      // ← 新增：每帧清空
     // RTV/DSV 是 CPU-only 描述符堆：命令列表提交时驱动已捕获描述符内容，
     // 双 allocator + value-2 完成等待保证旧命令已结束，可每帧从 0 复用。
     // P24：仅帧级瞬态堆（frameRtvHeap/dsvHeap）每帧清零；rtvHeap 上的
@@ -6299,9 +6305,32 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
             + " cap=" + std::to_string((long long)syncRingCapacity()) + ")";
         return false;
     }
-    if (ctx->nextSamplerSlot + samplerCount > kDrawSamplerPerFrame) {
-        err = "bindDescriptorsEx: sampler descriptor ring exhausted";
-        return false;
+    // ---- 本帧 sampler 组合哈希 + 查缓存 ----
+    uint64_t samplerHash = 1469598103934665603ULL; // FNV-1a offset basis
+    bool samplerCacheHit = false;
+    UINT allocSamplerOffset = ctx->nextSamplerSlot;
+    if (samplerCount > 0) {
+        for (const DrawBinding& b : bindings) {
+            if (b.type == 8) {
+                samplerHash ^= (uint64_t)(uintptr_t)b.sampler;
+                samplerHash *= 1099511628211ULL;
+            }
+        }
+        samplerHash ^= (uint64_t)samplerCount;
+        samplerHash *= 1099511628211ULL;
+        auto it = ctx->frameSamplerCache.find(samplerHash);
+        if (it != ctx->frameSamplerCache.end()) {
+            samplerCacheHit = true;
+            allocSamplerOffset = it->second;
+            ++ctx->samplerCacheHits; //计数器
+        } else {
+            if (ctx->nextSamplerSlot + samplerCount > kDrawSamplerPerFrame) {
+                err = "bindDescriptorsEx: sampler descriptor ring exhausted";
+                return false;
+            }
+            ctx->frameSamplerCache.emplace(samplerHash, allocSamplerOffset);
+            ++ctx->samplerCacheMisses;
+        }
     }
 
     ID3D12DescriptorHeap* heaps[] = { gCtx.drawHeap.Get(), gCtx.drawSamplerHeap.Get() };
@@ -6310,7 +6339,7 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
     const SIZE_T drawBase = (SIZE_T)(ctx->drawHeapSlotBase + ctx->nextDrawSlot) * gCtx.drawInc;
     D3D12_CPU_DESCRIPTOR_HANDLE drawCpu = gCtx.drawHeap->GetCPUDescriptorHandleForHeapStart();
     drawCpu.ptr += drawBase;
-    const SIZE_T samplerBase = (SIZE_T)(ctx->drawSamplerSlotBase + ctx->nextSamplerSlot) * gCtx.samplerInc;
+    const SIZE_T samplerBase = (SIZE_T)(ctx->drawSamplerSlotBase + allocSamplerOffset) * gCtx.samplerInc;
     D3D12_CPU_DESCRIPTOR_HANDLE samplerCpu = gCtx.drawSamplerHeap->GetCPUDescriptorHandleForHeapStart();
     samplerCpu.ptr += samplerBase;
 
@@ -6348,15 +6377,17 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
                 gCtx.device->CopyDescriptorsSimple(1, dst, b.view->cpuHandle,
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 ++srvIdx;
-                D3D12_CPU_DESCRIPTOR_HANDLE sdst{
-                    samplerCpu.ptr + (SIZE_T)samplerIdx * gCtx.samplerInc };
-                if (!b.sampler || b.sampler->kind != Dx12Object::Kind::Sampler ||
-                    b.sampler->cpuHandle.ptr == 0) {
-                    err = "bindDescriptorsEx: missing sampler for dynamic sampler binding";
-                    return false;
+                if (!samplerCacheHit) {
+                    D3D12_CPU_DESCRIPTOR_HANDLE sdst{
+                        samplerCpu.ptr + (SIZE_T)samplerIdx * gCtx.samplerInc };
+                    if (!b.sampler || b.sampler->kind != Dx12Object::Kind::Sampler ||
+                        b.sampler->cpuHandle.ptr == 0) {
+                        err = "bindDescriptorsEx: missing sampler for dynamic sampler binding";
+                        return false;
+                    }
+                    gCtx.device->CopyDescriptorsSimple(1, sdst, b.sampler->cpuHandle,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
                 }
-                gCtx.device->CopyDescriptorsSimple(1, sdst, b.sampler->cpuHandle,
-                    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
                 ++samplerIdx;
                 break;
             }
@@ -6539,7 +6570,20 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
         }
     }
     ctx->nextDrawSlot += srvCount + uavCount;
-    ctx->nextSamplerSlot += samplerCount;
+    if (!samplerCacheHit) {
+        ctx->nextSamplerSlot += samplerCount;
+            if (samplerCount > 0) {
+                const uint64_t total = ctx->samplerCacheHits + ctx->samplerCacheMisses;
+                if (total > 0 && (total % 128) == 0) {
+                    std::fprintf(stderr,
+                        "[sampler-cache] hit=%llu miss=%llu next=%u/%u frames=%llu\n",
+                        (unsigned long long)ctx->samplerCacheHits,
+                        (unsigned long long)ctx->samplerCacheMisses,
+                        ctx->nextSamplerSlot, kDrawSamplerPerFrame,
+                        (unsigned long long)ctx->fenceValue);
+                }
+            }
+    }
 
     auto setTable = [&](UINT rootIndex, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
         if (compute) ctx->commandList->SetComputeRootDescriptorTable(rootIndex, handle);
