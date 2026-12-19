@@ -91,8 +91,8 @@ jobs:
           $dxcDir = Join-Path $env:RUNNER_TEMP 'dxc'
           Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DXC/$ver" -OutFile $nupkg
           Expand-Archive -Path $nupkg -DestinationPath $dxcDir -Force
-          Copy-Item (Join-Path $dxcDir 'bin\x64\dxcompiler.dll') src/main/resources/
-          Copy-Item (Join-Path $dxcDir 'bin\x64\dxil.dll') src/main/resources/
+          Copy-Item (Join-Path $dxcDir 'build\native\bin\x64\dxcompiler.dll') src/main/resources/
+          Copy-Item (Join-Path $dxcDir 'build\native\bin\x64\dxil.dll') src/main/resources/
 
       # 迁移期间编译允许失败，但结果要可见：失败时日志里有 javac 的完整错误。
       - name: Compile
