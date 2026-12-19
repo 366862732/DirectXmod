@@ -28,6 +28,10 @@ Dx12Surface* gActiveSurface = nullptr;  // P18：当前 active surface（渲染�
 namespace {
 
 DeviceContext gCtx;
+// D3D12 pipeline/root-signature creation is serialized: Iris compiles PSOs on
+// worker threads while the render thread may also create pipelines, and the
+// debug-layer/InfoQueue state is not safe for concurrent failures.
+std::mutex gPipelineCreateMutex;
 
 // P6：延迟销毁（官方 queueForDestroy 语义）。D3D12 资源若被一个"打开但
 // 未提交"的命令列表引用（如共享渲染 encoder 长时间打开期间 vanilla 临时
@@ -2953,6 +2957,7 @@ bool compileShaderBytecode(const std::vector<uint8_t>& src, const char* stageNam
 }  // namespace
 
 Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err) {
+    std::lock_guard<std::mutex> pipelineCreateLock(gPipelineCreateMutex);
     if (!ensureDevice(err)) return nullptr;
 
     std::vector<uint8_t> vsBytes = desc.vsBytes;
@@ -3568,6 +3573,7 @@ constexpr UINT kComputeRing = 3;
 
 Dx12ComputePipeline* createComputePipeline(const void* csSource, int csLen,
     int srvCount, int uavCount, int constCount, std::string& err) {
+    std::lock_guard<std::mutex> pipelineCreateLock(gPipelineCreateMutex);
     if (!ensureDevice(err)) return nullptr;
     if (!csSource || csLen <= 0) { err = "createComputePipeline: empty source"; return nullptr; }
     if (srvCount < 0 || uavCount < 0 || srvCount + uavCount > 60) {
