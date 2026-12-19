@@ -199,6 +199,7 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
     private String compileStage(String name, String stageLabel, String source, int shaderKind,
                                 Plan plan, boolean vertex, int[] localSizeOut)
         throws ShaderCompileException {
+        source = rewriteIntegerSamplerReads(source);
         ByteBuffer spirv = compileSpirv(name + "_" + stageLabel, source, shaderKind);
         try {
             if (vertex) {
@@ -611,6 +612,210 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
                 Spvc.spvc_context_destroy(context);
             }
         }
+    }
+
+    private static final Set<String> INTEGER_SAMPLE_FUNCTIONS = Set.of(
+        "texture", "textureLod", "textureGrad", "textureOffset", "textureLodOffset",
+        "texture2D", "texture2DLod", "texture2DOffset", "texture2DLodOffset",
+        "textureGather", "textureGatherOffset");
+
+    private static boolean isIntegerSampleCall(String name) {
+        return INTEGER_SAMPLE_FUNCTIONS.contains(name);
+    }
+
+    /**
+     * FXC's HLSL SM5.0/5.1 has no Sample/SampleLevel on integer textures
+     * (Texture2D&lt;uint&gt;), which SPIRV-Cross rejects unless SM6.7 is used.
+     * Shader packs commonly declare integer render targets as usampler2D and
+     * read them with point-sampled textureLod/textureGather. Rewrite those
+     * reads to texelFetch/Load before compiling to SPIR-V.
+     */
+    private static String rewriteIntegerSamplerReads(String source) {
+        if (source == null || (!source.contains("usampler2D") && !source.contains("isampler2D"))) {
+            return source;
+        }
+        Map<String, Boolean> samplers = new LinkedHashMap<>();
+        Matcher decl = Pattern.compile("\\b(usampler2D|isampler2D)\\s+([A-Za-z_]\\w*)")
+            .matcher(source);
+        while (decl.find()) {
+            samplers.put(decl.group(2), "isampler2D".equals(decl.group(1)));
+        }
+        if (samplers.isEmpty()) {
+            return source;
+        }
+        return rewriteIntegerSamplerReads(source, samplers);
+    }
+
+    private static String rewriteIntegerSamplerReads(String src, Map<String, Boolean> samplers) {
+        StringBuilder out = new StringBuilder(src.length() + 32);
+        int n = src.length();
+        int i = 0;
+        while (i < n) {
+            char c = src.charAt(i);
+            if (c == '/' && i + 1 < n && src.charAt(i + 1) == '/') {
+                int end = src.indexOf('\n', i + 2);
+                if (end < 0) {
+                    end = n;
+                }
+                out.append(src, i, end);
+                i = end;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && src.charAt(i + 1) == '*') {
+                int end = src.indexOf("*/", i + 2);
+                end = end < 0 ? n : end + 2;
+                out.append(src, i, end);
+                i = end;
+                continue;
+            }
+            if (Character.isJavaIdentifierStart(c)) {
+                int start = i++;
+                while (i < n && Character.isJavaIdentifierPart(src.charAt(i))) {
+                    i++;
+                }
+                String ident = src.substring(start, i);
+                int p = i;
+                while (p < n && Character.isWhitespace(src.charAt(p))) {
+                    p++;
+                }
+                if (p < n && src.charAt(p) == '(' && isIntegerSampleCall(ident)) {
+                    int close = findMatchingParen(src, p);
+                    if (close > p) {
+                        List<String> args = splitTopLevelArgs(src.substring(p + 1, close));
+                        if (!args.isEmpty()) {
+                            String target = args.get(0).trim();
+                            Boolean signed = samplers.get(target);
+                            if (signed != null) {
+                                String replacement = integerSampleReplacement(ident, target,
+                                    signed, args, samplers);
+                                if (replacement != null) {
+                                    out.append(replacement);
+                                    i = close + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                out.append(ident);
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static String integerSampleReplacement(String fn, String sampler, boolean signed,
+        List<String> args, Map<String, Boolean> samplers) {
+        if (args.size() < 2) {
+            return null;
+        }
+        String uv = rewriteIntegerSamplerReads(args.get(1).trim(), samplers);
+        String resultType = signed ? "ivec4" : "uvec4";
+        if ("textureGather".equals(fn) || "textureGatherOffset".equals(fn)) {
+            String comp = args.size() > 2
+                ? rewriteIntegerSamplerReads(args.get(2).trim(), samplers) : "0";
+            if ("textureGatherOffset".equals(fn)) {
+                if (args.size() < 3) {
+                    return null;
+                }
+                comp = args.size() > 3
+                    ? rewriteIntegerSamplerReads(args.get(3).trim(), samplers) : "0";
+            }
+            String offset = "ivec2(0)";
+            if ("textureGatherOffset".equals(fn)) {
+                offset = "ivec2(" + rewriteIntegerSamplerReads(args.get(2).trim(), samplers) + ")";
+            }
+            String base = "ivec2(floor((" + uv + ") * vec2(textureSize(" + sampler
+                + ", 0)) - 0.5)) + " + offset;
+            String suffix = componentAccess(comp);
+            return resultType + "("
+                + "texelFetch(" + sampler + ", " + base + " + ivec2(0, 1), 0)" + suffix + ", "
+                + "texelFetch(" + sampler + ", " + base + " + ivec2(1, 1), 0)" + suffix + ", "
+                + "texelFetch(" + sampler + ", " + base + " + ivec2(1, 0), 0)" + suffix + ", "
+                + "texelFetch(" + sampler + ", " + base + " + ivec2(0, 0), 0)" + suffix + ")";
+        }
+        String lod = "0";
+        if (("textureLod".equals(fn) || "texture2DLod".equals(fn)) && args.size() > 2) {
+            lod = "int(" + rewriteIntegerSamplerReads(args.get(2).trim(), samplers) + ")";
+        } else if (("textureLodOffset".equals(fn) || "texture2DLodOffset".equals(fn))
+            && args.size() > 2) {
+            lod = "int(" + rewriteIntegerSamplerReads(args.get(2).trim(), samplers) + ")";
+        }
+        String offset = "ivec2(0)";
+        if ("textureOffset".equals(fn) || "texture2DOffset".equals(fn)) {
+            if (args.size() < 3) {
+                return null;
+            }
+            offset = "ivec2(" + rewriteIntegerSamplerReads(args.get(2).trim(), samplers) + ")";
+        } else if ("textureLodOffset".equals(fn) || "texture2DLodOffset".equals(fn)) {
+            if (args.size() < 4) {
+                return null;
+            }
+            offset = "ivec2(" + rewriteIntegerSamplerReads(args.get(3).trim(), samplers) + ")";
+        }
+        return "texelFetch(" + sampler + ", ivec2(floor((" + uv + ") * vec2(textureSize("
+            + sampler + ", 0)))) + " + offset + ", " + lod + ")";
+    }
+
+    private static String componentAccess(String comp) {
+        return switch (comp.trim()) {
+            case "0" -> ".x";
+            case "1" -> ".y";
+            case "2" -> ".z";
+            case "3" -> ".w";
+            default -> "[int(" + comp + ")]";
+        };
+    }
+
+    private static int findMatchingParen(String src, int open) {
+        int depth = 0;
+        int n = src.length();
+        for (int i = open; i < n; i++) {
+            char c = src.charAt(i);
+            if (c == '/' && i + 1 < n && src.charAt(i + 1) == '/') {
+                int end = src.indexOf('\n', i + 2);
+                i = end < 0 ? n : end;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && src.charAt(i + 1) == '*') {
+                int end = src.indexOf("*/", i + 2);
+                i = end < 0 ? n : end + 1;
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static List<String> splitTopLevelArgs(String inner) {
+        List<String> args = new ArrayList<>();
+        int depth = 0;
+        int start = 0;
+        for (int i = 0; i < inner.length(); i++) {
+            char c = inner.charAt(i);
+            if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                args.add(inner.substring(start, i));
+                start = i + 1;
+            }
+        }
+        String last = inner.substring(start);
+        if (!last.trim().isEmpty() || !args.isEmpty()) {
+            args.add(last);
+        }
+        return args;
     }
 
     private static boolean isFullscreenProgram(String name) {
