@@ -6179,7 +6179,8 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
             int fgMode = 0;
             getFrameGenParams(fgMode, fgWeight, fgFrames);
             ++gFrameGen.realFrameCounter;
-            if (fgMode == 1 && s && !dlssHandledPresent && !ngxDlssIsFgActive()) {
+            if (fgMode == 1 && s && !dlssHandledPresent && !ngxDlssIsFgActive()
+                && ngxDlssIsSoftwareFgActive()) {
                 std::string fgErr;
                 if (!fgEnsure(s, fgErr)) {
                     static bool fgLogged = false;

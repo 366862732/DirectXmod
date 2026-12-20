@@ -132,6 +132,8 @@ constexpr int kMaxDlssFrames = 5;
 
 // 外部超分后端（XeSS）请求捕获：即使 DLSS 关闭也要生成深度/运动矢量。
 std::atomic<bool> gExternalCapture{false};
+// 自研帧生成仅在实际游戏世界帧（非菜单/加载/切维度）启用。
+std::atomic<bool> gSoftwareFgActive{false};
 
 bool gFrameActive = false;
 bool gNotRenderingGameFrames = false;
@@ -1301,6 +1303,14 @@ bool ngxDlssGetSoftwareFgMotion(int slot, NgxDlssFrameMotion& out) {
     if (slot < 0 || slot >= 3) return false;
     out = gFgMotionBindings[slot];
     return out.valid && out.mv != nullptr && out.renderW > 0 && out.renderH > 0;
+}
+
+void ngxDlssSetSoftwareFgActive(bool active) {
+    gSoftwareFgActive.store(active, std::memory_order_relaxed);
+}
+
+bool ngxDlssIsSoftwareFgActive() {
+    return gSoftwareFgActive.load(std::memory_order_relaxed);
 }
 
 void ngxDlssReset() {

@@ -135,15 +135,20 @@ public final class DlssFrameCapture {
         boolean xessSrRequested = cfg.getXessSr() == 1 && xessAvailable;
         boolean srRequested = dlssSrRequested || xessSrRequested;
         boolean fgRequested = cfg.getDlssFg() == 1 && fgAvailable;
-        boolean softwareFgRequested = cfg.isCustomFrameGenActive();
+        boolean notRenderingGameFrames = minecraft.gui.screen() != null;
+        boolean softwareFgRequested = cfg.isCustomFrameGenActive()
+            && minecraft.level != null && !notRenderingGameFrames;
         boolean active = Dx12Device.isInitialized() && Dx12Native.isLoaded()
             && !OfflineRender.active() && (srRequested || fgRequested || softwareFgRequested);
+        if (Dx12Native.isLoaded()) {
+            Dx12Native.dx12SetSoftwareFgActive(softwareFgRequested
+                && Dx12Device.isInitialized() && !OfflineRender.active());
+        }
 
         frameActive = active;
         jitterActive = active && srRequested;
         matricesReady = false;
 
-        boolean notRenderingGameFrames = minecraft.gui.screen() != null;
         if (!active) {
             sampleIndex = 0;
             haveCamera = false;

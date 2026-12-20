@@ -780,6 +780,9 @@ public final class Dx12Native {
     public static native void dx12DlssBeginFrame(boolean active,
         boolean notRenderingGameFrames);
 
+    /** 自研帧生成是否只在真实游戏世界帧启用（菜单/加载/切维度时关闭）。 */
+    public static native void dx12SetSoftwareFgActive(boolean active);
+
     /**
      * 世界渲染完成后捕获深度与相机矩阵，由原生 compute shader 生成运动矢量。
      *

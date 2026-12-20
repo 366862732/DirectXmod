@@ -105,6 +105,8 @@ struct NgxDlssFrameMotion {
 
 void ngxDlssBindSoftwareFgMotion(CommandContext* ctx);
 bool ngxDlssGetSoftwareFgMotion(int slot, NgxDlssFrameMotion& out);
+void ngxDlssSetSoftwareFgActive(bool active);
+bool ngxDlssIsSoftwareFgActive();
 
 // 取当前命令列表槽位本帧的捕获结果；无效（未捕获/槽位不符）返回 false。
 bool ngxDlssGetCapturedInputs(CommandContext* ctx, NgxDlssCapturedInputs& out);
