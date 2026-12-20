@@ -969,6 +969,8 @@ bool blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* srcTex,
         {
             std::string fgErr;
             ngxDlssAfterBlit(ctx, s, fgErr);
+            // 自研帧生成：把本帧捕获的深度/MV 绑定到当前命令槽位。
+            ngxDlssBindSoftwareFgMotion(ctx);
         }
 
         // 6. RENDER_TARGET → PRESENT

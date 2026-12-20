@@ -135,8 +135,9 @@ public final class DlssFrameCapture {
         boolean xessSrRequested = cfg.getXessSr() == 1 && xessAvailable;
         boolean srRequested = dlssSrRequested || xessSrRequested;
         boolean fgRequested = cfg.getDlssFg() == 1 && fgAvailable;
+        boolean softwareFgRequested = cfg.isCustomFrameGenActive();
         boolean active = Dx12Device.isInitialized() && Dx12Native.isLoaded()
-            && !OfflineRender.active() && (srRequested || fgRequested);
+            && !OfflineRender.active() && (srRequested || fgRequested || softwareFgRequested);
 
         frameActive = active;
         jitterActive = active && srRequested;
