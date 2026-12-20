@@ -2689,19 +2689,25 @@ bool beginRenderPass(CommandContext* ctx, Dx12Object* const* colorViews,
     // viewport 始终覆盖整张附件纹理；RenderArea 只作为裁剪区域。
     // 之前把 viewport 设为 RenderArea 子矩形，GuiItemAtlas 的槽位 pass
     // 会把按整张图集投影的物品再压进 32x32 子区域 → 物品图标空白。
+    // viewport 尺寸必须跟随 attachment 的真实 mip slice（TextureAtlas 会对
+    // mipViews[level] 逐级发起 render pass 写入图集 mip；用 mip0 尺寸做 viewport
+    // 会把 mip1+ 只渲染到错误子区域，导致方块贴图/图标采样串图、出现蓝块）。
     UINT targetW = 0, targetH = 0;
     for (int i = 0; i < colorCount; ++i) {
         if (colorViews[i] && colorViews[i]->resource) {
             auto rd = colorViews[i]->resource->GetDesc();
-            targetW = (UINT)rd.Width;
-            targetH = (UINT)rd.Height;
+            int mip = colorMips ? colorMips[i] : 0;
+            if (mip < 0) mip = 0;
+            targetW = std::max(1u, (UINT)rd.Width >> mip);
+            targetH = std::max(1u, (UINT)rd.Height >> mip);
             break;
         }
     }
     if ((targetW == 0 || targetH == 0) && depthView && depthView->resource) {
         auto rd = depthView->resource->GetDesc();
-        targetW = (UINT)rd.Width;
-        targetH = (UINT)rd.Height;
+        int mip = depthMip < 0 ? 0 : depthMip;
+        targetW = std::max(1u, (UINT)rd.Width >> mip);
+        targetH = std::max(1u, (UINT)rd.Height >> mip);
     }
     if (targetW == 0) targetW = (UINT)std::max(1, w);
     if (targetH == 0) targetH = (UINT)std::max(1, h);
