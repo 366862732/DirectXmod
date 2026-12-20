@@ -823,6 +823,12 @@ public final class Dx12Native {
     /** Present the current back buffer (vsync follows the configured mode). */
     public static native void dx12PresentSurface(long surface);
 
+    /**
+     * 填充 {@code out[0] = 实际上屏总帧数}、{@code out[1] = 其中生成帧数}。
+     * 供 F3 / Sodium 的帧率统计把帧生成插值帧计入。
+     */
+    public static native void dx12GetFrameGenStats(long[] out);
+
     /** 返回当前 acquire 的 back buffer 原始资源指针，用于 blit/readback（不依赖缓存）。 */
     public static native long dx12GetBackBufferHandle(long surface);
 

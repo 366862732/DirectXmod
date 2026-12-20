@@ -14,6 +14,7 @@
 #include <dxgi1_2.h>
 #include <dxgi1_4.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -228,6 +229,11 @@ bool createSwapChainForWindow(IDXGIFactory4* factory, ID3D12CommandQueue* queue,
     std::fprintf(stderr, "[dx12] composition swapchain OK (%ux%u)\n", width, height);
     return true;
 }
+
+// 实际上屏帧计数（真实帧 + 帧生成插值帧）；由 presentSurfaceInternal 在
+// Present 成功后递增，供 Java 侧 F3 / Sodium 计算包含生成帧的帧率。
+std::atomic<uint64_t> gPresentedFramesTotal{0};
+std::atomic<uint64_t> gPresentedFramesGenerated{0};
 
 // 取 surface 的 back buffer index 对应的 RTV（blit 后可用；P5 自检不用）。
 }  // namespace
@@ -1034,6 +1040,12 @@ static void presentSurfaceInternal(Dx12Surface* s, bool immediate) {
             (int)s->currentImageIndex, syncInterval, flags, (int)s->allowTearing, (int)s->suboptimal);
     }
     HRESULT hr = s->swapChain->Present(syncInterval, flags);
+    if (SUCCEEDED(hr)) {
+        gPresentedFramesTotal.fetch_add(1, std::memory_order_relaxed);
+        if (immediate) {
+            gPresentedFramesGenerated.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     // present 后 backbuffer 所有权已释放（vanilla 每帧 acquire->blit->present，
     // 若此处不重置，configureSurface 的 ResizeBuffers 会误以为仍有 acquired
     // backbuffer 而返回 DXGI_ERROR_NOT_CURRENTLY_AVAILABLE -> 画面冻结）。
@@ -1060,6 +1072,11 @@ void presentSurface(Dx12Surface* s) {
 
 void presentSurfaceInterpolated(Dx12Surface* s) {
     presentSurfaceInternal(s, true);
+}
+
+void getPresentedFrameStats(uint64_t& totalPresented, uint64_t& generatedPresented) {
+    totalPresented = gPresentedFramesTotal.load(std::memory_order_relaxed);
+    generatedPresented = gPresentedFramesGenerated.load(std::memory_order_relaxed);
 }
 
 void destroySurface(Dx12Surface* s) {

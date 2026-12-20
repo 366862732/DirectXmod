@@ -264,6 +264,16 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12PresentSurface(
     // OCCLUDED/MODE_CHANGED 导致 MC 误判 suboptimal 的根因）。
 }
 
+// 填充 [totalPresented, generatedPresented]：实际上屏帧计数，含帧生成插值帧。
+JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetFrameGenStats(
+    JNIEnv* env, jclass, jlongArray out) {
+    if (!out || env->GetArrayLength(out) < 2) return;
+    uint64_t total = 0, generated = 0;
+    getPresentedFrameStats(total, generated);
+    jlong values[2] = { (jlong)total, (jlong)generated };
+    env->SetLongArrayRegion(out, 0, 2, values);
+}
+
 // 返回当前 acquire 的 back buffer 原始资源指针，供 Java 侧直接 blit/readback。
 JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetBackBufferHandle(
     JNIEnv*, jclass, jlong surface) {

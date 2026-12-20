@@ -870,6 +870,8 @@ void presentSurface(Dx12Surface* s);
 // 帧生成专用：插值帧立刻上屏（syncInterval=0，允许 tearing 时带 ALLOW_TEARING），
 // 避免每个真实帧占用两个垂直同步周期导致帧率减半。
 void presentSurfaceInterpolated(Dx12Surface* s);
+// 实际上屏帧计数（包含真实帧与帧生成插值帧），供 F3 / Sodium 统计生成帧。
+void getPresentedFrameStats(uint64_t& totalPresented, uint64_t& generatedPresented);
 void destroySurface(Dx12Surface* s);
 // 仅清理表面，不调用 deviceWaitIdle（供 C++ 内部调用，在 render thread 已停止后使用）
 void destroySurfaceNoWaitIdle(Dx12Surface* s);
