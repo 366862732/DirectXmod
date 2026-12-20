@@ -5939,6 +5939,62 @@ void getFrameGenParams(int& mode, float& weight, int& frames) {
     frames = gFrameGenFrames;
 }
 
+// Present 节拍：把一帧生成的 N 张图按真实帧周期均匀铺开。实测周期用 EMA
+// 平滑；周期异常（加载/暂停/切场景）时忽略并重置。只影响呈现时刻，不改
+// F3/Sodium 的生成帧计数。
+namespace {
+std::chrono::steady_clock::time_point gPaceLastStart{};
+bool gPaceHaveLast = false;
+uint64_t gPaceEmaNs = 0;
+uint64_t gPaceStartNs = 0;
+uint64_t gPaceSlotNs = 0;
+
+inline uint64_t steadyNowNs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+void beginFrameGenPacing(int totalPresents) {
+    uint64_t now = steadyNowNs();
+    if (gPaceHaveLast) {
+        uint64_t dt = now - gPaceStartNs;
+        // 只接受正常游戏帧间隔；加载/切场景的大间隔直接丢弃并重置，且把
+        // 周期上限压在 40ms（6x 时最长铺开 33ms），远低于主线程 100ms
+        // waitForPendingPresents 超时阈值，避免把主线程卡到超时后抢锁。
+        if (dt > 500'000ULL && dt < 50'000'000ULL) {
+            gPaceEmaNs = gPaceEmaNs == 0
+                ? dt
+                : (gPaceEmaNs * 7ULL + dt * 3ULL) / 10ULL;
+            if (gPaceEmaNs > 40'000'000ULL) gPaceEmaNs = 40'000'000ULL;
+        } else if (dt >= 50'000'000ULL) {
+            gPaceEmaNs = 0;
+        }
+    }
+    gPaceLastStart = std::chrono::steady_clock::now();
+    gPaceHaveLast = true;
+    gPaceStartNs = now;
+    int slots = std::max(1, totalPresents);
+    gPaceSlotNs = gPaceEmaNs > 0 ? gPaceEmaNs / (uint64_t)slots : 0;
+}
+
+void paceFrameGenPresent(int index) {
+    if (index <= 0 || gPaceSlotNs == 0) return;
+    uint64_t target = gPaceStartNs + (uint64_t)index * gPaceSlotNs;
+    for (;;) {
+        if (!gRenderRunning) return;
+        uint64_t now = steadyNowNs();
+        if (now >= target) return;
+        uint64_t rem = target - now;
+        if (rem > 2'000'000ULL) {
+            std::this_thread::sleep_for(std::chrono::microseconds((rem - 1'000'000ULL) / 1000ULL));
+        } else if (rem > 120'000ULL) {
+            std::this_thread::yield();
+        }
+        // 最后 ~120us 自旋，保持亚毫秒级均匀间隔。
+    }
+}
+
 void destroyFrameGenResources() {
     fgReleaseHistory();
     if (gFrameGen.ctx) {
@@ -6154,11 +6210,13 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
             const int count = std::max(1, std::min(5, fgFrames));
             bool anyPresented = false;
             bool genOk = true;
+            beginFrameGenPacing(count + 1);
             // 多张生成帧在 prev -> cur 之间均匀分布，配置权重作为中心相位。
             for (int i = 1; i <= count; ++i) {
                 const float phase = (float)i - 0.5f * (float)(count + 1);
                 float t = fgWeight + phase / (float)(count + 1);
                 t = std::max(0.0f, std::min(1.0f, t));
+                paceFrameGenPresent(i - 1);
                 int fgIdx = -1;
                 std::string fgErr;
                 if (!fgDraw(fgSurface, t, hasFgMotion ? &fgMotion : nullptr,
@@ -6175,6 +6233,7 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
             if (genOk) {
                 // 真实帧已经由 fgCapture 保存在 hist[filledIndex]；这里以 weight=1
                 // 精确复现当前真实帧，按正常 Present（遵循 vsync）呈现，不丢真实帧。
+                paceFrameGenPresent(count);
                 int realIdx = -1;
                 std::string fgErr;
                 if (fgDraw(fgSurface, 1.0f, nullptr, submitSlot, realIdx, fgErr)) {

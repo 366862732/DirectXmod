@@ -1167,7 +1167,9 @@ bool presentGeneratedFrames(Dx12Surface* s, CommandContext* mainCtx,
     // blitSurface 中复制到 sr.real，因此直接覆盖是安全的。后续每一张都需要
     // acquire 下一个 backbuffer（Present 会同步轮转 DXGI 索引）。
     bool presentedAny = false;
+    beginFrameGenPacing(pending.count + 1);
     for (int i = 0; i < pending.count; ++i) {
+        paceFrameGenPresent(i);
         int idx = -1;
         std::string e;
         if (!copyToBackbuffer(s, sr.gen[i].Get(), i > 0, idx, e)) {
@@ -1180,6 +1182,7 @@ bool presentGeneratedFrames(Dx12Surface* s, CommandContext* mainCtx,
     }
 
     // 最后呈现保留的真实帧（生成帧在前，真实帧在最后，符合 DLSS-G 指南）。
+    paceFrameGenPresent(pending.count);
     int idx = -1;
     std::string e;
     if (!copyToBackbuffer(s, sr.real.Get(), true, idx, e)) {
