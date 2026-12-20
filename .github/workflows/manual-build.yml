@@ -246,14 +246,7 @@ jobs:
           $buildFile = 'legacy-26.2/fabric/build.gradle'
           $buildText = Get-Content $buildFile -Raw
           $buildText = [regex]::Replace($buildText, '(?m)^repositories \{\r?$', "repositories {`n    maven {`n        name = 'Minecraft Libraries'`n        url = 'https://libraries.minecraft.net/'`n    }")
-          $repoOverride = @'
-
-repositories.configureEach {
-    if (name == 'MavenCentralLWJGL') {
-        url = 'https://libraries.minecraft.net/'
-    }
-}
-'@
+          $repoOverride = "`nrepositories.configureEach {`n    if (name == 'MavenCentralLWJGL') {`n        url = 'https://libraries.minecraft.net/'`n    }`n}`n"
           $buildText = $buildText.Replace("`nloom {", "$repoOverride`nloom {")
           Set-Content -Path $buildFile -Value $buildText -NoNewline -Encoding utf8
           $env:JAVA_HOME = "${{ env.JAVA_HOME }}"
