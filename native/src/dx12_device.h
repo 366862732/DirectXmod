@@ -309,6 +309,10 @@ struct CommandContext {
     // Iris/DX12: per-frame transient sampler ring.
     UINT drawSamplerSlotBase = 0;
     UINT nextSamplerSlot = 0;
+    // Iris/DX12: 每帧 sampler 组合缓存（key=sampler 句柄 FNV-1a 哈希，value=槽位偏移）。
+    uint64_t samplerCacheHits = 0;
+    uint64_t samplerCacheMisses = 0;
+    std::unordered_map<uint64_t, UINT> frameSamplerCache;
 
     // P33 async：记录上一次 submitCommandList 写入的 queue fence 值。
     // beginCommandListWithWait 据此等待 GPU 完成上一帧后再 Reset allocator，

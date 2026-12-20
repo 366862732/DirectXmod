@@ -1912,6 +1912,7 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     ctx->nextDrawSlot = 0;
     ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawSamplerPerFrame;
     ctx->nextSamplerSlot = 0;
+    ctx->frameSamplerCache.clear();
     // RTV/DSV 是 CPU-only 描述符堆：命令列表提交时驱动已捕获描述符内容，
     // 双 allocator + value-2 完成等待保证旧命令已结束，可每帧从 0 复用。
     // P24：仅帧级瞬态堆（frameRtvHeap/dsvHeap）每帧清零；rtvHeap 上的
@@ -6298,9 +6299,32 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
             + " cap=" + std::to_string((long long)syncRingCapacity()) + ")";
         return false;
     }
-    if (ctx->nextSamplerSlot + samplerCount > kDrawSamplerPerFrame) {
-        err = "bindDescriptorsEx: sampler descriptor ring exhausted";
-        return false;
+    // Iris/DX12: 本帧 sampler 组合缓存。同组 sampler 复用槽位，不推进 nextSamplerSlot。
+    uint64_t samplerHash = 1469598103934665603ULL;
+    bool samplerCacheHit = false;
+    UINT allocSamplerOffset = ctx->nextSamplerSlot;
+    if (samplerCount > 0) {
+        for (const DrawBinding& b : bindings) {
+            if (b.type == 8) {
+                samplerHash ^= (uint64_t)(uintptr_t)b.sampler;
+                samplerHash *= 1099511628211ULL;
+            }
+        }
+        samplerHash ^= (uint64_t)samplerCount;
+        samplerHash *= 1099511628211ULL;
+        auto it = ctx->frameSamplerCache.find(samplerHash);
+        if (it != ctx->frameSamplerCache.end()) {
+            samplerCacheHit = true;
+            allocSamplerOffset = it->second;
+            ++ctx->samplerCacheHits;
+        } else {
+            if (ctx->nextSamplerSlot + samplerCount > kDrawSamplerPerFrame) {
+                err = "bindDescriptorsEx: sampler descriptor ring exhausted";
+                return false;
+            }
+            ctx->frameSamplerCache.emplace(samplerHash, allocSamplerOffset);
+            ++ctx->samplerCacheMisses;
+        }
     }
 
     ID3D12DescriptorHeap* heaps[] = { gCtx.drawHeap.Get(), gCtx.drawSamplerHeap.Get() };
@@ -6309,7 +6333,7 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
     const SIZE_T drawBase = (SIZE_T)(ctx->drawHeapSlotBase + ctx->nextDrawSlot) * gCtx.drawInc;
     D3D12_CPU_DESCRIPTOR_HANDLE drawCpu = gCtx.drawHeap->GetCPUDescriptorHandleForHeapStart();
     drawCpu.ptr += drawBase;
-    const SIZE_T samplerBase = (SIZE_T)(ctx->drawSamplerSlotBase + ctx->nextSamplerSlot) * gCtx.samplerInc;
+    const SIZE_T samplerBase = (SIZE_T)(ctx->drawSamplerSlotBase + allocSamplerOffset) * gCtx.samplerInc;
     D3D12_CPU_DESCRIPTOR_HANDLE samplerCpu = gCtx.drawSamplerHeap->GetCPUDescriptorHandleForHeapStart();
     samplerCpu.ptr += samplerBase;
 
@@ -6347,15 +6371,17 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
                 gCtx.device->CopyDescriptorsSimple(1, dst, b.view->cpuHandle,
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 ++srvIdx;
-                D3D12_CPU_DESCRIPTOR_HANDLE sdst{
-                    samplerCpu.ptr + (SIZE_T)samplerIdx * gCtx.samplerInc };
-                if (!b.sampler || b.sampler->kind != Dx12Object::Kind::Sampler ||
-                    b.sampler->cpuHandle.ptr == 0) {
-                    err = "bindDescriptorsEx: missing sampler for dynamic sampler binding";
-                    return false;
+                if (!samplerCacheHit) {
+                    D3D12_CPU_DESCRIPTOR_HANDLE sdst{
+                        samplerCpu.ptr + (SIZE_T)samplerIdx * gCtx.samplerInc };
+                    if (!b.sampler || b.sampler->kind != Dx12Object::Kind::Sampler ||
+                        b.sampler->cpuHandle.ptr == 0) {
+                        err = "bindDescriptorsEx: missing sampler for dynamic sampler binding";
+                        return false;
+                    }
+                    gCtx.device->CopyDescriptorsSimple(1, sdst, b.sampler->cpuHandle,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
                 }
-                gCtx.device->CopyDescriptorsSimple(1, sdst, b.sampler->cpuHandle,
-                    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
                 ++samplerIdx;
                 break;
             }
@@ -6538,7 +6564,9 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
         }
     }
     ctx->nextDrawSlot += srvCount + uavCount;
-    ctx->nextSamplerSlot += samplerCount;
+    if (!samplerCacheHit) {
+        ctx->nextSamplerSlot += samplerCount;
+    }
 
     auto setTable = [&](UINT rootIndex, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
         if (compute) ctx->commandList->SetComputeRootDescriptorTable(rootIndex, handle);
