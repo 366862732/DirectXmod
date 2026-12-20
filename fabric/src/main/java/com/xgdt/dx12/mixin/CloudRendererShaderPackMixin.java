@@ -1,7 +1,9 @@
 package com.xgdt.dx12.mixin;
 
+import com.mojang.renderpearl.api.commands.RenderPass;
 import com.xgdt.dx12.shaderpack.ShaderPack;
 import com.xgdt.dx12.shaderpack.ShaderPackManager;
+import net.minecraft.client.CloudStatus;
 import net.minecraft.client.renderer.CloudRenderer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,7 +26,8 @@ public class CloudRendererShaderPackMixin {
     private static int calls;
 
     @Inject(method = "render", at = @At("HEAD"), cancellable = true, remap = false)
-    private void dx12_suppressVanillaClouds(CallbackInfo ci) {
+    private void dx12_suppressVanillaClouds(CloudStatus status, RenderPass pass,
+                                            CallbackInfo ci) {
         ShaderPack pack = ShaderPackManager.getInstance().activeIfEnabled();
         boolean replace = pack != null && pack.manifest().replacesVanillaSky();
         if (calls++ % 120 == 0) {

@@ -1,7 +1,7 @@
 package com.xgdt.dx12.dx12;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.textures.GpuTexture;
+import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.xgdt.dx12.config.Dx12Config;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;

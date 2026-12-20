@@ -1,10 +1,9 @@
 package com.xgdt.dx12.mixin;
 
-import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.xgdt.dx12.dx12.DlssFrameCapture;
 import com.xgdt.dx12.dx12.Dx12Device;
 import com.xgdt.dx12.dx12.Dx12LodRenderer;
-import com.xgdt.dx12.dx12.Dx12ShaderPackRenderer;
 import com.xgdt.dx12.dx12.OfflineRender;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.renderer.GameRenderer;
@@ -37,8 +36,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class GameRendererShaderPackMixin {
 
     @Inject(method = "extractCamera", at = @At("TAIL"), remap = false)
-    private void dx12_offlineRenderJitter(DeltaTracker deltaTracker, float worldPartialTicks,
-                                          float cameraEntityPartialTicks, CallbackInfo ci) {
+    private void dx12_offlineRenderJitter(DeltaTracker deltaTracker, float partialTicks,
+                                          CallbackInfo ci) {
         OfflineRender.beginFrame();
     }
 
@@ -47,8 +46,7 @@ public class GameRendererShaderPackMixin {
      * 放在 render HEAD，早于 resize / 清屏 / 世界渲染。
      */
     @Inject(method = "render", at = @At("HEAD"), remap = false)
-    private void dx12_dlssBeginFrame(DeltaTracker deltaTracker, boolean advanceGameTime,
-                                     CallbackInfo ci) {
+    private void dx12_dlssBeginFrame(CallbackInfo ci) {
         DlssFrameCapture.beginFrame();
     }
 
@@ -60,7 +58,7 @@ public class GameRendererShaderPackMixin {
         method = "renderLevel",
         at = @At(
             value = "INVOKE",
-            target = "Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;getBuffer(Lorg/joml/Matrix4f;)Lcom/mojang/blaze3d/buffers/GpuBufferSlice;"
+            target = "Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;getBuffer(Lorg/joml/Matrix4f;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
         ),
         remap = false
     )
@@ -74,7 +72,7 @@ public class GameRendererShaderPackMixin {
         method = "renderLevel",
         at = @At(
             value = "INVOKE",
-            target = "Lnet/minecraft/client/renderer/LevelRenderer;render(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;Lnet/minecraft/client/DeltaTracker;ZLnet/minecraft/client/renderer/state/level/CameraRenderState;Lorg/joml/Matrix4fc;Lcom/mojang/blaze3d/buffers/GpuBufferSlice;Lorg/joml/Vector4f;Z)V",
+            target = "Lnet/minecraft/client/renderer/LevelRenderer;render(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;ZLnet/minecraft/client/renderer/state/level/CameraRenderState;Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;Z)V",
             shift = At.Shift.AFTER
         ),
         remap = false
@@ -87,6 +85,5 @@ public class GameRendererShaderPackMixin {
         // 再补远视距 LOD（只读深度做遮挡、自身写深度），最后执行光影 pass 链。
         DlssFrameCapture.captureWorldDepth();
         Dx12LodRenderer.getInstance().renderFrame();
-        Dx12ShaderPackRenderer.getInstance().renderFrame();
     }
 }

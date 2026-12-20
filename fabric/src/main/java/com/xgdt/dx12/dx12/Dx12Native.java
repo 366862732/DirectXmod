@@ -49,6 +49,14 @@ public final class Dx12Native {
             Files.createDirectories(dllDir);
             Path dllPath = dllDir.resolve(libName);
 
+            // DXC runtime DLLs sit next to dx12_mc.dll; extract them if bundled.
+            extractResourceIfChanged("dxil.dll", dllDir.resolve("dxil.dll"));
+            extractResourceIfChanged("dxcompiler.dll", dllDir.resolve("dxcompiler.dll"));
+            // Keep NGX runtime versions matched to the SDK headers; the driver's
+            // older nvngx_dlssg.dll rejects newer DLSS-G evaluation parameters.
+            extractResourceIfChanged("nvngx_dlssg.dll", dllDir.resolve("nvngx_dlssg.dll"));
+            extractResourceIfChanged("nvngx_dlss.dll", dllDir.resolve("nvngx_dlss.dll"));
+
             // 与 JAR 内资源做**内容比对**：只有本地文件与 JAR 内字节完全相同时才
             // 跳过提取，否则一律用 JAR 里的 DLL 覆盖本地。
             // 早期用「本地 mtime 更新 且 大小相同」判定，但 JAR 条目时间戳固定为
@@ -87,6 +95,26 @@ public final class Dx12Native {
             System.out.println("[dx12] 诊断 WHITE 着色器注入已关闭，如需开启请设置环境变量 DX12_DIAG_WHITE=1");
         } catch (Exception e) {
             System.err.println("[dx12] Failed to load native library: " + e.getMessage());
+        }
+    }
+
+    private static void extractResourceIfChanged(String name, Path target) {
+        try (InputStream in = Dx12Native.class.getResourceAsStream("/" + name)) {
+            if (in == null) return;
+            byte[] jarBytes = in.readAllBytes();
+            if (Files.exists(target)) {
+                try {
+                    byte[] localBytes = Files.readAllBytes(target);
+                    if (java.util.Arrays.equals(jarBytes, localBytes)) {
+                        return;
+                    }
+                } catch (Exception ignored) {
+                    // Fall through and overwrite.
+                }
+            }
+            Files.write(target, jarBytes);
+        } catch (Exception e) {
+            System.err.println("[dx12] Failed to extract " + name + ": " + e.getMessage());
         }
     }
 
@@ -596,8 +624,43 @@ public final class Dx12Native {
      */
     public static native long dx12CreateGraphicsPipeline(ByteBuffer desc);
 
+    /** Last error from dx12CreateGraphicsPipeline on the calling thread. */
+    public static native String dx12GetLastGraphicsPipelineError();
+
     /** Destroy a pipeline created by {@link #dx12CreateGraphicsPipeline}. */
     public static native void dx12DestroyPipeline(long pipeline);
+
+    // -----------------------------------------------------------------------
+    // Iris/DX12 extensions
+    // -----------------------------------------------------------------------
+
+    /** Create a sampler with full filter/mip/comparison control (Iris sampler description). */
+    public static native long dx12CreateSamplerEx(int addressMode, int minLinear,
+        int magLinear, int mipLinear, int mipmapped, int comparison, float maxLod);
+
+    /** Extended descriptor binding supporting dynamic samplers, raw SSBOs and storage images. */
+    public static native boolean dx12PushDescriptorsEx(long ctx, int[] types,
+        long[] buffers, long[] offsets, long[] lengths, int[] texelFormats,
+        long[] views, long[] samplers);
+
+    /** Dynamic viewport (top-left origin). */
+    public static native void dx12SetViewport(long ctx, int x, int y, int width, int height);
+
+    /** Generate a simple mip chain for a texture. */
+    public static native void dx12GenerateMipmaps(long ctx, long texture, boolean linear);
+
+    /** Create a generic compute pipeline from a packed descriptor (cs bytes + entries). */
+    public static native long dx12CreateComputePipelineEx(ByteBuffer desc);
+
+    /** Destroy a compute pipeline created by {@link #dx12CreateComputePipelineEx}. */
+    public static native void dx12DestroyComputePipelineEx(long pipeline);
+
+    /** Dispatch a generic compute pipeline with extended bindings. */
+    public static native boolean dx12IrisComputeDispatch(long ctx, long pipeline,
+        int[] types, long[] buffers, long[] offsets, long[] lengths,
+        int[] texelFormats, long[] views, long[] samplers,
+        boolean indirect, long indirectBuffer, long indirectOffset,
+        int groupX, int groupY, int groupZ);
 
     // -----------------------------------------------------------------------
     // P69: compute pipeline（GPU 侧几何生成）
@@ -680,10 +743,11 @@ public final class Dx12Native {
     /**
      * 帧生成参数推送（自研帧间线性插值，非 NVIDIA DLSS-G）。
      *
-     * @param mode   0 = 关闭，1 = 开启（每个真实帧后额外 present 一帧插值帧）
+     * @param mode   0 = 关闭，1 = 开启（每个真实帧后额外 present 插值帧）
      * @param weight 0..1 插值权重（越大越靠近当前真实帧）
+     * @param frames 每个真实帧额外生成的帧数（1..5，即 2x..6x）
      */
-    public static native void dx12SetFrameGenParams(int mode, float weight);
+    public static native void dx12SetFrameGenParams(int mode, float weight, int frames);
 
     /**
      * NGX（DLSS）配置推送。设备创建后调用一次；两个 ID 都为空时原生侧只记日志，
@@ -758,6 +822,12 @@ public final class Dx12Native {
 
     /** Present the current back buffer (vsync follows the configured mode). */
     public static native void dx12PresentSurface(long surface);
+
+    /**
+     * 填充 {@code out[0] = 实际上屏总帧数}、{@code out[1] = 其中生成帧数}。
+     * 供 F3 / Sodium 的帧率统计把帧生成插值帧计入。
+     */
+    public static native void dx12GetFrameGenStats(long[] out);
 
     /** 返回当前 acquire 的 back buffer 原始资源指针，用于 blit/readback（不依赖缓存）。 */
     public static native long dx12GetBackBufferHandle(long surface);

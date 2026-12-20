@@ -20,6 +20,7 @@ public class Dx12Config {
     private static final String KEY_UPSCALE_MODE = "upscale_mode";
     private static final String KEY_UPSCALE_SHARPNESS = "upscale_sharpness";
     private static final String KEY_FRAME_GEN = "frame_gen";
+    private static final String KEY_FRAME_GEN_FRAMES = "frame_gen_frames";
     private static final String KEY_FRAME_GEN_STRENGTH = "frame_gen_strength";
     private static final String KEY_NGX_APP_ID = "ngx_app_id";
     private static final String KEY_NGX_PROJECT_ID = "ngx_project_id";
@@ -42,6 +43,8 @@ public class Dx12Config {
     private static final String KEY_HZB = "hzb";
     /** 近圈 1 方块精度的半径（方块，384..1024）。 */
     private static final String KEY_LOD_NEAR = "lod_near_detail";
+    /** 是否优先使用 DX12 后端：0 = 尊重原版 graphics backend 设置。 */
+    private static final String KEY_PREFER_DX12 = "prefer_dx12";
 
     /** LOD 距离滑块的下限（区块）。 */
     public static final int LOD_DISTANCE_MIN = 32;
@@ -59,8 +62,10 @@ public class Dx12Config {
     private int upscaleMode = 0;
     /** CAS 锐化强度（0..100）。 */
     private int upscaleSharpness = 60;
-    /** 帧生成开关：0 = 关闭，1 = 开启（每个真实帧后再显示一帧插值帧）。 */
+    /** 帧生成开关：0 = 关闭，1 = 开启（每个真实帧后再显示插值帧）。 */
     private int frameGen = 0;
+    /** 自研插帧每个真实帧额外生成的帧数：1..5（即 2x..6x）。 */
+    private int frameGenFrames = 1;
     /** 插值帧权重（0..100）：越大越靠近当前真实帧。 */
     private int frameGenStrength = 50;
     /** NVIDIA NGX（DLSS）Application ID：NVIDIA 分配的十进制数字，留空则 DLSS 通道关闭。 */
@@ -75,7 +80,7 @@ public class Dx12Config {
     private int dlssPreset = 11;
     /** DLSS 帧生成开关：0 = 关闭，1 = 开启。 */
     private int dlssFg = 0;
-    /** 每个真实帧额外生成的帧数：1=2x, 2=3x, 3=4x。 */
+    /** 每个真实帧额外生成的帧数：1=2x, 2=3x, 3=4x, 4=5x, 5=6x。 */
     private int dlssFgFrames = 1;
     /** Intel XeSS 超分开关：0 = 关闭，1 = 开启（与 DLSS 超分互斥）。 */
     private int xessSr = 0;
@@ -100,6 +105,13 @@ public class Dx12Config {
      * 几何移进显存后余量很足，默认从 640 提到 768（接近 Voxy 的 770m）。
      */
     private int lodNearDetail = 768;
+    /**
+     * 是否优先使用 DX12 后端。26.4 的 options.txt 默认写的是
+     * {@code preferredGraphicsBackend:"vulkan"}，如果照原版顺序就会永远先起 Vulkan，
+     * DX12 后端根本没机会接管。默认 1：后端列表里永远先试 DX12，失败才回退原版顺序；
+     * 设成 0 则完全尊重原版设置。
+     */
+    private int preferDx12 = 1;
 
     private Dx12Config() {
         configPath = Path.of(System.getProperty("user.dir"), FILE_NAME);
@@ -150,6 +162,14 @@ public class Dx12Config {
     public void setFrameGen(int enabled) {
         this.frameGen = enabled == 1 ? 1 : 0;
         props.setProperty(KEY_FRAME_GEN, String.valueOf(this.frameGen));
+        save();
+    }
+
+    public int getFrameGenFrames() { return frameGenFrames; }
+
+    public void setFrameGenFrames(int frames) {
+        this.frameGenFrames = Math.max(1, Math.min(5, frames));
+        props.setProperty(KEY_FRAME_GEN_FRAMES, String.valueOf(this.frameGenFrames));
         save();
     }
 
@@ -208,7 +228,7 @@ public class Dx12Config {
     public int getDlssFgFrames() { return dlssFgFrames; }
 
     public void setDlssFgFrames(int frames) {
-        this.dlssFgFrames = Math.max(1, Math.min(3, frames));
+        this.dlssFgFrames = Math.max(1, Math.min(5, frames));
         props.setProperty(KEY_DLSS_FG_FRAMES, String.valueOf(this.dlssFgFrames));
         save();
     }
@@ -263,6 +283,15 @@ public class Dx12Config {
         props.setProperty(KEY_PROF, String.valueOf(this.prof));
         com.xgdt.dx12.dx12.Dx12RenderProf.ENABLED =
             com.xgdt.dx12.dx12.Dx12Native.PROF || this.prof == 1;
+        save();
+    }
+
+    /** 是否优先使用 DX12 后端。 */
+    public boolean isPreferDx12() { return preferDx12 == 1; }
+
+    public void setPreferDx12(int enabled) {
+        this.preferDx12 = enabled == 1 ? 1 : 0;
+        props.setProperty(KEY_PREFER_DX12, String.valueOf(this.preferDx12));
         save();
     }
 
@@ -360,6 +389,8 @@ public class Dx12Config {
                 upscaleMode = parseInt(props.getProperty(KEY_UPSCALE_MODE, "0"), 0);
                 upscaleSharpness = parseInt(props.getProperty(KEY_UPSCALE_SHARPNESS, "60"), 60);
                 frameGen = parseInt(props.getProperty(KEY_FRAME_GEN, "0"), 0);
+                frameGenFrames = Math.max(1, Math.min(5,
+                    parseInt(props.getProperty(KEY_FRAME_GEN_FRAMES, "1"), 1)));
                 frameGenStrength = parseInt(props.getProperty(KEY_FRAME_GEN_STRENGTH, "50"), 50);
                 ngxAppId = props.getProperty(KEY_NGX_APP_ID, "").trim();
                 ngxProjectId = props.getProperty(KEY_NGX_PROJECT_ID, "").trim();
@@ -372,7 +403,7 @@ public class Dx12Config {
                     dlssPreset = 11;
                 }
                 dlssFg = parseInt(props.getProperty(KEY_DLSS_FG, "0"), 0) == 1 ? 1 : 0;
-                dlssFgFrames = Math.max(1, Math.min(3,
+                dlssFgFrames = Math.max(1, Math.min(5,
                     parseInt(props.getProperty(KEY_DLSS_FG_FRAMES, "1"), 1)));
                 xessSr = parseInt(props.getProperty(KEY_XESS_SR, "0"), 0) == 1 ? 1 : 0;
                 xessQuality = Math.max(0, Math.min(4,
@@ -386,14 +417,15 @@ public class Dx12Config {
                 lodCache = parseInt(props.getProperty(KEY_LOD_CACHE, "1"), 1) == 1 ? 1 : 0;
                 prof = parseInt(props.getProperty(KEY_PROF, "0"), 0) == 1 ? 1 : 0;
                 hzb = parseInt(props.getProperty(KEY_HZB, "1"), 1) == 1 ? 1 : 0;
+                preferDx12 = parseInt(props.getProperty(KEY_PREFER_DX12, "1"), 1) == 1 ? 1 : 0;
                 lodNearDetail = Math.max(384, Math.min(1024,
                     parseInt(props.getProperty(KEY_LOD_NEAR, "768"), 768)));
                 com.xgdt.dx12.dx12.Dx12RenderProf.ENABLED =
                     com.xgdt.dx12.dx12.Dx12Native.PROF || prof == 1;
-                LOGGER.info("[dx12-wm] Config loaded: aa_mode={} render_scale={} upscale_mode={} frame_gen={} ngx={} dlss_sr={} dlss_quality={} dlss_fg={} xess_sr={} xess_quality={} lod={} lod_distance={} lod_quality={} lod_cache={} hzb={}",
-                    aaMode, renderScale, upscaleMode, frameGen,
+                LOGGER.info("[dx12-wm] Config loaded: aa_mode={} render_scale={} upscale_mode={} frame_gen={} frame_gen_frames={} ngx={} dlss_sr={} dlss_quality={} dlss_fg={} dlss_fg_frames={} xess_sr={} xess_quality={} lod={} lod_distance={} lod_quality={} lod_cache={} hzb={}",
+                    aaMode, renderScale, upscaleMode, frameGen, frameGenFrames,
                     ngxAppId.isEmpty() && ngxProjectId.isEmpty() ? "builtin" : "configured",
-                    dlssSr, dlssQuality, dlssFg, xessSr, xessQuality,
+                    dlssSr, dlssQuality, dlssFg, dlssFgFrames, xessSr, xessQuality,
                     lodEnabled, lodDistance, lodQuality, lodCache, hzb);
                 LOGGER.info("[dx12-wm] LOD 近圈精度半径={} 方块", lodNearDetail);
             } else {
@@ -403,6 +435,7 @@ public class Dx12Config {
                 props.setProperty(KEY_UPSCALE_MODE, String.valueOf(upscaleMode));
                 props.setProperty(KEY_UPSCALE_SHARPNESS, String.valueOf(upscaleSharpness));
                 props.setProperty(KEY_FRAME_GEN, String.valueOf(frameGen));
+                props.setProperty(KEY_FRAME_GEN_FRAMES, String.valueOf(frameGenFrames));
                 props.setProperty(KEY_FRAME_GEN_STRENGTH, String.valueOf(frameGenStrength));
                 // 空值也写进文件，方便用户按名字找到并填写 App ID。
                 props.setProperty(KEY_NGX_APP_ID, "");

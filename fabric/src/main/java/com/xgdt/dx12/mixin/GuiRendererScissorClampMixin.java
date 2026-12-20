@@ -1,7 +1,7 @@
 package com.xgdt.dx12.mixin;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.systems.RenderPass;
+import com.mojang.renderpearl.api.commands.RenderPass;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.render.GuiRenderer;
 import net.minecraft.client.renderer.state.WindowRenderState;
@@ -25,10 +25,10 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 public class GuiRendererScissorClampMixin {
 
     @Redirect(
-        method = "enableScissor",
+        method = "tryEnableScissor",
         at = @At(
             value = "INVOKE",
-            target = "Lcom/mojang/blaze3d/systems/RenderPass;enableScissor(IIII)V"
+            target = "Lcom/mojang/renderpearl/api/commands/RenderPass;enableScissor(IIII)V"
         ),
         remap = false
     )

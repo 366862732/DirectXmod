@@ -3,3 +3,17 @@ Copyright 2026 爱睡觉的白洲梓
 
 This product includes software developed by 爱睡觉的白洲梓.
 
+
+
+--------------------------------------------------------------------
+SPIRV-Cross (planned, MC 26.4+ backend)
+  Upstream: https://github.com/KhronosGroup/SPIRV-Cross
+  License : Apache License 2.0
+  Copyright (c) 2016-2025 ARM Limited and contributors.
+
+  Will be vendored under native/third_party/spirv-cross together with the
+  upstream LICENSE, LICENSE.APACHE2 and README.md. The full Apache-2.0 text is
+  also kept in native/third_party/spirv-cross/LICENSE.APACHE2. No files from
+  SPIRV-Cross are modified; it is compiled as a separate static target and
+  linked into dx12_mc.dll to translate the SPIR-V shader modules that
+  Minecraft 26.4 hands to the GPU backend into HLSL.

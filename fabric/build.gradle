@@ -1,5 +1,5 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.15.5'
+    id 'net.fabricmc.fabric-loom' version '1.19.7'
     id 'maven-publish'
 }
 
@@ -58,7 +58,14 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
 
-    implementation files('libs/modmenu-20.0.1.jar')
+    // 26.4 的 Mod Menu 还没发布；编译期保留 API，运行期由玩家自行安装对应版本。
+    compileOnly files('libs/modmenu-20.0.1.jar')
+
+    // Sodium 0.9.x 配置 API（可选联动，运行期由玩家自行安装 Sodium / Iris）。
+    compileOnly files('libs/sodium-fabric-0.9.4+mc26.4.jar')
+
+    // Iris 1.12.5 兼容 API：可选依赖，仅在安装 Iris 时通过 mixin/适配层启用
+    compileOnly files('libs/iris-fabric-1.12.5+mc26.4.1.jar')
 
     // Pure-Java D3D12 backend via JNA
     implementation "net.java.dev.jna:jna:5.17.0"
@@ -88,6 +95,10 @@ processResources {
     // VMProtect 产物只用于本地加壳实验，不进发布 jar（否则体积从 1.4MB 涨到 4MB）。
     exclude 'dx12_mc.vmp.dll'
     exclude 'dx12_mc.dll.vmp'
+    // 随 jar 分发与头文件同版本的 NGX 运行库，避免驱动自带旧版 nvngx_dlssg.dll
+    // 与 SDK 310.9.16 参数不匹配导致 DLSS-G EvaluateFeature 返回 0xBAD00005。
+    from('../DLSS/lib/Windows_x86_64/rel/nvngx_dlssg.dll')
+    from('../DLSS/lib/Windows_x86_64/rel/nvngx_dlss.dll')
 }
 
 tasks.withType(JavaCompile).configureEach {

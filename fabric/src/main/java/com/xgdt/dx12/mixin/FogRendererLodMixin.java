@@ -33,7 +33,7 @@ public class FogRendererLodMixin {
 
     @Inject(method = "setupFog", at = @At("RETURN"), remap = false)
     private void dx12$extendLodFog(Camera camera, int renderDistance, DeltaTracker delta,
-                                   float partialTick, ClientLevel level,
+                                   float partialTick, ClientLevel level, boolean thickFog,
                                    CallbackInfoReturnable<FogData> cir) {
         if (!Dx12Config.getInstance().isLodActive()) {
             return;

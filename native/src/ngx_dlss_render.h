@@ -33,7 +33,7 @@ struct NgxDlssConfig {
     // 12 = L, 13 = M
     int preset = 11;
     bool fgEnabled = false;
-    // 每个真实帧额外生成的帧数（1 = 2x, 2 = 3x, 3 = 4x）。
+    // 每个真实帧最多额外生成的帧数（1 = 2x, 2 = 3x, ..., 5 = 6x）。
     int fgFrames = 1;
 };
 

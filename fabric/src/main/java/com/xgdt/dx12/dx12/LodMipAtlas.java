@@ -1,9 +1,9 @@
 package com.xgdt.dx12.dx12;
 
-import com.mojang.blaze3d.GpuFormat;
+import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.blaze3d.platform.NativeImage;
-import com.mojang.blaze3d.systems.CommandEncoderBackend;
-import com.mojang.blaze3d.textures.GpuTexture;
+import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
+import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.xgdt.dx12.mixin.SpriteContentsAccessor;
 import com.xgdt.dx12.mixin.TextureAtlasAccessor;
 import java.nio.ByteBuffer;
@@ -62,7 +62,7 @@ final class LodMipAtlas {
      * 必须凑满 {@link #MIP_LEVELS}（mip0..4）才复用。
      */
     static Result ensure(CommandEncoderBackend encoder, TextureAtlas atlas) {
-        GpuTexture source = atlas.getTexture();
+        GpuTexture source = atlas.getTexture().texture();
         if (source == null) {
             return null;
         }

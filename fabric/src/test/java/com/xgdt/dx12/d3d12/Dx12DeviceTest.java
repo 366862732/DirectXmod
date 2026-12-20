@@ -345,7 +345,7 @@ public class Dx12DeviceTest {
         createPipeline.setAccessible(true);
 
         int sceneFormat = 6;   // RGBA8_UNORM，与交换链一致
-        int fxFormat = com.mojang.blaze3d.GpuFormat.RGBA16_FLOAT.ordinal();
+        int fxFormat = com.mojang.renderpearl.api.GpuFormat.RGBA16_FLOAT.ordinal();
         for (var pass : manifest.passes()) {
             if (pass.isRaytrace()) {
                 continue;   // 内置 DXR pass，没有 HLSL 源码

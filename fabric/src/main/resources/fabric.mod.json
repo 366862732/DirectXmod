@@ -20,18 +20,25 @@
     ],
     "modmenu": [
       "com.xgdt.dx12.ModMenuIntegration"
+    ],
+    "sodium:config_api_user": [
+      "com.xgdt.dx12.compat.SodiumConfigIntegration"
     ]
   },
   "depends": {
-    "fabricloader": ">=0.16.0",
-    "minecraft": "~26.2",
-    "java": ">=21",
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.4",
+    "java": ">=25",
     "fabric-api": "*"
   },
   "mixins": [
-    "gl4dx12.mixins.json"
+    "gl4dx12.mixins.json",
+    "gl4dx12.iris.mixins.json",
+    "gl4dx12.sodium.mixins.json"
   ],
   "suggests": {
-    "flamingo": "*"
+    "flamingo": "*",
+    "sodium": ">=0.9.4",
+    "iris": ">=1.12.5"
   }
 }

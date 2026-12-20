@@ -101,9 +101,10 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12SetUpscaleParams(
 }
 
 JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12SetFrameGenParams(
-    JNIEnv*, jclass, jint mode, jfloat weight) {
-    setFrameGenParams((int)mode, (float)weight);
-    dbgLogInfo("dx12SetFrameGenParams: mode=%d weight=%.2f", (int)mode, (float)weight);
+    JNIEnv*, jclass, jint mode, jfloat weight, jint frames) {
+    setFrameGenParams((int)mode, (float)weight, (int)frames);
+    dbgLogInfo("dx12SetFrameGenParams: mode=%d weight=%.2f frames=%d",
+        (int)mode, (float)weight, (int)frames);
 }
 
 // NGX（DLSS）配置推送：设备创建后由 Java 侧调用一次。
@@ -261,6 +262,16 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12PresentSurface(
     // 注意：present 的真实结果（ok / OCCLUDED / MODE_CHANGED / FAILED）由
     // presentSurface() 内部 dbgLog 打印；此处不再无条件打 "ok"（会掩盖
     // OCCLUDED/MODE_CHANGED 导致 MC 误判 suboptimal 的根因）。
+}
+
+// 填充 [totalPresented, generatedPresented]：实际上屏帧计数，含帧生成插值帧。
+JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetFrameGenStats(
+    JNIEnv* env, jclass, jlongArray out) {
+    if (!out || env->GetArrayLength(out) < 2) return;
+    uint64_t total = 0, generated = 0;
+    getPresentedFrameStats(total, generated);
+    jlong values[2] = { (jlong)total, (jlong)generated };
+    env->SetLongArrayRegion(out, 0, 2, values);
 }
 
 // 返回当前 acquire 的 back buffer 原始资源指针，供 Java 侧直接 blit/readback。

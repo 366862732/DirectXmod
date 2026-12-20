@@ -2,6 +2,7 @@
 #include "dx12_rt_scene.h"
 #include "ngx_dlss.h"
 #include "ngx_dlss_render.h"
+#include "dxcapi.h"
 
 #include <dxgi.h>
 
@@ -19,6 +20,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace dx12mc {
 
@@ -27,6 +29,10 @@ Dx12Surface* gActiveSurface = nullptr;  // P18：当前 active surface（渲染�
 namespace {
 
 DeviceContext gCtx;
+// D3D12 pipeline/root-signature creation is serialized: Iris compiles PSOs on
+// worker threads while the render thread may also create pipelines, and the
+// debug-layer/InfoQueue state is not safe for concurrent failures.
+std::mutex gPipelineCreateMutex;
 
 // P6：延迟销毁（官方 queueForDestroy 语义）。D3D12 资源若被一个"打开但
 // 未提交"的命令列表引用（如共享渲染 encoder 长时间打开期间 vanilla 临时
@@ -223,6 +229,9 @@ constexpr UINT kSamplerHeapSize = 2048;
 constexpr UINT kDrawHeapPerFrame = kAsyncSyncRingReserve + kAsyncWorkerSlotsPerSection;
 constexpr UINT kDrawHeapSections = 4;
 constexpr UINT kDrawHeapSize = kDrawHeapPerFrame * kDrawHeapSections;
+// Iris/DX12: transient sampler descriptor ring (separate SAMPLER heap, 2048 max).
+constexpr UINT kDrawSamplerPerFrame = 512;
+constexpr UINT kDrawSamplerHeapSize = kDrawSamplerPerFrame * kDrawHeapSections;
 
 // P33 async：同步 ring 在当前帧段内可用的槽位数。
 // 未开启异步分区（syncRingReserve==0）时同步路径独占整段；开启后每段起始的
@@ -663,7 +672,8 @@ bool ensureDevice(std::string& errorOut) {
     // null，此 guard 若只看 device 会短路返回 true，后续 createSampler/
     // createTextureView 解引用 null 堆 → 原生 AV。堆全建成功才视为初始化完成。
     if (gCtx.device && gCtx.srvHeap && gCtx.srvCpuHeap && gCtx.rtvHeap &&
-        gCtx.frameRtvHeap && gCtx.dsvHeap && gCtx.samplerHeap && gCtx.drawHeap) return true;
+        gCtx.frameRtvHeap && gCtx.dsvHeap && gCtx.samplerHeap && gCtx.samplerCpuHeap &&
+        gCtx.drawHeap && gCtx.drawSamplerHeap) return true;
 
     // 诊断：D3D12 调试层默认**关闭**。调试层会对每次 API 调用做完整状态校验，
     // 实测使绘制热路径每 draw 多出约 3µs（~800ns/命令），是帧率的主要瓶颈之一。
@@ -814,9 +824,13 @@ bool ensureDevice(std::string& errorOut) {
             kDsvHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, gCtx.dsvHeap) ||
         !createHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
             kSamplerHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, gCtx.samplerHeap) ||
+        !createHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            kSamplerHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, gCtx.samplerCpuHeap) ||
         // P6：瞬时 draw 描述符堆（ring x4，支持三帧飞行）
         !createHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            kDrawHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, gCtx.drawHeap)) {
+            kDrawHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, gCtx.drawHeap) ||
+        !createHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            kDrawSamplerHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, gCtx.drawSamplerHeap)) {
         errorOut = "CreateDescriptorHeap failed";
         return false;
     }
@@ -842,6 +856,17 @@ bool ensureDevice(std::string& errorOut) {
         cs.ByteStride = 16;  // vertexCount, instanceCount, startVertexLocation, startInstanceLocation
         if (FAILED(device->CreateCommandSignature(&cs, nullptr, IID_PPV_ARGS(&gCtx.cmdSigNonIndexed)))) {
             errorOut = "CreateCommandSignature(non-indexed) failed";
+            return false;
+        }
+        // Iris/DX12: DispatchIndirect command signature.
+        arg = {};
+        arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        cs = {};
+        cs.NumArgumentDescs = 1;
+        cs.pArgumentDescs = &arg;
+        cs.ByteStride = 12;
+        if (FAILED(device->CreateCommandSignature(&cs, nullptr, IID_PPV_ARGS(&gCtx.cmdSigDispatch)))) {
+            errorOut = "CreateCommandSignature(dispatch) failed";
             return false;
         }
     }
@@ -1013,7 +1038,12 @@ DXGI_FORMAT toDxgiFormat(int gpuFormat) {
         case 52: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;  // D32_FLOAT_S8_UINT
         case 53: return DXGI_FORMAT_D24_UNORM_S8_UINT;     // D24_UNORM_S8_UINT
         case 54: return DXGI_FORMAT_D16_UNORM;             // D16_UNORM
-        case 55: return DXGI_FORMAT_UNKNOWN;               // S8_UINT (无独立格式)
+        case 55: return DXGI_FORMAT_UNKNOWN;
+        // Iris enum-mixin formats appended by MixinGpuFormat.
+        case 56: return DXGI_FORMAT_B5G6R5_UNORM;          // IRIS_RGB565_UNORM
+        case 57: return DXGI_FORMAT_B5G5R5A1_UNORM;        // IRIS_RGB5A1_UNORM
+        case 58: return DXGI_FORMAT_B4G4R4A4_UNORM;        // IRIS_RGBA4_UNORM
+        case 59: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;    // IRIS_RGB9E5_FLOAT               // S8_UINT (无独立格式)
         default: return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -1061,7 +1091,7 @@ D3D12_RESOURCE_FLAGS textureFlags(int usage, int format) {
     }
     // P68：光影包的自定义位 32 = UAV（光追 pass 的 RWTexture2D 输出目标）。
     // 原版 GpuTexture 没有 UAV 概念，这里复用其 usage 位域的空闲位。
-    if (usage & 32) {
+    if (usage & (32 | 1048576)) {
         flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
     return flags;
@@ -1209,18 +1239,65 @@ Dx12Object* createSampler(int addressU, int addressV, int minFilter,
 
     int slot = allocSamplerSlot(err);
     if (slot < 0) { return nullptr; }
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = gCtx.samplerHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = gCtx.samplerCpuHeap->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += (SIZE_T)slot * gCtx.samplerInc;
+    D3D12_CPU_DESCRIPTOR_HANDLE gpuCpu = gCtx.samplerHeap->GetCPUDescriptorHandleForHeapStart();
+    gpuCpu.ptr += (SIZE_T)slot * gCtx.samplerInc;
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = gCtx.samplerHeap->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr += (SIZE_T)slot * gCtx.samplerInc;
 
     gCtx.device->CreateSampler(&desc, cpu);
+    gCtx.device->CreateSampler(&desc, gpuCpu);
 
     auto obj = std::make_unique<Dx12Object>();
     obj->kind = Dx12Object::Kind::Sampler;
     obj->cpuHandle = cpu;
     obj->gpuHandle = gpu;
     obj->descSlot = slot;  // 销毁时归还 sampler 槽位
+    return obj.release();
+}
+
+// Iris/DX12 sampler: full filter/mip/comparison control.
+Dx12Object* createSamplerEx(int addressMode, int minLinear, int magLinear,
+    int mipLinear, int mipmapped, int comparison, float maxLod, std::string& err) {
+    std::string e;
+    if (!ensureDevice(e)) { err = e; return nullptr; }
+
+    D3D12_SAMPLER_DESC desc{};
+    D3D12_TEXTURE_ADDRESS_MODE addr = (addressMode == 1)
+        ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    desc.AddressU = addr;
+    desc.AddressV = addr;
+    desc.AddressW = addr;
+    D3D12_FILTER filter = (D3D12_FILTER)(
+        (minLinear ? 0x10 : 0) | (magLinear ? 0x4 : 0) |
+        (mipmapped && mipLinear ? 0x1 : 0) | (comparison ? 0x80 : 0));
+    desc.Filter = filter;
+    desc.MaxAnisotropy = 1;
+    desc.ComparisonFunc = comparison ? D3D12_COMPARISON_FUNC_LESS_EQUAL
+                                     : D3D12_COMPARISON_FUNC_NEVER;
+    desc.BorderColor[0] = 0.0f; desc.BorderColor[1] = 0.0f;
+    desc.BorderColor[2] = 0.0f; desc.BorderColor[3] = 1.0f;
+    desc.MinLOD = 0.0f;
+    desc.MaxLOD = !mipmapped ? 0.0f
+        : (maxLod > 0.0f ? maxLod : D3D12_FLOAT32_MAX);
+
+    int slot = allocSamplerSlot(err);
+    if (slot < 0) return nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = gCtx.samplerCpuHeap->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += (SIZE_T)slot * gCtx.samplerInc;
+    D3D12_CPU_DESCRIPTOR_HANDLE gpuCpu = gCtx.samplerHeap->GetCPUDescriptorHandleForHeapStart();
+    gpuCpu.ptr += (SIZE_T)slot * gCtx.samplerInc;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = gCtx.samplerHeap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += (SIZE_T)slot * gCtx.samplerInc;
+    gCtx.device->CreateSampler(&desc, cpu);
+    gCtx.device->CreateSampler(&desc, gpuCpu);
+
+    auto obj = std::make_unique<Dx12Object>();
+    obj->kind = Dx12Object::Kind::Sampler;
+    obj->cpuHandle = cpu;
+    obj->gpuHandle = gpu;
+    obj->descSlot = slot;
     return obj.release();
 }
 
@@ -1694,18 +1771,21 @@ bool deviceWaitIdle(std::string& err) {
     return true;
 }
 
-CommandContext* createCommandEncoder(std::string& err) {
+CommandContext* createCommandEncoderWithRing(UINT ringSlots, std::string& err) {
     if (!ensureDevice(err)) return nullptr;
     DBG_LOG_DEBUG("createCommandEncoder: enter");
+    if (ringSlots < 1) ringSlots = 1;
+    if (ringSlots > kMaxCommandRing) ringSlots = kMaxCommandRing;
     auto ctx = std::make_unique<CommandContext>();
-    for (int i = 0; i < 3; ++i) {
+    ctx->ringSize = ringSlots;
+    for (UINT i = 0; i < ringSlots; ++i) {
         if (FAILED(gCtx.device->CreateCommandAllocator(
                 D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ctx->allocators[i])))) {
             err = "createCommandEncoder: CreateCommandAllocator failed"; return nullptr;
         }
     }
-    // P55：创建 3 条 command list，与 3 个 allocator 一一对应（多帧飞行）。
-    for (int i = 0; i < 3; ++i) {
+    // P55：每条 command list 与 allocator 一一对应（多帧飞行）。
+    for (UINT i = 0; i < ringSlots; ++i) {
         if (FAILED(gCtx.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ctx->allocators[i].Get(), nullptr, IID_PPV_ARGS(&ctx->commandLists[i])))) {
             err = "createCommandEncoder: CreateCommandList failed"; return nullptr;
@@ -1720,8 +1800,12 @@ CommandContext* createCommandEncoder(std::string& err) {
     }
     ctx->fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!ctx->fenceEvent) { err = "createCommandEncoder: CreateEvent failed"; return nullptr; }
-    dbgLogInfo("createCommandEncoder: done ctx=%p", (void*)ctx.get());
+    dbgLogInfo("createCommandEncoder: done ctx=%p ring=%u", (void*)ctx.get(), ringSlots);
     return ctx.release();
+}
+
+CommandContext* createCommandEncoder(std::string& err) {
+    return createCommandEncoderWithRing(3, err);
 }
 
 void destroyCommandEncoder(CommandContext* ctx) {
@@ -1761,7 +1845,7 @@ bool beginCommandList(CommandContext* ctx, std::string& err) {
     // CPU 29% 却只跑到 ~680 FPS）。现在 list 与 allocator 一一对应同一槽位，
     // 录制帧 N 时用的是帧 N-3 的槽位，只需等该槽位**上一次**提交的 per-list
     // fence（slotFence[slot]）完成，即可与最近两帧的 GPU 执行重叠。
-    UINT slot = (UINT)(ctx->fenceValue % 3u);
+    UINT slot = (UINT)(ctx->fenceValue % (UINT64)ctx->ringSize);
     ctx->currentListSlot = slot;
     ctx->commandList = ctx->commandLists[slot].Get();
     // P55：DX12_CMD_RING=0 回退为旧的串行行为（等最近一次提交的 per-list fence，
@@ -1789,20 +1873,11 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     // queue fence 仅表示命令已入队执行，GPU 可能仍在处理；
     // per-command-list fence 在 GPU 真正执行完该命令列表后才 signal，
     // 保证 allocator 不再被 GPU 引用，Reset 不会 hang。
-    if (waitForValue > 0) {
-        UINT64 cv = 0ULL;
-        if (gCtx.queueFence) cv = gCtx.queueFence->GetCompletedValue();
-        dbgLogDebug("beginCommandListWithWait: checking qf=%llu cv=%llu qfVal=%llu",
-            (unsigned long long)waitForValue, cv,
-            (unsigned long long)gCtx.queueFenceValue);
-        if (!waitForQueueFenceValue(waitForValue, 5'000'000'000ULL, err)) {
-            dbgLog("beginCommandListWithWait: wait FAILED: %s", err.c_str());
-            return false;
-        }
-        dbgLogDebug("beginCommandListWithWait: wait done");
-    }
-    // P40：等待 per-command-list fence 完成，确保 GPU 已实际执行完引用该
-    // allocator 的所有命令，再 Reset——避免 allocator->Reset() 内部 hang。
+    // 等待 per-command-list fence 完成，确保 GPU 已实际执行完引用该 allocator
+    // 的所有命令，再 Reset——避免 allocator->Reset() 内部 hang。
+    // 注意：waitForValue 来自 ctx->fenceValue / slotFence（per-context 时间线），
+    // 不能用它去等待全局 queueFence（那是另一条独立递增的时间线），否则会
+    // 把当前帧阻塞在毫不相干的全局 fence 上（实测帧生成路径 1.5ms+ 卡顿）。
     if (waitForValue > 0) {
         std::string fenceErr;
         if (!waitForFenceValue(ctx, waitForValue, 5'000'000'000ULL, fenceErr)) {
@@ -1833,6 +1908,9 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     // fenceValue % 4 保证帧 N+2 写入的半区 ≠ 帧 N/N+1 GPU 正在读的半区。
     ctx->drawHeapSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawHeapPerFrame;
     ctx->nextDrawSlot = 0;
+    ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawSamplerPerFrame;
+    ctx->nextSamplerSlot = 0;
+    ctx->frameSamplerCache.clear();
     // RTV/DSV 是 CPU-only 描述符堆：命令列表提交时驱动已捕获描述符内容，
     // 双 allocator + value-2 完成等待保证旧命令已结束，可每帧从 0 复用。
     // P24：仅帧级瞬态堆（frameRtvHeap/dsvHeap）每帧清零；rtvHeap 上的
@@ -1845,8 +1923,8 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     ctx->rtvCache.clear();
     ctx->dsvCache.clear();
     ctx->cachedPso = nullptr;
-    ID3D12DescriptorHeap* drawHeaps[] = { gCtx.drawHeap.Get() };
-    ctx->commandList->SetDescriptorHeaps(1, drawHeaps);
+    ID3D12DescriptorHeap* drawHeaps[] = { gCtx.drawHeap.Get(), gCtx.drawSamplerHeap.Get() };
+    ctx->commandList->SetDescriptorHeaps(2, drawHeaps);
     return true;
 }
 
@@ -2608,7 +2686,32 @@ bool beginRenderPass(CommandContext* ctx, Dx12Object* const* colorViews,
 
     ctx->commandList->OMSetRenderTargets((UINT)rtvs.size(),
         rtvs.empty() ? nullptr : rtvs.data(), false, hasDsv ? &dsv : nullptr);
-    D3D12_VIEWPORT vp{ (FLOAT)x, (FLOAT)y, (FLOAT)w, (FLOAT)h, 0.0f, 1.0f };
+    // viewport 始终覆盖整张附件纹理；RenderArea 只作为裁剪区域。
+    // 之前把 viewport 设为 RenderArea 子矩形，GuiItemAtlas 的槽位 pass
+    // 会把按整张图集投影的物品再压进 32x32 子区域 → 物品图标空白。
+    // viewport 尺寸必须跟随 attachment 的真实 mip slice（TextureAtlas 会对
+    // mipViews[level] 逐级发起 render pass 写入图集 mip；用 mip0 尺寸做 viewport
+    // 会把 mip1+ 只渲染到错误子区域，导致方块贴图/图标采样串图、出现蓝块）。
+    UINT targetW = 0, targetH = 0;
+    for (int i = 0; i < colorCount; ++i) {
+        if (colorViews[i] && colorViews[i]->resource) {
+            auto rd = colorViews[i]->resource->GetDesc();
+            int mip = colorMips ? colorMips[i] : 0;
+            if (mip < 0) mip = 0;
+            targetW = std::max(1u, (UINT)rd.Width >> mip);
+            targetH = std::max(1u, (UINT)rd.Height >> mip);
+            break;
+        }
+    }
+    if ((targetW == 0 || targetH == 0) && depthView && depthView->resource) {
+        auto rd = depthView->resource->GetDesc();
+        int mip = depthMip < 0 ? 0 : depthMip;
+        targetW = std::max(1u, (UINT)rd.Width >> mip);
+        targetH = std::max(1u, (UINT)rd.Height >> mip);
+    }
+    if (targetW == 0) targetW = (UINT)std::max(1, w);
+    if (targetH == 0) targetH = (UINT)std::max(1, h);
+    D3D12_VIEWPORT vp{ 0.0f, 0.0f, (FLOAT)targetW, (FLOAT)targetH, 0.0f, 1.0f };
     ctx->commandList->RSSetViewports(1, &vp);
     D3D12_RECT scissor{ x, y, x + w, y + h };
     ctx->commandList->RSSetScissorRects(1, &scissor);
@@ -2796,32 +2899,283 @@ D3D12_PRIMITIVE_TOPOLOGY toPrimitiveTopology(int t) {
     }
 }
 
-bool compileShaderBytecode(const std::vector<uint8_t>& src, const char* stageName,
-    const char* target, ComPtr<ID3DBlob>& out, std::string& err) {
-    ComPtr<ID3DBlob> errBlob;
-    HRESULT hr = D3DCompile(src.data(), src.size(), stageName, nullptr, nullptr,
-        "main", target, 0, 0, &out, &errBlob);
-    if (FAILED(hr)) {
-        std::string msg;
-        if (errBlob && errBlob->GetBufferSize() > 0) {
-            const char* m = static_cast<const char*>(errBlob->GetBufferPointer());
-            msg.assign(m, errBlob->GetBufferSize());
+struct ShaderCompileSlot {
+    bool done = false;
+    bool ok = false;
+    ComPtr<ID3DBlob> blob;
+    std::string error;
+};
+
+struct DxcRuntime {
+    HMODULE dxcModule = nullptr;
+    HMODULE dxilModule = nullptr;
+    DxcCreateInstanceProc createInstance = nullptr;
+    bool attempted = false;
+    std::string error;
+};
+
+DxcRuntime& dxcRuntime() {
+    static DxcRuntime rt;
+    return rt;
+}
+
+std::wstring nativeModuleDirectory() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&nativeModuleDirectory), &self) || !self) {
+        return L"";
+    }
+    std::vector<wchar_t> buf(4096);
+    DWORD n = GetModuleFileNameW(self, buf.data(), (DWORD)buf.size());
+    if (n == 0 || n >= buf.size()) return L"";
+    std::wstring path(buf.data(), n);
+    size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L"";
+    return path.substr(0, slash);
+}
+
+std::string wideToUtf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0,
+        nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n,
+        nullptr, nullptr);
+    return out;
+}
+
+bool ensureDxcLoaded(std::string& err) {
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    DxcRuntime& rt = dxcRuntime();
+    if (!rt.attempted) {
+        rt.attempted = true;
+        std::wstring dir = nativeModuleDirectory();
+        if (dir.empty()) {
+            rt.error = "cannot locate dx12_mc.dll directory for DXC";
+        } else {
+            std::wstring dxilPath = dir + L"\\dxil.dll";
+            std::wstring dxcPath = dir + L"\\dxcompiler.dll";
+            // Preload dxil.dll from the same directory; dxcompiler loads it
+            // lazily during validation/signing.
+            HMODULE dxil = LoadLibraryW(dxilPath.c_str());
+            if (!dxil) {
+                rt.error = "failed to load " + wideToUtf8(dxilPath)
+                    + " (GetLastError=" + std::to_string(GetLastError()) + ")";
+            } else {
+                HMODULE dxc = LoadLibraryW(dxcPath.c_str());
+                if (!dxc) {
+                    rt.error = "failed to load " + wideToUtf8(dxcPath)
+                        + " (GetLastError=" + std::to_string(GetLastError()) + ")";
+                } else {
+                    auto proc = reinterpret_cast<DxcCreateInstanceProc>(
+                        GetProcAddress(dxc, "DxcCreateInstance"));
+                    if (!proc) {
+                        rt.error = "GetProcAddress(DxcCreateInstance) failed";
+                    } else {
+                        rt.dxilModule = dxil;
+                        rt.dxcModule = dxc;
+                        rt.createInstance = proc;
+                    }
+                }
+            }
         }
-        err = std::string("D3DCompile(") + target + ") hr=0x" + hrText(hr)
-            + (msg.empty() ? "" : "\n" + msg);
-        std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, msg.c_str());
+    }
+    if (rt.createInstance) return true;
+    err = rt.error.empty() ? "DXC runtime unavailable" : rt.error;
+    return false;
+}
+
+bool compileWithDxc(const std::vector<uint8_t>& src, const char* stageName,
+    const char* target, ComPtr<ID3DBlob>& out, std::string& err, std::string& message) {
+    (void)stageName;
+    if (!ensureDxcLoaded(err)) {
+        message = "DXC load failed: " + err;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s: %s\n", target, err.c_str());
         return false;
     }
+    DxcRuntime& rt = dxcRuntime();
+    ComPtr<IDxcCompiler3> compiler;
+    HRESULT hr = rt.createInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler));
+    if (FAILED(hr) || !compiler) {
+        message = "DxcCreateInstance failed: " + hrText(hr);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s: %s\n", target, message.c_str());
+        return false;
+    }
+    std::wstring wtarget;
+    for (const char* p = target; *p; ++p) {
+        wtarget.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
+    }
+    LPCWSTR args[] = { L"-E", L"main", L"-T", wtarget.c_str(), L"-HV", L"2018",
+        L"-Wno-return-type" };
+    DxcBuffer source{};
+    source.Ptr = src.data();
+    source.Size = src.size();
+    source.Encoding = DXC_CP_UTF8;
+    ComPtr<IDxcResult> result;
+    hr = compiler->Compile(&source, args, static_cast<UINT32>(sizeof(args) / sizeof(args[0])),
+        nullptr, IID_PPV_ARGS(&result));
+    if (FAILED(hr) || !result) {
+        message = "DXC Compile call failed: " + hrText(hr);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s: %s\n", target, message.c_str());
+        return false;
+    }
+    HRESULT status = E_FAIL;
+    result->GetStatus(&status);
+    std::string log;
+    ComPtr<IDxcBlobEncoding> errors;
+    if (SUCCEEDED(result->GetErrorBuffer(&errors)) && errors && errors->GetBufferSize() > 0) {
+        log.assign(static_cast<const char*>(errors->GetBufferPointer()),
+            errors->GetBufferSize());
+    }
+    if (FAILED(status)) {
+        message = std::string("DXC(") + target + ") " + hrText(status)
+            + (log.empty() ? "" : "\n" + log);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, log.c_str());
+        return false;
+    }
+    ComPtr<IDxcBlob> blob;
+    hr = result->GetResult(&blob);
+    if (FAILED(hr) || !blob || blob->GetBufferSize() == 0) {
+        message = std::string("DXC(") + target + ") GetResult failed: "
+            + hrText(hr) + (log.empty() ? "" : "\n" + log);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, message.c_str());
+        return false;
+    }
+    ComPtr<ID3DBlob> d3dBlob;
+    hr = D3DCreateBlob(blob->GetBufferSize(), &d3dBlob);
+    if (FAILED(hr) || !d3dBlob) {
+        message = std::string("DXC(") + target + ") D3DCreateBlob failed: " + hrText(hr);
+        err = message;
+        std::fprintf(stderr, "[dx12] COMPILE FAIL %s: %s\n", target, message.c_str());
+        return false;
+    }
+    std::memcpy(d3dBlob->GetBufferPointer(), blob->GetBufferPointer(), blob->GetBufferSize());
+    if (!log.empty()) {
+        std::fprintf(stderr, "[dx12] DXC %s warnings:\n%s\n", target, log.c_str());
+    }
+    out = d3dBlob;
     return true;
+}
+
+bool compileShaderBytecodeEx(const std::vector<uint8_t>& src, const char* stageName,
+    const char* target, bool useDxc, ComPtr<ID3DBlob>& out, std::string& err) {
+    // Iris/sodium pipeline preparation invokes createGraphicsPipeline once per
+    // PSO variant, and several shader programs share identical HLSL. Cache the
+    // compiled bytecode by compiler+stage+target+source and deduplicate
+    // concurrent requests, so large shader-pack fragments compile once.
+    std::string key;
+    key.reserve(src.size() + 32);
+    key.append(useDxc ? "dxc" : "fxc");
+    key.push_back('\0');
+    key.append(stageName);
+    key.push_back('\0');
+    key.append(target);
+    key.push_back('\0');
+    key.append(reinterpret_cast<const char*>(src.data()), src.size());
+
+    static std::mutex cacheMutex;
+    static std::condition_variable cacheCv;
+    static std::unordered_map<std::string, std::shared_ptr<ShaderCompileSlot>> cache;
+    std::shared_ptr<ShaderCompileSlot> slot;
+    bool leader = false;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(key);
+        if (it == cache.end()) {
+            slot = std::make_shared<ShaderCompileSlot>();
+            cache.emplace(key, slot);
+            leader = true;
+        } else {
+            slot = it->second;
+        }
+    }
+    if (!leader) {
+        std::unique_lock<std::mutex> lock(cacheMutex);
+        cacheCv.wait(lock, [&slot]() { return slot->done; });
+        if (!slot->ok) {
+            err = slot->error;
+            return false;
+        }
+        out = slot->blob;
+        return true;
+    }
+
+    ComPtr<ID3DBlob> resultBlob;
+    std::string message;
+    bool ok = false;
+    if (useDxc) {
+        ok = compileWithDxc(src, stageName, target, resultBlob, err, message);
+        if (!ok && err.empty()) err = message;
+    } else {
+        ComPtr<ID3DBlob> errBlob;
+        HRESULT hr = D3DCompile(src.data(), src.size(), stageName, nullptr, nullptr,
+            "main", target, 0, 0, &resultBlob, &errBlob);
+        ok = SUCCEEDED(hr);
+        if (!ok) {
+            std::string msg;
+            if (errBlob && errBlob->GetBufferSize() > 0) {
+                const char* m = static_cast<const char*>(errBlob->GetBufferPointer());
+                msg.assign(m, errBlob->GetBufferSize());
+            }
+            message = std::string("D3DCompile(") + target + ") " + hrText(hr)
+                + (msg.empty() ? "" : "\n" + msg);
+            std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, msg.c_str());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        slot->ok = ok;
+        slot->blob = resultBlob;
+        slot->error = message;
+        slot->done = true;
+    }
+    cacheCv.notify_all();
+    if (!ok) {
+        if (err.empty()) err = message;
+        return false;
+    }
+    out = resultBlob;
+    return true;
+}
+
+bool compileShaderBytecode(const std::vector<uint8_t>& src, const char* stageName,
+    const char* target, ComPtr<ID3DBlob>& out, std::string& err) {
+    return compileShaderBytecodeEx(src, stageName, target, false, out, err);
+}
+
+bool compileShaderBytecodeDxc(const std::vector<uint8_t>& src, const char* stageName,
+    const char* target, ComPtr<ID3DBlob>& out, std::string& err) {
+    return compileShaderBytecodeEx(src, stageName, target, true, out, err);
 }
 
 }  // namespace
 
+D3D12_PRIMITIVE_TOPOLOGY_TYPE detectGsInputTopologyType(
+    const std::vector<uint8_t>& gsBytes) {
+    std::string src(reinterpret_cast<const char*>(gsBytes.data()), gsBytes.size());
+    auto has = [&](const char* prim) {
+        return src.find(std::string(prim) + " SPIRV_Cross_Input") != std::string::npos;
+    };
+    if (has("triangleadj") || has("triangle")) return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    if (has("lineadj") || has("line")) return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    if (has("point")) return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+}
+
 Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err) {
+    std::lock_guard<std::mutex> pipelineCreateLock(gPipelineCreateMutex);
     if (!ensureDevice(err)) return nullptr;
 
     std::vector<uint8_t> vsBytes = desc.vsBytes;
     std::vector<uint8_t> psBytes = desc.psBytes;
+    std::vector<uint8_t> gsBytes = desc.gsBytes;
     // P7 诊断：打印前 2 个真实管线 HLSL（stderr 输出，帮助排查着色器数据流问题）
     {
         static int hlslDump = 0;
@@ -2837,9 +3191,23 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         }
     }
     // 1) HLSL -> DXBC（vs_5_1 / ps_5_1，入口 main）
-    ComPtr<ID3DBlob> vsBlob, psBlob;
-    if (!compileShaderBytecode(vsBytes, "vertex", "vs_5_1", vsBlob, err)) return nullptr;
-    if (!compileShaderBytecode(psBytes, "fragment", "ps_5_1", psBlob, err)) return nullptr;
+    // Iris shader packs compile with DXC SM6.0 so full SPIR-V features (wave
+    // ops, NumWorkgroups, structured control flow) translate cleanly; vanilla
+    // pipelines keep the FXC SM5.1 path.
+    ComPtr<ID3DBlob> vsBlob, psBlob, gsBlob;
+    if (desc.irisStyle) {
+        if (!compileShaderBytecodeDxc(vsBytes, "vertex", "vs_6_0", vsBlob, err)) return nullptr;
+        if (!gsBytes.empty()) {
+            if (!compileShaderBytecodeDxc(gsBytes, "geometry", "gs_6_0", gsBlob, err)) return nullptr;
+        }
+        if (!compileShaderBytecodeDxc(psBytes, "fragment", "ps_6_0", psBlob, err)) return nullptr;
+    } else {
+        if (!compileShaderBytecode(vsBytes, "vertex", "vs_5_1", vsBlob, err)) return nullptr;
+        if (!gsBytes.empty()) {
+            if (!compileShaderBytecode(gsBytes, "geometry", "gs_5_1", gsBlob, err)) return nullptr;
+        }
+        if (!compileShaderBytecode(psBytes, "fragment", "ps_5_1", psBlob, err)) return nullptr;
+    }
 
     // 2) root signature：CBV 走 root descriptor（每 draw 直接
     //    SetGraphicsRootConstantBufferView，地址烘焙进命令列表，零描述符堆写入）；
@@ -2850,16 +3218,18 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     std::vector<uint8_t> cbvRegs;
     std::vector<D3D12_DESCRIPTOR_RANGE> srvRanges;
     std::vector<D3D12_DESCRIPTOR_RANGE> uavRanges;
+    std::vector<D3D12_DESCRIPTOR_RANGE> samplerRanges;
     std::vector<D3D12_STATIC_SAMPLER_DESC> staticSamplers;
     cbvRegs.reserve(desc.bindings.size());
     srvRanges.reserve(desc.bindings.size());
-    uavRanges.reserve(4);
+    uavRanges.reserve(8);
+    samplerRanges.reserve(32);
     for (const PipelineDesc::Binding& b : desc.bindings) {
         if (b.type == 0) {
             cbvRegs.push_back(b.reg);
             continue;
         }
-        if (b.type == 5) {
+        if (b.type == 5 || b.type == 9 || b.type == 11) {
             // UAV（SSBO）：单独一张描述符表，root 参数排在 SRV 表之后。
             D3D12_DESCRIPTOR_RANGE r{};
             r.NumDescriptors = 1;
@@ -2877,6 +3247,15 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         r.BaseShaderRegister = b.reg;
         r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         srvRanges.push_back(r);
+        if (b.type == 8) {
+            D3D12_DESCRIPTOR_RANGE sr{};
+            sr.NumDescriptors = 1;
+            sr.RegisterSpace = 0;
+            sr.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+            sr.BaseShaderRegister = b.reg;
+            sr.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            samplerRanges.push_back(sr);
+        }
         if (b.type == 1 || b.type == 3 || b.type == 4 || b.type == 7) {
             D3D12_STATIC_SAMPLER_DESC s{};
             // type=1：原版渲染路径（point + WRAP），对齐 MC 默认采样器；
@@ -2922,7 +3301,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     }
     // srvRanges 必须先填满再取 data()（否则 params 内的指针会因扩容而悬空）。
     std::vector<D3D12_ROOT_PARAMETER> params;
-    params.reserve(cbvRegs.size() + 1);
+    params.reserve(cbvRegs.size() + 3);
     for (uint8_t reg : cbvRegs) {
         D3D12_ROOT_PARAMETER p{};
         p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -2945,6 +3324,16 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         D3D12_ROOT_DESCRIPTOR_TABLE table{};
         table.NumDescriptorRanges = (UINT)uavRanges.size();
         table.pDescriptorRanges = uavRanges.data();
+        D3D12_ROOT_PARAMETER p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p.DescriptorTable = table;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    }
+    if (!samplerRanges.empty()) {
+        D3D12_ROOT_DESCRIPTOR_TABLE table{};
+        table.NumDescriptorRanges = (UINT)samplerRanges.size();
+        table.pDescriptorRanges = samplerRanges.data();
         D3D12_ROOT_PARAMETER p{};
         p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         p.DescriptorTable = table;
@@ -3199,17 +3588,18 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         rt.DestBlendAlpha = toD3d12BlendFactor(ct.dstAlpha);
         rt.BlendOpAlpha = toD3d12BlendOp(ct.alphaOp);
         rt.LogicOp = D3D12_LOGIC_OP_NOOP;
-        rt.RenderTargetWriteMask = ct.writeMask;  // MC 掩码位序与 D3D12 一致（R=1,G=2,B=4,A=8）
+        rt.RenderTargetWriteMask = (UINT8)(ct.writeMask & 0xF);  // MC 掩码位序与 D3D12 一致（R=1,G=2,B=4,A=8）
     }
 
     D3D12_RASTERIZER_DESC rs{};
     rs.FillMode = (desc.polygonMode == 1) ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
     rs.CullMode = desc.cullEnabled ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
     // MC 前端为逆时针（官方 Vulkan frontFace=CCW），D3D12 默认按顺时针判定，需翻转。
-    rs.FrontCounterClockwise = TRUE;
-    rs.DepthBias = 0;                    // P6 细化 depthBiasConstant/ScaleFactor
+    rs.FrontCounterClockwise = desc.flipWinding ? FALSE : TRUE;
+    rs.DepthBias = desc.depthBiasConstant != 0.0f
+        ? (INT)std::lround(desc.depthBiasConstant) : 0;                    // P6 细化 depthBiasConstant/ScaleFactor
     rs.DepthBiasClamp = 0.0f;
-    rs.SlopeScaledDepthBias = 0.0f;
+    rs.SlopeScaledDepthBias = desc.depthBiasSlope;
     rs.DepthClipEnable = TRUE;
     rs.MultisampleEnable = FALSE;
     rs.AntialiasedLineEnable = FALSE;
@@ -3218,15 +3608,32 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
 
     // 5) 双 PSO：withDepth 总是创建（DSV=D32_FLOAT，镜像官方 depthAttachmentFormat=126）；
     //    仅当管线无深度状态时再创建 withoutDepth（DSV=UNKNOWN，无深度附件）。
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE psoTopologyType = toTopologyType(desc.topology);
+    bool suppressDraw = false;
+    if (!gsBytes.empty()) {
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE gsType = detectGsInputTopologyType(gsBytes);
+        if (gsType != psoTopologyType) {
+            dbgLog("createGraphicsPipeline: GS input primitive type %d differs from pipeline "
+                "topology type %d; suppressing draws for this pipeline",
+                (int)gsType, (int)psoTopologyType);
+            psoTopologyType = gsType;
+            suppressDraw = true;
+        }
+    }
     auto pipeline = std::make_unique<Dx12Pipeline>();
     pipeline->rootSignature = rootSig;
     pipeline->topology = desc.topology;
+    pipeline->suppressDraw = suppressDraw;
 
     // 记录 per-slot 修正 stride，供 setVertexBuffer 覆盖 Java 传入的错误值。
     for (const auto& ie : inputLayout) {
         int slot = (int)ie.InputSlot;
         if (!pipeline->vertexStrides.count(slot) || correctedStride > pipeline->vertexStrides[slot])
             pipeline->vertexStrides[slot] = correctedStride;
+    }
+    // Iris optional explicit per-slot stride overrides (0 is valid for zero buffer).
+    for (const auto& ov : desc.strideOverrides) {
+        pipeline->vertexStrides[ov.first] = (UINT)std::max(0, ov.second);
     }
 
     auto buildPso = [&](DXGI_FORMAT dsvFormat, bool depthEnable,
@@ -3252,6 +3659,10 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         pso.pRootSignature = rootSig.Get();
         pso.VS.pShaderBytecode = vsBlob->GetBufferPointer();
         pso.VS.BytecodeLength = vsBlob->GetBufferSize();
+        if (gsBlob) {
+            pso.GS.pShaderBytecode = gsBlob->GetBufferPointer();
+            pso.GS.BytecodeLength = gsBlob->GetBufferSize();
+        }
         pso.PS.pShaderBytecode = psBlob->GetBufferPointer();
         pso.PS.BytecodeLength = psBlob->GetBufferSize();
         pso.InputLayout.NumElements = (UINT)inputLayout.size();
@@ -3260,7 +3671,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         pso.BlendState = blend;
         pso.RasterizerState = rs;
         pso.DepthStencilState = ds;
-        pso.PrimitiveTopologyType = toTopologyType(desc.topology);
+        pso.PrimitiveTopologyType = psoTopologyType;
         pso.NumRenderTargets = (UINT)numRT;
         for (int i = 0; i < desc.colorCount; ++i) {
             const PipelineDesc::ColorTarget& ct = desc.colorTargets[i];
@@ -3367,7 +3778,15 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     bool wDepthEnable = desc.hasDepth;
     D3D12_COMPARISON_FUNC wDepthFunc = desc.hasDepth
         ? toD3d12Compare((uint8_t)desc.depthCompareOp) : D3D12_COMPARISON_FUNC_ALWAYS;
-    if (!buildPso(DXGI_FORMAT_D32_FLOAT, wDepthEnable, depthWrite, wDepthFunc,
+    DXGI_FORMAT depthDsv = DXGI_FORMAT_D32_FLOAT;
+    if (desc.hasDepth) {
+        DXGI_FORMAT mapped = toDxgiFormat(desc.depthFormat);
+        if (mapped == DXGI_FORMAT_D32_FLOAT || mapped == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+            mapped == DXGI_FORMAT_D24_UNORM_S8_UINT || mapped == DXGI_FORMAT_D16_UNORM) {
+            depthDsv = mapped;
+        }
+    }
+    if (!buildPso(depthDsv, wDepthEnable, depthWrite, wDepthFunc,
         pipeline->withDepth, err)) {
         return nullptr;
     }
@@ -3396,6 +3815,7 @@ constexpr UINT kComputeRing = 3;
 
 Dx12ComputePipeline* createComputePipeline(const void* csSource, int csLen,
     int srvCount, int uavCount, int constCount, std::string& err) {
+    std::lock_guard<std::mutex> pipelineCreateLock(gPipelineCreateMutex);
     if (!ensureDevice(err)) return nullptr;
     if (!csSource || csLen <= 0) { err = "createComputePipeline: empty source"; return nullptr; }
     if (srvCount < 0 || uavCount < 0 || srvCount + uavCount > 60) {
@@ -3628,8 +4048,8 @@ bool dispatchCompute(CommandContext* ctx, Dx12ComputePipeline* pipeline,
 
     // 恢复图形描述符堆并作废 setPipeline 快速路径缓存（根签名已换成 compute 的）。
     if (gCtx.drawHeap) {
-        ID3D12DescriptorHeap* drawHeaps[] = { gCtx.drawHeap.Get() };
-        ctx->commandList->SetDescriptorHeaps(1, drawHeaps);
+        ID3D12DescriptorHeap* drawHeaps[] = { gCtx.drawHeap.Get(), gCtx.drawSamplerHeap.Get() };
+        ctx->commandList->SetDescriptorHeaps(2, drawHeaps);
     }
     ctx->cachedPso = nullptr;
     ctx->currentPipeline = nullptr;
@@ -4094,6 +4514,7 @@ bool drawIndexedInstanced(CommandContext* ctx, UINT indexCount, UINT instanceCou
     INT startIndexLocation, INT baseVertexLocation, UINT startInstanceLocation, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndexed: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "drawIndexed: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     // P17 诊断：每次 drawIndexed 都记录（验证 GUI pass 是否有实际 draw call）
     // 使用静态计数器区分同一 command list 内的多个 pass（如 512x256 + 854x480）
     static UINT64 lastFence = 0;
@@ -4144,6 +4565,7 @@ bool drawInstanced(CommandContext* ctx, UINT vertexCount, UINT instanceCount,
     UINT firstVertex, UINT startInstanceLocation, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "draw: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "draw: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     DBG_LOG_DEBUG("draw: vertexCount=%u instance=%u firstVertex=%u",
         vertexCount, instanceCount, firstVertex);
     ctx->commandList->DrawInstanced(vertexCount, instanceCount, firstVertex, startInstanceLocation);
@@ -4154,6 +4576,7 @@ bool drawIndexedIndirect(CommandContext* ctx, Dx12Object* commands, long long of
     UINT drawCount, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndexedIndirect: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "drawIndexedIndirect: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     if (!commands || commands->kind != Dx12Object::Kind::Buffer) {
         err = "drawIndexedIndirect: invalid buffer handle"; return false;
     }
@@ -4171,6 +4594,7 @@ bool drawIndexedIndirectCount(CommandContext* ctx, Dx12Object* commands, long lo
     std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndexedIndirectCount: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "drawIndexedIndirectCount: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     if (!commands || commands->kind != Dx12Object::Kind::Buffer) {
         err = "drawIndexedIndirectCount: invalid commands buffer"; return false;
     }
@@ -4194,6 +4618,7 @@ bool drawIndirect(CommandContext* ctx, Dx12Object* commands, long long offset,
     UINT drawCount, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "drawIndirect: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "drawIndirect: no open render pass"; return false; }
+    if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
     if (!commands || commands->kind != Dx12Object::Kind::Buffer) {
         err = "drawIndirect: invalid buffer handle"; return false;
     }
@@ -4999,7 +5424,13 @@ static const char kFrameGenPS[] =
     "float4 main(VS_OUT IN) : SV_Target {\n"
     "    float4 a = prevTex.Sample(fgSampler, IN.tc);\n"
     "    float4 b = curTex.Sample(fgSampler, IN.tc);\n"
-    "    return float4(lerp(a.rgb, b.rgb, weight), 1.0f);\n"
+    "    float3 blended = lerp(a.rgb, b.rgb, weight);\n"
+    "    // Suppress cross-fade ghosting on moving/high-contrast pixels.\n"
+    "    float3 d = abs(a.rgb - b.rgb);\n"
+    "    float diff = max(d.r, max(d.g, d.b));\n"
+    "    float keep = saturate((diff - 0.03f) / 0.12f);\n"
+    "    float3 nearest = weight < 0.5f ? a.rgb : b.rgb;\n"
+    "    return float4(lerp(blended, nearest, keep), 1.0f);\n"
     "}\n";
 
 struct FrameGenResources {
@@ -5024,6 +5455,7 @@ struct FrameGenResources {
 static FrameGenResources gFrameGen;
 static int gFrameGenMode = 0;
 static float gFrameGenWeight = 0.5f;
+static int gFrameGenFrames = 1;
 
 // 释放历史纹理与 SRV 堆（先等 GPU 完成上一笔帧生成提交，避免 use-after-free）。
 void fgReleaseHistory() {
@@ -5242,7 +5674,9 @@ bool fgEnsure(Dx12Surface* s, std::string& err) {
         if (!fgCreatePipeline(s->format, err)) { fgReleaseHistory(); return false; }
     }
     if (!gFrameGen.ctx) {
-        gFrameGen.ctx = createCommandEncoder(err);
+        // 每真实帧最多 1 次捕获 + 5 张生成帧，用 16 路 ring 避免被刚提交的
+        // per-list fence 阻塞（否则生成循环会被主帧 GPU 执行时间串行化）。
+        gFrameGen.ctx = createCommandEncoderWithRing(kMaxCommandRing, err);
         if (!gFrameGen.ctx) { fgReleaseHistory(); return false; }
     }
 
@@ -5297,8 +5731,9 @@ bool fgCapture(Dx12Surface* s, bool& canInterp, std::string& err) {
 }
 
 // 用新 acquire 的 backbuffer 绘制 prev/cur 的线性混合帧。
+// weight 0..1 为上一真实帧到当前真实帧之间的插值相位（已由调用方按帧数换算）。
 // 调用方负责在返回成功后调 presentSurface 并自行处理 present fence。
-bool fgDraw(Dx12Surface* s, int& presentedIdx, std::string& err) {
+bool fgDraw(Dx12Surface* s, float weight, int& presentedIdx, std::string& err) {
     presentedIdx = -1;
     CommandContext* ctx = gFrameGen.ctx;
     if (!ctx || !gFrameGen.ready) { err = "frameGen: not ready"; return false; }
@@ -5336,9 +5771,9 @@ bool fgDraw(Dx12Surface* s, int& presentedIdx, std::string& err) {
     cmd->SetGraphicsRootDescriptorTable(0, gFrameGen.srvGpu[0]);
     // t0 固定 = hist0、t1 固定 = hist1；写入 hist0 时插值方向相反，
     // 用 1-weight 表达「从 hist1 走向 hist0」，避免每帧改写描述符。
-    const float weight = (gFrameGen.filledIndex == 1)
-        ? gFrameGenWeight : (1.0f - gFrameGenWeight);
-    const float params[4] = { weight, 0.0f, 0.0f, 0.0f };
+    const float shaderWeight = (gFrameGen.filledIndex == 1)
+        ? weight : (1.0f - weight);
+    const float params[4] = { shaderWeight, 0.0f, 0.0f, 0.0f };
     cmd->SetGraphicsRoot32BitConstants(1, 4, params, 0);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = s->rtvHandles[(size_t)idx];
@@ -5361,14 +5796,16 @@ bool fgDraw(Dx12Surface* s, int& presentedIdx, std::string& err) {
 
 }  // namespace
 
-void setFrameGenParams(int mode, float weight) {
+void setFrameGenParams(int mode, float weight, int frames) {
     gFrameGenMode = mode == 1 ? 1 : 0;
     gFrameGenWeight = weight < 0.0f ? 0.0f : (weight > 1.0f ? 1.0f : weight);
+    gFrameGenFrames = std::max(1, std::min(5, frames));
 }
 
-void getFrameGenParams(int& mode, float& weight) {
+void getFrameGenParams(int& mode, float& weight, int& frames) {
     mode = gFrameGenMode;
     weight = gFrameGenWeight;
+    frames = gFrameGenFrames;
 }
 
 void destroyFrameGenResources() {
@@ -5453,12 +5890,6 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
 
         // 步骤 6：等待主线程完成命令录制（超时保护：5s 后放弃当前帧）
         dbgLogDebug("renderThread: waiting for gEvtCommandsReady ctx=%p", (void*)ctx);
-        // P3-native 插桩（DX12_PROF=1）：把主线程观测到的 waitSubmit 拆成
-        // 「等主线程命令就绪 / Close+Execute+Signal / Present」三段，定位耗时归属。
-        static const bool sProf = (getenv("DX12_PROF") != nullptr);
-        static UINT64 sProfFrames = 0;
-        static double sProfWaitCmdMs = 0.0, sProfSubmitMs = 0.0, sProfPresentMs = 0.0;
-        const double tProfWait0 = sProf ? nowMs() : 0.0;
         int commandsWaitLoops = 0;
         for (;;) {
             if (!gRenderRunning) { destroySurfaceNoWaitIdle(getActiveSurface()); return 0; }
@@ -5481,10 +5912,8 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
         }
 
         // 步骤 7：end + submit + present
-        const double tProfWait1 = sProf ? nowMs() : 0.0;
         std::string submitErr;
         UINT64 value = submitCommandList(ctx, submitErr);
-        const double tProfSubmit1 = sProf ? nowMs() : 0.0;
         if (value == 0) {
             dbgLog("renderThread: submitCommandList FAILED: %s", submitErr.c_str());
             // P41 fix：不清除 surface（submit 失败不代表 surface 无效）
@@ -5551,10 +5980,11 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
         // 捕获必须在本帧 present **之前**：Present 之后 backbuffer 归 DXGI 所有，
         // 再 CopyResource 读取属于未定义行为。
         bool fgWillDraw = false;
+        int fgFrames = 1;
+        float fgWeight = 0.5f;
         {
             int fgMode = 0;
-            float fgWeight = 0.5f;
-            getFrameGenParams(fgMode, fgWeight);
+            getFrameGenParams(fgMode, fgWeight, fgFrames);
             ++gFrameGen.realFrameCounter;
             if (fgMode == 1 && s && !dlssHandledPresent && !ngxDlssIsFgActive()) {
                 std::string fgErr;
@@ -5572,45 +6002,63 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
             }
         }
 
-        // present（presentSurface 返回 void）
-        // DLSS-G 已经完成生成帧 + 真实帧的 Present 时跳过普通 present。
-        dbgLogDebug("renderThread: about to presentSurface qf=%llu bbIdx=%d dlss=%d",
-            (unsigned long long)gCtx.queueFenceValue, bbIdx, (int)dlssHandledPresent);
-        if (!dlssHandledPresent) {
-            presentSurface(getActiveSurface());
-        }
-        // P3-native 插桩：累加三段耗时，每 300 帧打印一次均值。
-        if (sProf) {
-            const double tProfPresent1 = nowMs();
-            sProfWaitCmdMs += tProfWait1 - tProfWait0;
-            sProfSubmitMs += tProfSubmit1 - tProfWait1;
-            sProfPresentMs += tProfPresent1 - tProfSubmit1;
-            if (++sProfFrames % 300 == 0) {
-                const double inv = 1.0 / 300.0;
-                dbgLog("P3-native prof n=300: waitCommands=%.2fms close+exec+signal=%.2fms present=%.2fms",
-                    sProfWaitCmdMs * inv, sProfSubmitMs * inv, sProfPresentMs * inv);
-                sProfWaitCmdMs = sProfSubmitMs = sProfPresentMs = 0.0;
-            }
-        }
-        // ---- 图形增强：帧生成（绘制并 present 插值帧）----
-        // 必须在 ++gPresentedFrames 之前完成：该计数器一旦递增就会放行主线程的
-        // acquireSurface，与本处并发的 acquireSurfaceForFrameGen 抢同一个 back buffer。
+        // ---- 图形增强：帧生成（先 present prev→cur 插值帧，最后 present 真实帧）----
+        // 必须保持真实帧顺序与节奏：每张生成帧都插在上一真实帧与当前真实帧之间，
+        // 因此先呈现生成帧，再把当前真实帧呈现为这一段帧序列的最后一帧（与 DLSS-G
+        // 指南一致）。若先 present 真实帧再 present 旧区间插值帧，画面会来回跳变，
+        // 看起来像闪屏/撕裂。
+        // 本段必须在 ++gPresentedFrames 之前完成，避免主线程提前 acquire 同一 back buffer。
+        std::vector<int> fgPresented;
+        bool fgHandledPresent = false;
         if (fgWillDraw && !dlssHandledPresent) {
-            int fgIdx = -1;
-            std::string fgErr;
-            if (fgDraw(getActiveSurface(), fgIdx, fgErr)) {
-                presentSurfaceInterpolated(getActiveSurface());
-                if (s && fgIdx >= 0) {
-                    UINT64 pv2 = ++gCtx.queueFenceValue;
-                    gCtx.queue->Signal(gCtx.queueFence.Get(), pv2);
-                    if (s->surfacePresentFences.size() < (size_t)kSurfaceBufferCount)
-                        s->surfacePresentFences.resize(kSurfaceBufferCount, 0);
-                    s->surfacePresentFences[(size_t)fgIdx] = pv2;
+            Dx12Surface* fgSurface = getActiveSurface();
+            const int count = std::max(1, std::min(5, fgFrames));
+            bool anyPresented = false;
+            bool genOk = true;
+            // 多张生成帧在 prev -> cur 之间均匀分布，配置权重作为中心相位。
+            for (int i = 1; i <= count; ++i) {
+                const float phase = (float)i - 0.5f * (float)(count + 1);
+                float t = fgWeight + phase / (float)(count + 1);
+                t = std::max(0.0f, std::min(1.0f, t));
+                int fgIdx = -1;
+                std::string fgErr;
+                if (!fgDraw(fgSurface, t, fgIdx, fgErr)) {
+                    static bool fgLoggedDraw = false;
+                    if (!fgLoggedDraw) { fgLoggedDraw = true; dbgLog("frameGen: draw FAILED: %s", fgErr.c_str()); }
+                    genOk = false;
+                    break;
+                }
+                presentSurfaceInterpolated(fgSurface);
+                if (fgIdx >= 0) fgPresented.push_back(fgIdx);
+                anyPresented = true;
+            }
+            if (genOk) {
+                // 真实帧已经由 fgCapture 保存在 hist[filledIndex]；这里以 weight=1
+                // 精确复现当前真实帧，按正常 Present（遵循 vsync）呈现，不丢真实帧。
+                int realIdx = -1;
+                std::string fgErr;
+                if (fgDraw(fgSurface, 1.0f, realIdx, fgErr)) {
+                    presentSurface(fgSurface);
+                    if (realIdx >= 0) fgPresented.push_back(realIdx);
+                    fgHandledPresent = true;
+                } else {
+                    static bool fgLoggedReal = false;
+                    if (!fgLoggedReal) { fgLoggedReal = true; dbgLog("frameGen: real draw FAILED: %s", fgErr.c_str()); }
+                    fgHandledPresent = anyPresented;
                 }
             } else {
-                static bool fgLoggedDraw = false;
-                if (!fgLoggedDraw) { fgLoggedDraw = true; dbgLog("frameGen: draw FAILED: %s", fgErr.c_str()); }
+                // 生成帧失败：若尚未呈现任何帧，当前 backbuffer 仍是真实帧，回退普通 Present。
+                fgHandledPresent = anyPresented;
             }
+        }
+
+        // present（presentSurface 返回 void）
+        // DLSS-G / 自建帧生成已接管 Present 时跳过普通 present。
+        dbgLogDebug("renderThread: about to presentSurface qf=%llu bbIdx=%d dlss=%d fg=%d",
+            (unsigned long long)gCtx.queueFenceValue, bbIdx,
+            (int)dlssHandledPresent, (int)fgHandledPresent);
+        if (!dlssHandledPresent && !fgHandledPresent) {
+            presentSurface(getActiveSurface());
         }
 
         // P48：Present 完成，放行主线程的 back buffer acquire。
@@ -5635,11 +6083,16 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
                     }
                 }
             }
-        } else if (s && bbIdx >= 0) {
+        } else if (s && (bbIdx >= 0 || !fgPresented.empty())) {
             UINT64 pv = signalQueueFence();
             if (s->surfacePresentFences.size() < (size_t)kSurfaceBufferCount)
                 s->surfacePresentFences.resize(kSurfaceBufferCount, 0);
-            s->surfacePresentFences[(size_t)bbIdx] = pv;
+            if (bbIdx >= 0) s->surfacePresentFences[(size_t)bbIdx] = pv;
+            for (int idx : fgPresented) {
+                if (idx >= 0 && idx < (int)kSurfaceBufferCount) {
+                    s->surfacePresentFences[(size_t)idx] = pv;
+                }
+            }
         }
 
         // P33 fix：在 present fence signal 之后才 flush 延迟删除对象，确保所有
@@ -5864,6 +6317,554 @@ void asyncSendCommandsReady(CommandContext* ctx) {
 
 void clearAsyncRenderCtx() {
     gAsyncRenderCtx = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Iris/DX12 backend extensions
+// ---------------------------------------------------------------------------
+namespace {
+
+bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bindings,
+    bool compute, std::string& err) {
+    if (!ctx || !ctx->listOpen) {
+        err = compute ? "irisComputeDispatch: no open command list"
+                      : "pushDescriptorsEx: no open command list";
+        return false;
+    }
+    const UINT count = (UINT)bindings.size();
+    if (count == 0) return true;
+
+    UINT cbvCount = 0, srvCount = 0, uavCount = 0, samplerCount = 0;
+    for (const DrawBinding& b : bindings) {
+        if (b.type == 0) ++cbvCount;
+        else if (b.type == 5 || b.type == 9 || b.type == 11) ++uavCount;
+        else {
+            ++srvCount;
+            if (b.type == 8) ++samplerCount;
+        }
+    }
+    if (ctx->nextDrawSlot + srvCount + uavCount > syncRingCapacity()) {
+        err = "bindDescriptorsEx: draw descriptor heap exhausted (next="
+            + std::to_string((long long)ctx->nextDrawSlot)
+            + " need=" + std::to_string((long long)(srvCount + uavCount))
+            + " cap=" + std::to_string((long long)syncRingCapacity()) + ")";
+        return false;
+    }
+    // Iris/DX12: 本帧 sampler 组合缓存。同组 sampler 复用槽位，不推进 nextSamplerSlot。
+    uint64_t samplerHash = 1469598103934665603ULL;
+    bool samplerCacheHit = false;
+    UINT allocSamplerOffset = ctx->nextSamplerSlot;
+    if (samplerCount > 0) {
+        for (const DrawBinding& b : bindings) {
+            if (b.type == 8) {
+                samplerHash ^= (uint64_t)(uintptr_t)b.sampler;
+                samplerHash *= 1099511628211ULL;
+            }
+        }
+        samplerHash ^= (uint64_t)samplerCount;
+        samplerHash *= 1099511628211ULL;
+        auto it = ctx->frameSamplerCache.find(samplerHash);
+        if (it != ctx->frameSamplerCache.end()) {
+            samplerCacheHit = true;
+            allocSamplerOffset = it->second;
+            ++ctx->samplerCacheHits;
+        } else {
+            if (ctx->nextSamplerSlot + samplerCount > kDrawSamplerPerFrame) {
+                err = "bindDescriptorsEx: sampler descriptor ring exhausted";
+                return false;
+            }
+            ctx->frameSamplerCache.emplace(samplerHash, allocSamplerOffset);
+            ++ctx->samplerCacheMisses;
+        }
+    }
+
+    ID3D12DescriptorHeap* heaps[] = { gCtx.drawHeap.Get(), gCtx.drawSamplerHeap.Get() };
+    ctx->commandList->SetDescriptorHeaps(2, heaps);
+
+    const SIZE_T drawBase = (SIZE_T)(ctx->drawHeapSlotBase + ctx->nextDrawSlot) * gCtx.drawInc;
+    D3D12_CPU_DESCRIPTOR_HANDLE drawCpu = gCtx.drawHeap->GetCPUDescriptorHandleForHeapStart();
+    drawCpu.ptr += drawBase;
+    const SIZE_T samplerBase = (SIZE_T)(ctx->drawSamplerSlotBase + allocSamplerOffset) * gCtx.samplerInc;
+    D3D12_CPU_DESCRIPTOR_HANDLE samplerCpu = gCtx.drawSamplerHeap->GetCPUDescriptorHandleForHeapStart();
+    samplerCpu.ptr += samplerBase;
+
+    UINT cbvIdx = 0, srvIdx = 0, uavIdx = 0, samplerIdx = 0;
+    for (const DrawBinding& b : bindings) {
+        switch (b.type) {
+            case 0: {
+                if (!b.buffer || b.buffer->kind != Dx12Object::Kind::Buffer || !b.buffer->resource) {
+                    err = "bindDescriptorsEx: invalid CBV buffer";
+                    return false;
+                }
+                transitionBufferTo(ctx, b.buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+                D3D12_GPU_VIRTUAL_ADDRESS va =
+                    b.buffer->resource->GetGPUVirtualAddress() + (UINT64)b.offset;
+                if (compute) {
+                    ctx->commandList->SetComputeRootConstantBufferView(cbvIdx, va);
+                } else {
+                    ctx->commandList->SetGraphicsRootConstantBufferView(cbvIdx, va);
+                }
+                ++cbvIdx;
+                break;
+            }
+            case 8: {
+                // SRV texture + dynamic sampler descriptor
+                D3D12_CPU_DESCRIPTOR_HANDLE dst{ drawCpu.ptr + (SIZE_T)srvIdx * gCtx.drawInc };
+                if (!b.view || b.view->cpuHandle.ptr == 0) {
+                    err = "bindDescriptorsEx: missing texture view for dynamic sampler binding";
+                    return false;
+                }
+                if (b.view->sourceTexture) {
+                    transitionTextureTo(ctx, b.view->sourceTexture,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                }
+                gCtx.device->CopyDescriptorsSimple(1, dst, b.view->cpuHandle,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                ++srvIdx;
+                if (!samplerCacheHit) {
+                    D3D12_CPU_DESCRIPTOR_HANDLE sdst{
+                        samplerCpu.ptr + (SIZE_T)samplerIdx * gCtx.samplerInc };
+                    if (!b.sampler || b.sampler->kind != Dx12Object::Kind::Sampler ||
+                        b.sampler->cpuHandle.ptr == 0) {
+                        err = "bindDescriptorsEx: missing sampler for dynamic sampler binding";
+                        return false;
+                    }
+                    gCtx.device->CopyDescriptorsSimple(1, sdst, b.sampler->cpuHandle,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+                }
+                ++samplerIdx;
+                break;
+            }
+            case 1: case 3: case 4: case 7: {
+                // SRV texture (static sampler in root signature)
+                D3D12_CPU_DESCRIPTOR_HANDLE dst{ drawCpu.ptr + (SIZE_T)srvIdx * gCtx.drawInc };
+                if (!b.view || b.view->cpuHandle.ptr == 0) {
+                    err = "bindDescriptorsEx: missing view for SRV entry";
+                    return false;
+                }
+                if (b.view->sourceTexture) {
+                    transitionTextureTo(ctx, b.view->sourceTexture,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                }
+                gCtx.device->CopyDescriptorsSimple(1, dst, b.view->cpuHandle,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                ++srvIdx;
+                break;
+            }
+            case 2: {
+                D3D12_CPU_DESCRIPTOR_HANDLE dst{ drawCpu.ptr + (SIZE_T)srvIdx * gCtx.drawInc };
+                if (!b.buffer || b.buffer->kind != Dx12Object::Kind::Buffer || !b.buffer->resource) {
+                    err = "bindDescriptorsEx: invalid texel buffer";
+                    return false;
+                }
+                transitionBufferTo(ctx, b.buffer,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = toDxgiFormat(b.texelFormat);
+                if (srv.Format == DXGI_FORMAT_UNKNOWN) {
+                    err = "bindDescriptorsEx: unsupported texel buffer format";
+                    return false;
+                }
+                srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                UINT elementBytes = std::max<UINT>(1u, blockSizeFor(srv.Format));
+                srv.Buffer.FirstElement = (UINT)((UINT64)b.offset / elementBytes);
+                srv.Buffer.NumElements = (UINT)((UINT64)b.length / elementBytes);
+                gCtx.device->CreateShaderResourceView(b.buffer->resource.Get(), &srv, dst);
+                ++srvIdx;
+                break;
+            }
+            case 6: {
+                // structured buffer SRV (kept for compatibility)
+                D3D12_CPU_DESCRIPTOR_HANDLE dst{ drawCpu.ptr + (SIZE_T)srvIdx * gCtx.drawInc };
+                if (!b.buffer || b.buffer->kind != Dx12Object::Kind::Buffer || !b.buffer->resource) {
+                    err = "bindDescriptorsEx: invalid structured SRV buffer";
+                    return false;
+                }
+                transitionBufferTo(ctx, b.buffer,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                const UINT stride = (UINT)std::max(1, b.texelFormat);
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = DXGI_FORMAT_UNKNOWN;
+                srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Buffer.FirstElement = (UINT)(b.offset / stride);
+                srv.Buffer.NumElements = (UINT)(b.length / stride);
+                srv.Buffer.StructureByteStride = stride;
+                srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+                gCtx.device->CreateShaderResourceView(b.buffer->resource.Get(), &srv, dst);
+                ++srvIdx;
+                break;
+            }
+            case 10: {
+                // raw SSBO SRV (ByteAddressBuffer)
+                D3D12_CPU_DESCRIPTOR_HANDLE dst{ drawCpu.ptr + (SIZE_T)srvIdx * gCtx.drawInc };
+                if (!b.buffer || b.buffer->kind != Dx12Object::Kind::Buffer || !b.buffer->resource) {
+                    err = "bindDescriptorsEx: invalid raw SRV buffer";
+                    return false;
+                }
+                transitionBufferTo(ctx, b.buffer,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Buffer.FirstElement = (UINT)(b.offset / 4);
+                srv.Buffer.NumElements = (UINT)(b.length / 4);
+                srv.Buffer.StructureByteStride = 0;
+                srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                gCtx.device->CreateShaderResourceView(b.buffer->resource.Get(), &srv, dst);
+                ++srvIdx;
+                break;
+            }
+            case 5: {
+                // structured buffer UAV
+                D3D12_CPU_DESCRIPTOR_HANDLE dst{ drawCpu.ptr + (SIZE_T)(srvCount + uavIdx) * gCtx.drawInc };
+                if (!b.buffer || b.buffer->kind != Dx12Object::Kind::Buffer || !b.buffer->resource) {
+                    err = "bindDescriptorsEx: invalid structured UAV buffer";
+                    return false;
+                }
+                if (!(b.buffer->usage & kBufferUsageUav)) {
+                    err = "bindDescriptorsEx: UAV buffer missing kBufferUsageUav";
+                    return false;
+                }
+                transitionBufferTo(ctx, b.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                const UINT stride = (UINT)std::max(1, b.texelFormat);
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+                uav.Format = DXGI_FORMAT_UNKNOWN;
+                uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                uav.Buffer.FirstElement = (UINT)(b.offset / stride);
+                uav.Buffer.NumElements = (UINT)(b.length / stride);
+                uav.Buffer.StructureByteStride = stride;
+                uav.Buffer.CounterOffsetInBytes = 0;
+                uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+                gCtx.device->CreateUnorderedAccessView(b.buffer->resource.Get(), nullptr, &uav, dst);
+                ++uavIdx;
+                break;
+            }
+            case 9: {
+                // raw SSBO UAV (RWByteAddressBuffer)
+                D3D12_CPU_DESCRIPTOR_HANDLE dst{ drawCpu.ptr + (SIZE_T)(srvCount + uavIdx) * gCtx.drawInc };
+                if (!b.buffer || b.buffer->kind != Dx12Object::Kind::Buffer || !b.buffer->resource) {
+                    err = "bindDescriptorsEx: invalid raw UAV buffer";
+                    return false;
+                }
+                if (!(b.buffer->usage & kBufferUsageUav)) {
+                    err = "bindDescriptorsEx: raw UAV buffer missing kBufferUsageUav";
+                    return false;
+                }
+                transitionBufferTo(ctx, b.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+                uav.Format = DXGI_FORMAT_R32_TYPELESS;
+                uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                uav.Buffer.FirstElement = (UINT)(b.offset / 4);
+                uav.Buffer.NumElements = (UINT)(b.length / 4);
+                uav.Buffer.StructureByteStride = 0;
+                uav.Buffer.CounterOffsetInBytes = 0;
+                uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                gCtx.device->CreateUnorderedAccessView(b.buffer->resource.Get(), nullptr, &uav, dst);
+                ++uavIdx;
+                break;
+            }
+            case 11: {
+                // storage image UAV (RWTexture2D / RWTexture3D)
+                D3D12_CPU_DESCRIPTOR_HANDLE dst{ drawCpu.ptr + (SIZE_T)(srvCount + uavIdx) * gCtx.drawInc };
+                if (!b.view || b.view->kind != Dx12Object::Kind::TextureView ||
+                    !b.view->sourceTexture || !b.view->sourceTexture->resource) {
+                    err = "bindDescriptorsEx: invalid storage image view";
+                    return false;
+                }
+                Dx12Object* tex = b.view->sourceTexture;
+                transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+                DXGI_FORMAT fmt = tex->dxgiFormat;
+                if (fmt == DXGI_FORMAT_UNKNOWN) {
+                    err = "bindDescriptorsEx: storage image has unknown format";
+                    return false;
+                }
+                uav.Format = fmt;
+                auto rd = tex->resource->GetDesc();
+                if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    uav.Texture3D.MipSlice = 0;
+                    uav.Texture3D.FirstWSlice = 0;
+                    uav.Texture3D.WSize = (UINT)-1;
+                } else if (rd.DepthOrArraySize > 1) {
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    uav.Texture2DArray.MipSlice = 0;
+                    uav.Texture2DArray.FirstArraySlice = 0;
+                    uav.Texture2DArray.ArraySize = rd.DepthOrArraySize;
+                    uav.Texture2DArray.PlaneSlice = 0;
+                } else {
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    uav.Texture2D.MipSlice = 0;
+                    uav.Texture2D.PlaneSlice = 0;
+                }
+                gCtx.device->CreateUnorderedAccessView(tex->resource.Get(), nullptr, &uav, dst);
+                ++uavIdx;
+                break;
+            }
+            default:
+                err = "bindDescriptorsEx: unknown binding type " + std::to_string(b.type);
+                return false;
+        }
+    }
+    ctx->nextDrawSlot += srvCount + uavCount;
+    if (!samplerCacheHit) {
+        ctx->nextSamplerSlot += samplerCount;
+    }
+
+    auto setTable = [&](UINT rootIndex, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
+        if (compute) ctx->commandList->SetComputeRootDescriptorTable(rootIndex, handle);
+        else ctx->commandList->SetGraphicsRootDescriptorTable(rootIndex, handle);
+    };
+    const UINT srvRoot = cbvCount;
+    const UINT uavRoot = cbvCount + (srvCount > 0 ? 1u : 0u);
+    const UINT samplerRoot = uavRoot + (uavCount > 0 ? 1u : 0u);
+    if (srvCount > 0) {
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = gCtx.drawHeap->GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += (UINT64)drawBase;
+        setTable(srvRoot, gpu);
+    }
+    if (uavCount > 0) {
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = gCtx.drawHeap->GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += (UINT64)drawBase + (UINT64)srvCount * gCtx.drawInc;
+        setTable(uavRoot, gpu);
+    }
+    if (samplerCount > 0) {
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = gCtx.drawSamplerHeap->GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += (UINT64)samplerBase;
+        setTable(samplerRoot, gpu);
+    }
+    // UAV barriers for all writable resources used by this draw/dispatch.
+    if (uavCount > 0) {
+        for (const DrawBinding& b : bindings) {
+            ID3D12Resource* res = nullptr;
+            if ((b.type == 5 || b.type == 9) && b.buffer && b.buffer->resource) {
+                res = b.buffer->resource.Get();
+            } else if (b.type == 11 && b.view && b.view->sourceTexture &&
+                       b.view->sourceTexture->resource) {
+                res = b.view->sourceTexture->resource.Get();
+            }
+            if (!res) continue;
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier.UAV.pResource = res;
+            ctx->commandList->ResourceBarrier(1, &barrier);
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool pushDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bindings,
+    std::string& err) {
+    return bindDescriptorsEx(ctx, bindings, false, err);
+}
+
+bool setViewport(CommandContext* ctx, int x, int y, int w, int h, std::string& err) {
+    if (!ctx || !ctx->listOpen) { err = "setViewport: no open command list"; return false; }
+    D3D12_VIEWPORT vp{ (FLOAT)x, (FLOAT)y, (FLOAT)std::max(1, w), (FLOAT)std::max(1, h), 0.0f, 1.0f };
+    ctx->commandList->RSSetViewports(1, &vp);
+    return true;
+}
+
+bool generateMipmaps(CommandContext* ctx, Dx12Object* tex, bool linear,
+    std::string& err) {
+    (void)linear;
+    if (!ctx || !ctx->listOpen) { err = "generateMipmaps: no open command list"; return false; }
+    if (!tex || tex->kind != Dx12Object::Kind::Texture || !tex->resource) {
+        err = "generateMipmaps: invalid texture"; return false;
+    }
+    auto rd = tex->resource->GetDesc();
+    UINT mips = rd.MipLevels;
+    if (mips <= 1) return true;
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return true;
+    // Place resource in COMMON so same-resource subresource copies are legal
+    // without per-subresource barriers.
+    transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_COMMON);
+    const UINT layers = rd.DepthOrArraySize;
+    for (UINT layer = 0; layer < layers; ++layer) {
+        for (UINT m = 1; m < mips; ++m) {
+            UINT dstW = std::max(1u, (UINT)rd.Width >> m);
+            UINT dstH = std::max(1u, (UINT)rd.Height >> m);
+            UINT srcSub = (m - 1) + layer * mips;
+            UINT dstSub = m + layer * mips;
+            D3D12_TEXTURE_COPY_LOCATION src{};
+            src.pResource = tex->resource.Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            src.SubresourceIndex = srcSub;
+            D3D12_TEXTURE_COPY_LOCATION dst{};
+            dst.pResource = tex->resource.Get();
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.SubresourceIndex = dstSub;
+            D3D12_BOX box{ 0, 0, 0, dstW, dstH, 1 };
+            ctx->commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        }
+    }
+    return true;
+}
+
+Dx12ComputePipelineEx* createIrisComputePipeline(const PipelineDesc& desc, std::string& err) {
+    std::lock_guard<std::mutex> pipelineCreateLock(gPipelineCreateMutex);
+    if (!ensureDevice(err)) return nullptr;
+    std::vector<uint8_t> csBytes = desc.vsBytes;
+    ComPtr<ID3DBlob> csBlob;
+    if (!compileShaderBytecodeDxc(csBytes, "compute", "cs_6_0", csBlob, err)) return nullptr;
+
+    std::vector<uint8_t> cbvRegs;
+    std::vector<D3D12_DESCRIPTOR_RANGE> srvRanges, uavRanges, samplerRanges;
+    for (const PipelineDesc::Binding& b : desc.bindings) {
+        if (b.type == 0) { cbvRegs.push_back(b.reg); continue; }
+        if (b.type == 5 || b.type == 9 || b.type == 11) {
+            D3D12_DESCRIPTOR_RANGE r{};
+            r.NumDescriptors = 1;
+            r.RegisterSpace = 0;
+            r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+            r.BaseShaderRegister = b.reg;
+            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            uavRanges.push_back(r);
+            continue;
+        }
+        D3D12_DESCRIPTOR_RANGE r{};
+        r.NumDescriptors = 1;
+        r.RegisterSpace = 0;
+        r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        r.BaseShaderRegister = b.reg;
+        r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRanges.push_back(r);
+        if (b.type == 8) {
+            D3D12_DESCRIPTOR_RANGE sr{};
+            sr.NumDescriptors = 1;
+            sr.RegisterSpace = 0;
+            sr.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+            sr.BaseShaderRegister = b.reg;
+            sr.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            samplerRanges.push_back(sr);
+        }
+    }
+    std::vector<D3D12_ROOT_PARAMETER> params;
+    params.reserve(cbvRegs.size() + 3);
+    for (uint8_t reg : cbvRegs) {
+        D3D12_ROOT_PARAMETER p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        p.Descriptor.ShaderRegister = reg;
+        p.Descriptor.RegisterSpace = 0;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    }
+    auto addTable = [&](std::vector<D3D12_DESCRIPTOR_RANGE>& ranges) {
+        if (ranges.empty()) return;
+        D3D12_ROOT_DESCRIPTOR_TABLE table{};
+        table.NumDescriptorRanges = (UINT)ranges.size();
+        table.pDescriptorRanges = ranges.data();
+        D3D12_ROOT_PARAMETER p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p.DescriptorTable = table;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    };
+    addTable(srvRanges);
+    addTable(uavRanges);
+    addTable(samplerRanges);
+
+    // Dedicated root-constant CBV at b15 for gl_NumWorkGroups (uint3).
+    // It is appended after the plan-derived parameters so bindDescriptorsEx
+    // parameter indexing is unchanged; irisComputeDispatch updates it per call.
+    const UINT numWorkgroupsParam = (UINT)params.size();
+    {
+        D3D12_ROOT_PARAMETER p{};
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p.Constants.ShaderRegister = 15;
+        p.Constants.RegisterSpace = 0;
+        p.Constants.Num32BitValues = 3;
+        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(p);
+    }
+
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.NumParameters = (UINT)params.size();
+    rsDesc.pParameters = params.empty() ? nullptr : params.data();
+    rsDesc.NumStaticSamplers = 0;
+    rsDesc.pStaticSamplers = nullptr;
+    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    ComPtr<ID3DBlob> rsBlob, rsErr;
+    HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0,
+        &rsBlob, &rsErr);
+    if (FAILED(hr)) {
+        err = "createIrisComputePipeline: D3D12SerializeRootSignature hr=0x" + hrText(hr);
+        return nullptr;
+    }
+    ComPtr<ID3D12RootSignature> rootSig;
+    hr = gCtx.device->CreateRootSignature(0, rsBlob->GetBufferPointer(),
+        rsBlob->GetBufferSize(), IID_PPV_ARGS(&rootSig));
+    if (FAILED(hr)) {
+        err = "createIrisComputePipeline: CreateRootSignature hr=0x" + hrText(hr);
+        return nullptr;
+    }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = rootSig.Get();
+    psoDesc.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
+    psoDesc.NodeMask = 0;
+    psoDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+    ComPtr<ID3D12PipelineState> pso;
+    hr = gCtx.device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso));
+    if (FAILED(hr)) {
+        err = "createIrisComputePipeline: CreateComputePipelineState hr=0x" + hrText(hr);
+        return nullptr;
+    }
+    auto pipeline = std::make_unique<Dx12ComputePipelineEx>();
+    pipeline->rootSig = rootSig;
+    pipeline->pso = pso;
+    pipeline->numWorkgroupsParam = numWorkgroupsParam;
+    return pipeline.release();
+}
+
+void destroyIrisComputePipeline(Dx12ComputePipelineEx* pipeline) {
+    delete pipeline;
+}
+
+bool irisComputeDispatch(CommandContext* ctx, Dx12ComputePipelineEx* pipeline,
+    const std::vector<DrawBinding>& bindings, bool indirect, Dx12Object* indirectBuffer,
+    long long indirectOffset, int groupX, int groupY, int groupZ, std::string& err) {
+    if (!ctx || !ctx->listOpen) { err = "irisComputeDispatch: no open command list"; return false; }
+    if (!pipeline || !pipeline->rootSig || !pipeline->pso) {
+        err = "irisComputeDispatch: invalid pipeline"; return false;
+    }
+    ctx->commandList->SetComputeRootSignature(pipeline->rootSig.Get());
+    ctx->commandList->SetPipelineState(pipeline->pso.Get());
+    if (!bindDescriptorsEx(ctx, bindings, true, err)) return false;
+    if (pipeline->numWorkgroupsParam != static_cast<UINT>(-1)) {
+        UINT groups[3] = {
+            (UINT)std::max(0, groupX),
+            (UINT)std::max(0, groupY),
+            (UINT)std::max(0, groupZ),
+        };
+        ctx->commandList->SetComputeRoot32BitConstants(
+            pipeline->numWorkgroupsParam, 3, groups, 0);
+    }
+    if (indirect) {
+        if (!indirectBuffer || indirectBuffer->kind != Dx12Object::Kind::Buffer ||
+            !indirectBuffer->resource) {
+            err = "irisComputeDispatch: invalid indirect buffer"; return false;
+        }
+        transitionBufferTo(ctx, indirectBuffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        ctx->commandList->ExecuteIndirect(gCtx.cmdSigDispatch.Get(), 1,
+            indirectBuffer->resource.Get(), (UINT64)indirectOffset, nullptr, 0);
+    } else {
+        ctx->commandList->Dispatch((UINT)std::max(0, groupX), (UINT)std::max(0, groupY),
+            (UINT)std::max(0, groupZ));
+    }
+    return true;
 }
 
 }  // namespace dx12mc

@@ -89,16 +89,21 @@ struct DeviceContext {
     ComPtr<ID3D12DescriptorHeap> frameRtvHeap; // 帧级瞬态 RTV（每帧从 0 复用）
     ComPtr<ID3D12DescriptorHeap> dsvHeap;      // DSV
     ComPtr<ID3D12DescriptorHeap> samplerHeap;  // Sampler（SHADER_VISIBLE）
+    ComPtr<ID3D12DescriptorHeap> samplerCpuHeap; // Sampler CPU-only 镜像堆（CopyDescriptorsSimple 复制源）
     ComPtr<ID3D12DescriptorHeap> drawHeap;     // P6：每帧瞬时 CBV/SRV 描述符（SHADER_VISIBLE，ring x2）
 
     // P33 async：开启异步分区后，drawHeap 的每个帧段被划出一部分给 worker 分区，
     // 同步 ring 只允许使用每段起始的 syncRingReserve 个槽位。0 = 未开启异步分区
     // （同步 ring 可用整段 kDrawHeapPerFrame）。由 dx12AsyncDescriptorCreate 设置。
+    // Iris/DX12: per-frame transient sampler descriptors.
+    ComPtr<ID3D12DescriptorHeap> drawSamplerHeap;
+
     UINT syncRingReserve = 0;
 
     // P6：ExecuteIndirect 用 command signature（DrawIndexedInstanced / DrawInstanced）
     ComPtr<ID3D12CommandSignature> cmdSigIndexed;
     ComPtr<ID3D12CommandSignature> cmdSigNonIndexed;
+    ComPtr<ID3D12CommandSignature> cmdSigDispatch;
 
     UINT srvInc = 0, rtvInc = 0, dsvInc = 0, samplerInc = 0;
     UINT drawInc = 0;  // == srvInc（同属 CBV_SRV_UAV 堆类型）
@@ -219,6 +224,9 @@ Dx12Object* createTexture(int usage, int format, int width, int height,
 Dx12Object* createBuffer(int usage, long long size, std::string& err);
 Dx12Object* createSampler(int addressU, int addressV, int minFilter,
     int magFilter, int maxAnisotropy, float maxLod, std::string& err);
+// Iris sampler description: full filter / mip / comparison control.
+Dx12Object* createSamplerEx(int addressMode, int minLinear, int magLinear,
+    int mipLinear, int mipmapped, int comparison, float maxLod, std::string& err);
 Dx12Object* createTextureView(Dx12Object* texture, int baseMipLevel,
     int mipLevels, std::string& err);
 void destroyObject(Dx12Object* obj);
@@ -259,13 +267,15 @@ struct RtvDsvKeyHash {
     }
 };
 
+constexpr UINT kMaxCommandRing = 16;
+
 struct CommandContext {
-    ComPtr<ID3D12CommandAllocator> allocators[3];   // 三帧飞行，等待 value-2 后复用
-    // P55：command list 也改为 3 路 ring（此前只有单条 list，导致主线程必须等上一帧
-    // GPU 执行完才能 Reset 同一条 list → CPU 录制与 GPU 执行被完全串行化，
-    // 实测 GPU 仅 33%、CPU 仅 29% 却只跑到 ~680 FPS）。现在 list 与 allocator 一一
-    // 对应同一槽位，主线程录制帧 N 时用的是与帧 N-3 相同的槽位，只需等该槽位的 fence。
-    ComPtr<ID3D12GraphicsCommandList> commandLists[3];
+    // 默认 3 路 ring；帧生成上下文需要在一个真实帧内连续提交 6 次
+    // （捕获 + 最多 5 张生成帧），使用更大的 ring 避免被自己的 in-flight
+    // per-list fence 挡住（否则每帧都要等 GPU 跑完主帧才能继续录制）。
+    UINT ringSize = 3;
+    ComPtr<ID3D12CommandAllocator> allocators[kMaxCommandRing];
+    ComPtr<ID3D12GraphicsCommandList> commandLists[kMaxCommandRing];
     ComPtr<ID3D12Fence> fence;
     UINT64 fenceValue = 0;              // 最近一次 Signal 的值（从 1 开始递增）
     HANDLE fenceEvent = nullptr;        // SetEventOnCompletion 用
@@ -276,7 +286,7 @@ struct CommandContext {
     UINT currentListSlot = 0;
     // P55：各槽位最后一次提交的 per-list fence 值。begin 时等本槽位的值，
     // 保证该槽位的 list/allocator 不再被 GPU 引用后再 Reset。
-    UINT64 slotFence[3] = {0, 0, 0};
+    UINT64 slotFence[kMaxCommandRing] = {};
     // P55：指向 commandLists[currentListSlot] 的裸指针，供全部录制调用点直接使用
     // （保持原有 `ctx->commandList->Foo()` 写法不变）。由 beginCommandListWithWait 指向当前槽位。
     ID3D12GraphicsCommandList* commandList = nullptr;
@@ -298,6 +308,13 @@ struct CommandContext {
     // 帧 N+2 重写帧 N 半区时 submit 已等 N 完成，故 x2 足够）
     UINT drawHeapSlotBase = 0;
     UINT nextDrawSlot = 0;
+    // Iris/DX12: per-frame transient sampler ring.
+    UINT drawSamplerSlotBase = 0;
+    UINT nextSamplerSlot = 0;
+    // Iris/DX12: 每帧 sampler 组合缓存（key=sampler 句柄 FNV-1a 哈希，value=槽位偏移）。
+    uint64_t samplerCacheHits = 0;
+    uint64_t samplerCacheMisses = 0;
+    std::unordered_map<uint64_t, UINT> frameSamplerCache;
 
     // P33 async：记录上一次 submitCommandList 写入的 queue fence 值。
     // beginCommandListWithWait 据此等待 GPU 完成上一帧后再 Reset allocator，
@@ -343,8 +360,10 @@ struct CommandContext {
     }
 };
 
-// 创建命令上下文：3 个 allocator + command list + fence + event。
+// 创建命令上下文：默认 3 个 allocator + command list + fence + event。
 CommandContext* createCommandEncoder(std::string& err);
+// 自定义 ring 深度（帧生成/多帧呈现一次真实帧内会连续提交多次，需要更大 ring）。
+CommandContext* createCommandEncoderWithRing(UINT ringSlots, std::string& err);
 void destroyCommandEncoder(CommandContext* ctx);
 
 // 开始录制：先等待 GPU 完成 waitForValue 对应的提交（若 waitForValue > 0），
@@ -542,6 +561,7 @@ struct Dx12Pipeline {
     ComPtr<ID3D12PipelineState> withDepth;     // 总是创建；DSV=D32_FLOAT（镜像官方 depthAttachmentFormat=126）
     ComPtr<ID3D12PipelineState> withoutDepth;  // 仅 depthState==null 时创建；DSV=UNKNOWN
     int topology = 4;  // MC PrimitiveTopology ordinal（setPipeline 时 IASetPrimitiveTopology 用）
+    bool suppressDraw = false;  // GS input primitive incompatible with draw topology
     // P6：per-slot 修正 stride（由 inputElements 实际格式推算，覆盖 Java 侧 getVertexSize() 的错误值）
     std::unordered_map<int, UINT> vertexStrides;
 };
@@ -563,12 +583,23 @@ struct PipelineDesc {
     struct Binding {
         // 0=CBV，1=SRV+static sampler，2=SRV(texel)，3=SRV+linear/CLAMP，
         // 4=SRV+point/mip-linear，5=UAV（结构化缓冲 / SSBO）
+        // Iris/DX12 additions:
+        // 8=SRV(texture)+dynamic sampler, 9=UAV raw ByteAddressBuffer,
+        // 10=SRV raw ByteAddressBuffer, 11=UAV texture (RWTexture2D/3D)
         uint8_t type = 0;
         uint8_t reg = 0;
     };
+    // Optional Iris pipeline extensions (defaults keep vanilla behaviour).
+    float depthBiasConstant = 0.0f;
+    float depthBiasSlope = 0.0f;
+    std::vector<std::pair<int, int>> strideOverrides;
+    // Iris shaders are plain D3D12 HLSL (no SM5.1-only features); compiling
+    // them as SM5.0 via FXC is several times faster than SM5.1.
+    bool irisStyle = false;
 
     std::vector<uint8_t> vsBytes;  // HLSL 源码（vs_5_1 编译）
     std::vector<uint8_t> psBytes;  // HLSL 源码（ps_5_1 编译）
+    std::vector<uint8_t> gsBytes;  // HLSL 源码（gs 阶段，Iris 可选扩展）
     int colorCount = 0;
     std::vector<ColorTarget> colorTargets;
     bool hasDepth = false;
@@ -577,6 +608,9 @@ struct PipelineDesc {
     int depthCompareOp = 0;
     int topology = 0;       // PrimitiveTopology ordinal
     bool cullEnabled = false;
+    // True when the vertex shader mirrors clip-space Y (OpenGL bottom-up Iris
+    // targets); front-face winding must be reversed to match culling/gl_FrontFacing.
+    bool flipWinding = false;
     int polygonMode = 0;    // PolygonMode ordinal（0=FILL, 1=WIREFRAME）
     std::vector<InputElement> inputElements;
     std::vector<Binding> bindings;  // 按 shader 声明顺序（register = 序号）
@@ -653,11 +687,12 @@ struct BlitPipeline {
 void setBlitUpscaleParams(int mode, float sharpness);
 void getBlitUpscaleParams(int& mode, float& sharpness);
 
-// 帧生成配置（自研帧间插值：真实帧之后再 present 一张 prev/cur 的混合帧）：
+// 帧生成配置（自研帧间插值：真实帧之后再 present N 张 prev/cur 的混合帧）：
 //   mode   0 = 关闭（默认）, 1 = 开启
 //   weight 0..1 混合权重（越大越靠近当前真实帧）
-void setFrameGenParams(int mode, float weight);
-void getFrameGenParams(int& mode, float& weight);
+//   frames 每个真实帧额外生成的帧数（1..5，即 2x..6x）
+void setFrameGenParams(int mode, float weight, int frames);
+void getFrameGenParams(int& mode, float& weight, int& frames);
 
 // 懒初始化 blit 管线（线程安全：第一次调用创建，后续直接返回）。
 void initBlitPipeline(std::string& err);
@@ -700,6 +735,7 @@ struct DrawBinding {
     long long offset = 0;           // CBV offset / SSBO 起始字节
     long long length = 0;           // CBV length（内部向上取整 256）/ SSBO 总字节
     int texelFormat = 0;            // TEXEL SRV 的 GpuFormat ordinal / SSBO 元素字节数
+    Dx12Object* sampler = nullptr;  // Iris type 8: dynamic sampler object
     Dx12Object* view = nullptr;     // SAMPLED_IMAGE 的 texture view
 };
 // B（拆根签名）：CBV 走 root descriptor（SetGraphicsRootConstantBufferView，不占堆
@@ -707,6 +743,26 @@ struct DrawBinding {
 // SetGraphicsRootDescriptorTable(cbvCount) / (cbvCount + (srvCount > 0 ? 1 : 0))。
 bool pushDescriptors(CommandContext* ctx, const std::vector<DrawBinding>& bindings,
     std::string& err);
+// Iris/DX12: extended descriptor binding (supports dynamic samplers, raw SSBO,
+// storage images and texture UAVs). Same order as the pipeline descriptor bindings.
+bool pushDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bindings,
+    std::string& err);
+
+// Iris/DX12 extensions: viewport, mip generation, generic compute pipeline.
+bool setViewport(CommandContext* ctx, int x, int y, int w, int h, std::string& err);
+bool generateMipmaps(CommandContext* ctx, Dx12Object* texture, bool linear,
+    std::string& err);
+
+struct Dx12ComputePipelineEx {
+    ComPtr<ID3D12RootSignature> rootSig;
+    ComPtr<ID3D12PipelineState> pso;
+    UINT numWorkgroupsParam = static_cast<UINT>(-1);
+};
+Dx12ComputePipelineEx* createIrisComputePipeline(const PipelineDesc& desc, std::string& err);
+void destroyIrisComputePipeline(Dx12ComputePipelineEx* pipeline);
+bool irisComputeDispatch(CommandContext* ctx, Dx12ComputePipelineEx* pipeline,
+    const std::vector<DrawBinding>& bindings, bool indirect, Dx12Object* indirectBuffer,
+    long long indirectOffset, int groupX, int groupY, int groupZ, std::string& err);
 
 bool drawIndexedInstanced(CommandContext* ctx, UINT indexCount, UINT instanceCount,
     INT startIndexLocation, INT baseVertexLocation, UINT startInstanceLocation,
@@ -730,9 +786,9 @@ bool drawIndirect(CommandContext* ctx, Dx12Object* commands, long long offset,
 // PresentMode 序数 = 官方枚举 ordinal：IMMEDIATE=0, MAILBOX=1, FIFO=2,
 // FIFO_RELAXED=3。DXGI FLIP 模型支持 {0, 2, 3}（MAILBOX 无直接对应）。
 // ---------------------------------------------------------------------------
-// DLSS-G 多帧生成：每个真实帧最多额外生成 3 帧，加上真实帧共 4 次 Present，
-// 因此 swapchain 至少需要 4 个 back buffer，避免 Present 时等待空闲 buffer。
-constexpr UINT kSurfaceBufferCount = 4;  // 镜像官方 minImageCount max(3, min)
+// DLSS-G / 自研帧生成：每个真实帧最多额外生成 5 帧，加上真实帧共 6 次 Present，
+// 因此 swapchain 至少需要 6 个 back buffer，避免同一真实帧内复用尚未上屏的 buffer。
+constexpr UINT kSurfaceBufferCount = 6;  // 镜像官方 minImageCount max(3, min)
 
 struct Dx12Surface {
     ComPtr<IDXGISwapChain3> swapChain;
@@ -814,6 +870,8 @@ void presentSurface(Dx12Surface* s);
 // 帧生成专用：插值帧立刻上屏（syncInterval=0，允许 tearing 时带 ALLOW_TEARING），
 // 避免每个真实帧占用两个垂直同步周期导致帧率减半。
 void presentSurfaceInterpolated(Dx12Surface* s);
+// 实际上屏帧计数（包含真实帧与帧生成插值帧），供 F3 / Sodium 统计生成帧。
+void getPresentedFrameStats(uint64_t& totalPresented, uint64_t& generatedPresented);
 void destroySurface(Dx12Surface* s);
 // 仅清理表面，不调用 deviceWaitIdle（供 C++ 内部调用，在 render thread 已停止后使用）
 void destroySurfaceNoWaitIdle(Dx12Surface* s);

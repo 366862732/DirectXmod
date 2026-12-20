@@ -31,12 +31,21 @@ uint8_t readU8(const uint8_t*& p) {
     return *p++;
 }
 
+float readF32(const uint8_t*& p) {
+    float v;
+    std::memcpy(&v, p, sizeof(v));
+    p += sizeof(v);
+    return v;
+}
+
 bool readBytes(const uint8_t*& p, jsize remaining, int len, std::vector<uint8_t>& out) {
     if (len < 0 || len > remaining) return false;
     out.assign(p, p + len);
     p += len;
     return true;
 }
+
+thread_local std::string gLastGraphicsPipelineError;
 
 }  // namespace
 
@@ -46,9 +55,11 @@ extern "C" {
 // 失败不抛异常：记录 stderr 并返回 0（Java 侧视为无效管线）。
 JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPipeline(
     JNIEnv* env, jclass, jobject desc) {
+    gLastGraphicsPipelineError.clear();
     jsize total = 0;
     const uint8_t* p = readBuffer(env, desc, total);
     if (!p) {
+        gLastGraphicsPipelineError = "buffer is not direct";
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: buffer is not direct\n");
         return 0;
     }
@@ -96,11 +107,16 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
         remaining -= 6;
     }
     d.topology = readI32(p); remaining -= 4;
-    d.cullEnabled = readU8(p) != 0; remaining -= 1;
+    {
+        uint8_t cullMode = readU8(p);
+        d.cullEnabled = (cullMode & 1) != 0;
+        d.flipWinding = (cullMode & 2) != 0;
+    }
+    remaining -= 1;
     d.polygonMode = readI32(p); remaining -= 4;
 
     int elemCount = readI32(p); remaining -= 4;
-    if (elemCount < 0 || elemCount > 64) {
+    if (elemCount < 0 || elemCount > 128) {
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: bad inputElementCount %d\n", elemCount);
         return 0;
     }
@@ -117,7 +133,7 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
     remaining -= (jsize)elemCount * 24;
 
     int semanticCount = readI32(p); remaining -= 4;
-    if (semanticCount < 0 || semanticCount > 64) {
+    if (semanticCount < 0 || semanticCount > 128) {
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: bad semanticCount %d\n", semanticCount);
         return 0;
     }
@@ -141,7 +157,7 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
     }
 
     int entryCount = readI32(p); remaining -= 4;
-    if (entryCount < 0 || entryCount > 64) {
+    if (entryCount < 0 || entryCount > 128) {
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: bad entryCount %d\n", entryCount);
         return 0;
     }
@@ -152,15 +168,62 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateGraphicsPip
     }
     remaining -= (jsize)entryCount * 2;
 
+    // Optional Iris extension block: magic, depth bias, explicit slot strides.
+    if (remaining >= 4) {
+        int magic = readI32(p);
+        remaining -= 4;
+        if (magic == 0x49524958) {  // "XIRI" little-endian marker
+            if (remaining >= 12) {
+                d.depthBiasConstant = readF32(p);
+                d.depthBiasSlope = readF32(p);
+                remaining -= 8;
+                int strideCount = readI32(p);
+                remaining -= 4;
+                if (strideCount >= 0 && strideCount <= 64 && remaining >= strideCount * 8) {
+                    for (int i = 0; i < strideCount; ++i) {
+                        int slot = readI32(p);
+                        int stride = readI32(p);
+                        d.strideOverrides.emplace_back(slot, stride);
+                    }
+                    remaining -= strideCount * 8;
+                }
+                if (remaining >= 4) {
+                    int flags = readI32(p);
+                    remaining -= 4;
+                    if (flags & 1) {
+                        d.irisStyle = true;
+                    }
+                }
+                if (remaining >= 4) {
+                    int gsLen = readI32(p);
+                    remaining -= 4;
+                    if (gsLen < 0 || !readBytes(p, remaining, gsLen, d.gsBytes)) {
+                        std::fprintf(stderr,
+                            "[dx12] dx12CreateGraphicsPipeline: bad gsLen %d (remaining %d)\n",
+                            gsLen, remaining);
+                        return 0;
+                    }
+                    remaining -= gsLen;
+                }
+            }
+        }
+    }
+
     (void)remaining;  // 剩余字节允许非零（预留扩展）
 
     std::string err;
     dx12mc::Dx12Pipeline* pipeline = dx12mc::createGraphicsPipeline(d, err);
     if (!pipeline) {
+        gLastGraphicsPipelineError = err;
         std::fprintf(stderr, "[dx12] dx12CreateGraphicsPipeline: %s\n", err.c_str());
         return 0;
     }
     return reinterpret_cast<jlong>(pipeline);
+}
+
+JNIEXPORT jstring JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetLastGraphicsPipelineError(
+    JNIEnv* env, jclass) {
+    return env->NewStringUTF(gLastGraphicsPipelineError.c_str());
 }
 
 // void dx12DestroyPipeline(long pipeline)

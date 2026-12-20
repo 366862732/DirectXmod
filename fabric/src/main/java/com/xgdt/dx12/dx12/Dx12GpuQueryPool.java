@@ -1,6 +1,6 @@
 package com.xgdt.dx12.dx12;
 
-import com.mojang.blaze3d.systems.GpuQueryPool;
+import com.mojang.renderpearl.api.commands.GpuQueryPool;
 import java.util.OptionalLong;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;

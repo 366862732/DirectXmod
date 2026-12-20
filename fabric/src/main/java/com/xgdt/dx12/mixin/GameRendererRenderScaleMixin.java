@@ -35,8 +35,7 @@ public class GameRendererRenderScaleMixin {
     }
 
     @Inject(method = "render", at = @At("HEAD"), remap = false)
-    private void dx12_applyRenderScale(DeltaTracker deltaTracker, boolean advanceGameTime,
-                                       CallbackInfo ci) {
+    private void dx12_applyRenderScale(CallbackInfo ci) {
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft == null || minecraft.getWindow() == null) {
             return;

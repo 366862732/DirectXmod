@@ -7,7 +7,7 @@
 //   2. 最终 blit 之前，ngxDlssEvaluateSr 以低分辨率主颜色 + 深度 + MV 求值
 //      DLSS 超分，输出全分辨率纹理；blit 改用它作为源。
 //   3. blit 绘制完成后，ngxDlssAfterBlit 把真实 backbuffer 复制到保留纹理，
-//      作为 DLSS-G 的 pBackbuffer 求值 1..3 张生成帧，并把待呈现条目入队。
+//      作为 DLSS-G 的 pBackbuffer 求值 1..5 张生成帧，并把待呈现条目入队。
 //   4. 渲染线程在 submit 之后调用 ngxDlssPresentGeneratedFrames：依次把生成帧
 //      和保留的真实帧复制到 swapchain backbuffer 并 present。
 //
@@ -127,6 +127,9 @@ ID3D12Resource* createTex2D(DXGI_FORMAT fmt, UINT w, UINT h,
 
 NgxDlssConfig gCfg;
 
+// DLSS-G 单次最多生成的帧数（每真实帧额外 5 帧 = 6x，受驱动 MultiFrameCountMax 约束）。
+constexpr int kMaxDlssFrames = 5;
+
 // 外部超分后端（XeSS）请求捕获：即使 DLSS 关闭也要生成深度/运动矢量。
 std::atomic<bool> gExternalCapture{false};
 
@@ -157,7 +160,7 @@ struct SlotResources {
     ComPtr<ID3D12Resource> mv;      // R16G16_FLOAT，渲染分辨率，UAV
     ComPtr<ID3D12Resource> srOut;   // RGBA8，输出分辨率，UAV
     ComPtr<ID3D12Resource> real;    // RGBA8，输出分辨率，COPY_DEST/SRV
-    ComPtr<ID3D12Resource> gen[3];  // RGBA8，输出分辨率，UAV/COPY_SOURCE
+    ComPtr<ID3D12Resource> gen[kMaxDlssFrames];  // RGBA8，输出分辨率，UAV/COPY_SOURCE
     UINT renderW = 0, renderH = 0;
     UINT outW = 0, outH = 0;
 
@@ -168,7 +171,11 @@ struct SlotResources {
     }
 
     bool dlssValid() const {
-        return srOut && real && gen[0] && gen[1] && gen[2];
+        if (!srOut || !real) return false;
+        for (int i = 0; i < kMaxDlssFrames; ++i) {
+            if (!gen[i]) return false;
+        }
+        return true;
     }
 };
 
@@ -270,13 +277,20 @@ void main(uint3 tid : SV_DispatchThreadID)
     if (tid.x >= w || tid.y >= h) return;
 
     float d = inDepth.Load(int3(tid.x, tid.y, 0));
-    outDepth[tid.x, tid.y] = d;
+    outDepth[tid.xy] = d;
 
     float2 uv = (float2(tid.xy) + 0.5) / renderSize;
     float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
     float4 world = mul(clip, invVPJittered);
+    if (abs(world.w) < 1e-5) {
+        // Reverse-Z sky pixels have depth 0 and inverse projection gives w=0
+        // (point at infinity). Use a tiny positive depth to get the far-plane
+        // direction so camera rotation still produces correct sky motion vectors.
+        clip.z = max(d, 1e-3);
+        world = mul(clip, invVPJittered);
+    }
     if (abs(world.w) < 1e-7) {
-        outMv[tid.x, tid.y] = float2(0.0, 0.0);
+        outMv[tid.xy] = float2(0.0, 0.0);
         return;
     }
     world /= world.w;
@@ -284,7 +298,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     float4 curClip = mul(world, curVP);
     float4 prevClip = mul(world, prevVP);
     if (abs(curClip.w) < 1e-7 || abs(prevClip.w) < 1e-7) {
-        outMv[tid.x, tid.y] = float2(0.0, 0.0);
+        outMv[tid.xy] = float2(0.0, 0.0);
         return;
     }
 
@@ -292,7 +306,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     float2 prevNdc = prevClip.xy / prevClip.w;
     // 官方约定：current -> previous，单位为渲染像素；屏幕空间 y 向下。
     float2 mv = (prevNdc - curNdc) * float2(0.5 * renderSize.x, -0.5 * renderSize.y);
-    outMv[tid.x, tid.y] = mv;
+    outMv[tid.xy] = mv;
 }
 )";
 
@@ -465,7 +479,7 @@ bool createSlotResources(UINT renderW, UINT renderH, UINT outW, UINT outH,
             s.real.Attach(createTex2D(DXGI_FORMAT_R8G8B8A8_UNORM, outW, outH,
                 D3D12_RESOURCE_FLAG_NONE, err));
             if (!s.real) return false;
-            for (int k = 0; k < 3; ++k) {
+            for (int k = 0; k < kMaxDlssFrames; ++k) {
                 s.gen[k].Attach(createTex2D(DXGI_FORMAT_R8G8B8A8_UNORM, outW, outH,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, err));
                 if (!s.gen[k]) return false;
@@ -645,7 +659,7 @@ bool ensureFgFeature(CommandContext* ctx, UINT renderW, UINT renderH,
     unsigned int maxFrames = 0;
     if (!NVSDK_NGX_FAILED(params->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,
             &maxFrames)) && maxFrames > 0) {
-        gFgMaxFrames = std::min<UINT>(maxFrames, 3u);
+        gFgMaxFrames = (UINT)std::min<unsigned int>(maxFrames, (unsigned int)kMaxDlssFrames);
     } else {
         gFgMaxFrames = 1;
     }
@@ -658,8 +672,8 @@ bool ensureFgFeature(CommandContext* ctx, UINT renderW, UINT renderH,
     gFgFeatureOutH = outH;
     gFgNeedsReset = true;
     gFgFeatureActive.store(true);
-    dbgLog("DLSS-G: feature created render=%ux%u out=%ux%u maxFrames=%u",
-        renderW, renderH, outW, outH, gFgMaxFrames);
+    dbgLog("DLSS-G: feature created render=%ux%u out=%ux%u maxFrames=%u driverRawMax=%u",
+        renderW, renderH, outW, outH, gFgMaxFrames, maxFrames);
     return true;
 }
 
@@ -952,7 +966,8 @@ void fillFgOptParams(const FrameCapture& c, int count, int index, bool reset,
     o.automodeOverrideReset = false;
     o.notRenderingGameFrames = gNotRenderingGameFrames;
     o.orthoProjection = false;
-    o.motionVectorsInvalidValue = 0.0f;
+    // 0 是静止/天空像素的合法运动矢量值，不能拿来做“无效值”哨兵。
+    o.motionVectorsInvalidValue = 3.402823466e+38f;
     o.motionVectorsDilated = false;
     o.menuDetectionEnabled = false;
 }
@@ -987,8 +1002,15 @@ bool afterBlit(CommandContext* ctx, Dx12Surface* s, std::string& err) {
         return false;
     }
 
-    const int requested = std::max(1, std::min(gCfg.fgFrames, 3));
+    const int requested = std::max(1, std::min(gCfg.fgFrames, kMaxDlssFrames));
     const int count = std::max(1, std::min<int>(requested, (int)gFgMaxFrames));
+    static int lastReq = -1, lastCount = -1;
+    if (requested != lastReq || count != lastCount) {
+        lastReq = requested;
+        lastCount = count;
+        dbgLog("DLSS-G: requested=%d frames, driver max=%u -> evaluating %d generated frame(s)",
+            requested, gFgMaxFrames, count);
+    }
 
     // 重置时 DLSS-G 输出的“生成帧”只是输入帧的拷贝，生成多张会得到重复画面。
     // 指南允许在重置帧把 MultiFrameCount 改成 1（帧对之间可改变），因此只求值
@@ -1073,7 +1095,9 @@ bool copyToBackbuffer(Dx12Surface* s, ID3D12Resource* src, bool acquire,
     int& copiedIdx, std::string& err) {
     copiedIdx = -1;
     if (!gPresentCtx) {
-        gPresentCtx = createCommandEncoder(err);
+        // DLSS-G 每个真实帧提交 生成帧 copy + 真实帧 copy（最多可达 2x6 次），
+        // 用大 ring 避免 copy 命令列表被自身 in-flight fence 阻塞。
+        gPresentCtx = createCommandEncoderWithRing(kMaxCommandRing, err);
         if (!gPresentCtx) return false;
     }
     if (acquire) {
@@ -1130,7 +1154,8 @@ bool presentGeneratedFrames(Dx12Surface* s, CommandContext* mainCtx,
         }
     }
     if (!found) return false;
-    if (pending.count <= 0 || pending.slot < 0 || pending.slot >= 3) return false;
+    if (pending.count <= 0 || pending.count > kMaxDlssFrames
+        || pending.slot < 0 || pending.slot >= 3) return false;
 
     SlotResources& sr = gSlots[pending.slot];
     if (!sr.dlssValid()) return false;
@@ -1173,7 +1198,7 @@ void ngxDlssSetConfig(const NgxDlssConfig& cfg) {
     NgxDlssConfig next = cfg;
     next.quality = std::max(0, std::min(5, next.quality));
     next.preset = std::max(0, std::min(13, next.preset));
-    next.fgFrames = std::max(1, std::min(3, next.fgFrames));
+    next.fgFrames = std::max(1, std::min(kMaxDlssFrames, next.fgFrames));
 
     const bool changed = next.srEnabled != gCfg.srEnabled
         || next.quality != gCfg.quality || next.preset != gCfg.preset

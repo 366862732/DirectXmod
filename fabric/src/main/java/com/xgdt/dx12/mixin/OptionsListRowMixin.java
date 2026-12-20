@@ -31,8 +31,8 @@ public abstract class OptionsListRowMixin {
     private List<OptionsList.OptionInstanceWidget> children;
 
     @Inject(method = "extractContent", at = @At("HEAD"), cancellable = true)
-    private void gl4dx12$layoutRow(GuiGraphicsExtractor graphics, int mouseX, int mouseY, boolean hovered,
-                                   float a, CallbackInfo ci) {
+    private void gl4dx12$layoutRow(GuiGraphicsExtractor graphics, boolean hovered,
+                                   CallbackInfo ci) {
         LayoutElement self = (LayoutElement) (Object) this;
         int rowLeft = self.getX();
         int rowWidth = self.getWidth();
@@ -47,7 +47,7 @@ public abstract class OptionsListRowMixin {
             int widgetWidth = count > 1 ? twoColumnWidth : Math.min(rowWidth, widget.getWidth());
             widget.setWidth(widgetWidth);
             widget.setPosition(rowLeft + offset, contentY);
-            widget.extractRenderState(graphics, mouseX, mouseY, a);
+            widget.extractRenderState(graphics);
             offset += widgetWidth + gap;
         }
         ci.cancel();

@@ -35,13 +35,13 @@ public class LevelRendererProfMixin {
     }
 
     @Inject(method = "prepareChunkRenders", at = @At("HEAD"), remap = false)
-    private void dx12_profPrepareChunksHead(Matrix4fc modelViewMatrix,
+    private void dx12_profPrepareChunksHead(Matrix4fc modelViewMatrix, boolean renderOutline,
                                             CallbackInfoReturnable<ChunkSectionsToRender> cir) {
         Dx12RenderProf.begin(Dx12RenderProf.PREPARE_CHUNKS);
     }
 
     @Inject(method = "prepareChunkRenders", at = @At("RETURN"), remap = false)
-    private void dx12_profPrepareChunksReturn(Matrix4fc modelViewMatrix,
+    private void dx12_profPrepareChunksReturn(Matrix4fc modelViewMatrix, boolean renderOutline,
                                               CallbackInfoReturnable<ChunkSectionsToRender> cir) {
         Dx12RenderProf.end(Dx12RenderProf.PREPARE_CHUNKS);
     }

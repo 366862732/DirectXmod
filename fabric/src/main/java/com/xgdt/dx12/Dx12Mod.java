@@ -7,7 +7,6 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.resources.Identifier;
-import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,7 +35,7 @@ public class Dx12Mod implements ClientModInitializer {
         LOGGER.info("DX12 backend is registered via PreferredGraphicsApiMixin; "
             + "creation is driven by the vanilla backend-selection loop");
         offlineRenderKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-            "key.gl4dx12.offline_render", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_F10,
+            "key.gl4dx12.offline_render", InputConstants.Type.KEYBOARD, InputConstants.KEY_F10,
             KeyMapping.Category.register(Identifier.fromNamespaceAndPath("gl4dx12", "main"))));
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (offlineRenderKey.consumeClick()) {

@@ -49,6 +49,7 @@ add_library(dx12_mc SHARED
     src/jni_bridge_p33.cpp
     src/jni_bridge_p68.cpp
     src/jni_bridge_p69.cpp
+    src/jni_bridge_iris.cpp
 )
 
 # d3dcompiler：D3DCompile 把 HLSL 编译为 DXBC（vs_5_1/ps_5_1）

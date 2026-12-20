@@ -1,12 +1,13 @@
 package com.xgdt.dx12.dx12;
 
-import com.mojang.blaze3d.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
+import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
-import com.mojang.blaze3d.preprocessor.GlslPreprocessor;
-import com.mojang.blaze3d.shaders.ShaderType;
+import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormatElement;
-import com.mojang.blaze3d.vulkan.glsl.ShaderCompileException;
+import com.mojang.renderpearl.util.ShaderCompileException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -127,7 +128,7 @@ public class Dx12ShaderCompiler implements AutoCloseable {
      */
     public Dx12IntermediaryShaderModule createIntermediary(String filename, String source, ShaderType type)
         throws ShaderCompileException {
-        source = GlslPreprocessor.injectDefines(source, this.globalDefines);
+        source = injectDefines(source, this.globalDefines.asSourceDirectives());
         int shaderType = type == ShaderType.FRAGMENT ? 1 : 0;  // SHADERC_FRAGMENT_SHADER=1, VERTEX=0
         ByteBuffer sourceBuffer = MemoryUtil.memUTF8(source, false);
         ByteBuffer filenameBuffer = MemoryUtil.memUTF8(filename);
@@ -164,11 +165,11 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         List<Dx12BindGroupEntry> entries = new ArrayList<>();
         addToBindGroup(entries, vertex, pipeline);
         addToBindGroup(entries, fragment, pipeline);
-
-        List<String> vertexOutputNames = new ArrayList<>();
-        for (Dx12IntermediaryShaderModule.SpvVariable variable : vertex.outputs()) {
-            vertexOutputNames.add(variable.name());
+        if (pipeline.pushConstantSize() > 0) {
+            entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.UNIFORM_BUFFER,
+                Dx12CompiledRenderPipeline.PUSH_CONSTANT_BINDING, null));
         }
+
         List<String> vertexInputNames = new ArrayList<>();
         for (VertexFormat vertexFormat : pipeline.getVertexFormatBindings()) {
             if (vertexFormat == null) continue;
@@ -176,14 +177,64 @@ public class Dx12ShaderCompiler implements AutoCloseable {
                 vertexInputNames.add(attribute.name());
             }
         }
+        return compileModules(pipeline.getLocation().toString(), vertex, fragment,
+            vertexInputNames, entries, flipY);
+    }
+
+    /**
+     * 26.4 正常路径：SPIR-V 已由原版前端编译，CreateInfo 里已经是最终 binding 顺序，
+     * 这里只做 rebind + HLSL 交叉编译。
+     */
+    public Dx12CompiledShader compile(CompiledRenderPipeline.CreateInfo createInfo,
+        Dx12IntermediaryShaderModule vertex, Dx12IntermediaryShaderModule fragment,
+        List<Dx12BindGroupEntry> entries, boolean flipY) throws ShaderCompileException {
+        List<String> vertexInputNames = new ArrayList<>();
+        List<CompiledRenderPipeline.CreateInfo.AttribBinding> attribBindings =
+            new ArrayList<>(createInfo.attribBindings());
+        attribBindings.sort(java.util.Comparator.comparingInt(
+            CompiledRenderPipeline.CreateInfo.AttribBinding::location));
+        for (CompiledRenderPipeline.CreateInfo.AttribBinding binding : attribBindings) {
+            String name = vertex.inputNameAtLocation(binding.location());
+            if (name != null) {
+                vertexInputNames.add(name);
+            }
+        }
+        if (vertexInputNames.isEmpty()) {
+            for (Dx12IntermediaryShaderModule.SpvVariable variable : vertex.inputs()) {
+                vertexInputNames.add(variable.name());
+            }
+        }
+        return compileModules(createInfo.name(), vertex, fragment, vertexInputNames, entries, flipY);
+    }
+
+    private Dx12CompiledShader compileModules(String pipelineLocation,
+        Dx12IntermediaryShaderModule vertex, Dx12IntermediaryShaderModule fragment,
+        List<String> vertexInputNames, List<Dx12BindGroupEntry> entries, boolean flipY)
+        throws ShaderCompileException {
+        List<String> vertexOutputNames = new ArrayList<>();
+        for (Dx12IntermediaryShaderModule.SpvVariable variable : vertex.outputs()) {
+            vertexOutputNames.add(variable.name());
+        }
         // 克隆 SPIR-V 工作副本：原始缓存模块不可变，避免多次 rebind() 互相污染。
         Dx12IntermediaryShaderModule vertexWork = vertex.cloneForCompile();
         Dx12IntermediaryShaderModule fragmentWork = fragment.cloneForCompile();
         vertexWork.rebind(vertexInputNames, entries);
-        fragmentWork.rebind(vertexOutputNames, entries);
+        fragmentWork.rebind(vertexOutputNames, entries, true);
 
         String vertexHlsl = vertexWork.toHlsl(true);
         String fragmentHlsl = fragmentWork.toHlsl(false);
+        int pushConstantRegister = -1;
+        if (!entries.isEmpty()) {
+            Dx12BindGroupEntry last = entries.get(entries.size() - 1);
+            if (last.type() == Dx12BindGroupEntry.Type.UNIFORM_BUFFER
+                && Dx12CompiledRenderPipeline.PUSH_CONSTANT_BINDING.equals(last.name())) {
+                pushConstantRegister = entries.size() - 1;
+            }
+        }
+        if (pushConstantRegister >= 0) {
+            vertexHlsl = assignPushConstantRegister(vertexHlsl, pushConstantRegister);
+            fragmentHlsl = assignPushConstantRegister(fragmentHlsl, pushConstantRegister);
+        }
         // P31/P31c：在 GUI 离屏 pass（flipY=true，仅 GuiItemAtlas / PictureInPicture 离屏图集）
         // 中，对该 pass 内**所有**管线注入 gl_Position.y 翻转，抵消这些 pass 的 invertY=true
         // 正交投影在 D3D12（NDC Y 向上）下多出的一次 Y 镜像。
@@ -205,7 +256,6 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         // GUI 图标/按钮/血条、方块与物品纹理都会"串图 / 错位 / 缺失"。
         // 该 pass 无深度附件，被 P31 的 flipY 判定（usage==13 且带深度）排除，故对这两个
         // 仅用于图集烘制的管线**无条件**注入 gl_Position.y 翻转。
-        String pipelineLocation = pipeline.getLocation().toString();
         boolean isAtlasBake = pipelineLocation.contains("animate_sprite");
         boolean needsYFlip = isAtlasBake || flipY;
         // P28 诊断：打印 pipelineLocation + flipY + needsYFlip，便于追踪注入路径（P29：仅 verbose 输出）
@@ -228,7 +278,7 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         if (DIAG_GREEN || DIAG_WHITE) {
             // P6 诊断：强制输出纯绿/纯白，区分"管线问题"vs"数据问题"
             // 屏幕变绿/白 => 管线通路正常，问题在纹理数据；仍红 => 管线根本问题。
-            String loc = pipeline.getLocation().toString();
+            String loc = pipelineLocation;
             System.err.println("[dx12-java] [DIAG] " + loc
                 + " frag before= " + fragmentHlsl.length() + " bytes");
             String oldLenStr = String.valueOf(fragmentHlsl.length());
@@ -247,9 +297,9 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         }
         // 中灰诊断：只覆盖地形管线（solid/cutout/translucent_terrain），保留 GUI/天空
         // 不受影响，便于同帧对比。用于区分"光照乘积变暗"vs"主世界合成/呈现链压暗"。
-        if (DIAG_GRAY >= 0.0f && pipeline.getLocation().toString().contains("terrain")) {
+        if (DIAG_GRAY >= 0.0f && pipelineLocation.contains("terrain")) {
             fragmentHlsl = stripFragMainAndGray(fragmentHlsl, DIAG_GRAY);
-            System.err.println("[dx12-java] [DIAG] " + pipeline.getLocation()
+            System.err.println("[dx12-java] [DIAG] " + pipelineLocation
                 + " frag forced gray=" + DIAG_GRAY + " (terrain only, via " + DIAG_GRAY_SRC + ")");
         }
         // Fix LIGHTMAP-VFLIP（正式修复，替代已确认的 lmflip 探针）：16×16 readback 证明
@@ -264,11 +314,11 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             String repl = needle + "\n    texCoord.y = 1.0f - texCoord.y;";
             if (fragmentHlsl.contains(needle)) {
                 fragmentHlsl = fragmentHlsl.replace(needle, repl);
-                System.err.println("[dx12-java] [FIX] " + pipeline.getLocation()
+                System.err.println("[dx12-java] [FIX] " + pipelineLocation
                     + " lightmap frag texCoord.y mirrored (LIGHTMAP-VFLIP)");
             } else {
                 System.err.println("[dx12-java] [FIX] WARN: frag_main needle not found for "
-                    + pipeline.getLocation());
+                    + pipelineLocation);
             }
             System.err.flush();
         }
@@ -278,7 +328,7 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         // "lightmap" 的管线（pipeline/lightmap），不影响 GUI/天空。
         if (DIAG_WHITE_LIGHT && pipelineLocation.contains("lightmap")) {
             fragmentHlsl = stripFragMainAndWhite(fragmentHlsl);
-            System.err.println("[dx12-java] [DIAG] " + pipeline.getLocation()
+            System.err.println("[dx12-java] [DIAG] " + pipelineLocation
                 + " frag forced WHITE on lightmap pass (light=1.0 probe, via "
                 + DIAG_WHITE_LIGHT_SRC + ")");
             System.err.flush();
@@ -295,11 +345,11 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             String uv2Repl = "vertexColor = float4((float2(UV2) / 240.0f), 1.0f, 0.0f);";
             if (vertexHlsl.contains(uv2Needle)) {
                 vertexHlsl = vertexHlsl.replace(uv2Needle, uv2Repl);
-                System.err.println("[dx12-java] [DIAG] " + pipeline.getLocation()
+                System.err.println("[dx12-java] [DIAG] " + pipelineLocation
                     + " UV2-viz injected (vertexColor=UV2/240) via " + UV2_VIZ_FLAG_NAME);
             } else {
                 System.err.println("[dx12-java] [DIAG] WARN: UV2-viz needle not found in "
-                    + pipeline.getLocation() + " vertex HLSL");
+                    + pipelineLocation + " vertex HLSL");
             }
             System.err.flush();
         }
@@ -310,11 +360,11 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             String lmRepl = "vertexColor = float4(sample_lightmap(Sampler2, _Sampler2_sampler, param_2).rgb, 1.0f);";
             if (vertexHlsl.contains(lmNeedle)) {
                 vertexHlsl = vertexHlsl.replace(lmNeedle, lmRepl);
-                System.err.println("[dx12-java] [DIAG] " + pipeline.getLocation()
+                System.err.println("[dx12-java] [DIAG] " + pipelineLocation
                     + " lightmap-viz injected (vertexColor=sample_lightmap) via " + LIGHTMAP_VIZ_FLAG_NAME);
             } else {
                 System.err.println("[dx12-java] [DIAG] WARN: lightmap-viz needle not found in "
-                    + pipeline.getLocation() + " vertex HLSL");
+                    + pipelineLocation + " vertex HLSL");
             }
             System.err.flush();
         }
@@ -341,6 +391,39 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             semanticNames.add(i == 0 ? "POSITION" : ("TEXCOORD" + (i - 1)));
         }
         return new Dx12CompiledShader(vertexHlsl, fragmentHlsl, entries, vertexInputNames, semanticNames);
+    }
+
+    private static final java.util.regex.Pattern AUTO_CBUFFER_PATTERN = java.util.regex.Pattern
+        .compile("(?m)^(cbuffer\\s+[A-Za-z_][A-Za-z0-9_]*)(\\s*\\r?\\n?\\s*)\\{");
+
+    /**
+     * SPIRV-Cross emits push constant blocks as auto-numbered cbuffers without
+     * a register. Bind them to the synthetic push-constant CBV slot so D3DCompile
+     * and the root signature agree on the register.
+     */
+    private static String assignPushConstantRegister(String hlsl, int register) {
+        java.util.regex.Matcher m = AUTO_CBUFFER_PATTERN.matcher(hlsl);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String replacement = m.group(1) + " : register(b" + register + ", space0)"
+                + m.group(2) + "{";
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    /** 26.4 删除了 GlslPreprocessor，这里把 #define 指令插到 #version 之后。 */
+    private static String injectDefines(String source, String directives) {
+        if (directives == null || directives.isEmpty()) {
+            return source;
+        }
+        int versionEnd = source.indexOf('\n');
+        if (source.startsWith("#version") && versionEnd > 0) {
+            return source.substring(0, versionEnd + 1) + directives
+                + source.substring(versionEnd + 1);
+        }
+        return directives + source;
     }
 
     @Override
@@ -397,7 +480,9 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             String name = sampler.name();
             uniformDescription = BindGroupLayout.flattenUniforms(pipeline.getBindGroupLayouts()).stream()
                 .filter(d -> d.name().equals(name)).findFirst();
-            if (uniformDescription.isPresent()) {
+            UniformType uniformType = uniformDescription.map(BindGroupLayout.UniformDescription::type)
+                .orElse(null);
+            if (uniformType == UniformType.TEXEL_BUFFER) {
                 if (sampler.dimensions() != 5) {
                     System.err.printf("[dx12-java] addToBindGroup: UTB '%s' in %s has dim %d (expected 5)%n",
                         name, pipeline.getLocation(), sampler.dimensions());
@@ -409,7 +494,8 @@ public class Dx12ShaderCompiler implements AutoCloseable {
                     uniformDescription.get().gpuFormat()));
                 continue;
             }
-            if (BindGroupLayout.flattenSamplers(pipeline.getBindGroupLayouts()).stream().noneMatch(name::equals)) {
+            if (uniformType != UniformType.COMBINED_IMAGE_SAMPLER
+                && uniformType != UniformType.INPUT_ATTACHMENT) {
                 System.err.printf("[dx12-java] addToBindGroup: sampler '%s' not found in %s%n",
                     name, pipeline.getLocation());
                 throw new ShaderCompileException("Unable to find shader defined uniform (" + name + ")");
