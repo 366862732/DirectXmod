@@ -236,6 +236,11 @@ JNIEXPORT jstring JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetXessStatus(
     return env->NewStringUTF(text.c_str());
 }
 
+JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12WaitForPendingPresents(
+    JNIEnv*, jclass) {
+    waitForPendingPresents();
+}
+
 JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12PresentSurface(
     JNIEnv*, jclass, jlong surface) {
     // P33 fix（重复 Present 修复）：ASYNC 路径下，渲染线程在 submitCommandList 之后

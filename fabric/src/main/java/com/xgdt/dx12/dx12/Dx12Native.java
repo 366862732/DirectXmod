@@ -820,6 +820,9 @@ public final class Dx12Native {
     /** 返回一行 XeSS 状态文案（供视频设置「图形增强」页显示）。 */
     public static native String dx12GetXessStatus();
 
+    /** 等待异步渲染线程完成当前帧的提交与 Present（窗口 resize 前防止旧 swapchain 在飞）。 */
+    public static native void dx12WaitForPendingPresents();
+
     /** Present the current back buffer (vsync follows the configured mode). */
     public static native void dx12PresentSurface(long surface);
 

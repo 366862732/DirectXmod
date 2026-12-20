@@ -454,6 +454,10 @@ bool configureSurface(Dx12Surface* s, int width, int height, int presentMode,
         return true;
     }
 
+    // resize 前先等异步渲染线程完成上一帧的 Present（帧生成节拍后 Present
+    // 会跨若干毫秒，Java 侧 configure 也可能早于上一帧 Present 结束）。
+    // 否则旧 swapchain 的 Present 与 ResizeBuffers 并发，缩小窗口后闪烁/串帧。
+    waitForPendingPresents();
     // ResizeBuffers 前必须等 GPU 完全空闲：FLIP model 下 backbuffer 仍被
     // 上一帧命令队列引用时，ResizeBuffers 返回 DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
     // (0x887A0001)——游戏启动/窗口调整时多次 configure 失败即此原因。

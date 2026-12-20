@@ -5446,7 +5446,7 @@ static const char kFrameGenPS[] =
     "    if (hasMotion < 0.5f) {\n"
     "        float3 d = abs(prevCol.rgb - curCol.rgb);\n"
     "        float diff = max(d.r, max(d.g, d.b));\n"
-    "        float keep = saturate((diff - 0.08f) / 0.24f);\n"
+    "        float keep = saturate((diff - 0.02f) / 0.06f);\n"
     "        return float4(lerp(baseBlend, nearest, keep), 1.0f);\n"
     "    }\n"
     "    float2 mv = motionTex.Sample(fgSampler, uv).xy;\n"
@@ -5466,10 +5466,10 @@ static const char kFrameGenPS[] =
     "    float warpDiff = max(wd.r, max(wd.g, wd.b));\n"
     "    // 运动补偿只有确实比同位采样更一致时才采用（UI/手部/动画贴图走同位路径）。\n"
     "    float useWarp = step(warpDiff + 0.015f, sameDiff);\n"
-    "    float reject = saturate((warpDiff - 0.08f) / 0.24f);\n"
+    "    float reject = saturate((warpDiff - 0.03f) / 0.09f);\n"
     "    float3 warped = lerp(pWarp.rgb, cWarp.rgb, weight);\n"
     "    float3 motionResult = lerp(warped, nearest, reject);\n"
-    "    float sameKeep = saturate((sameDiff - 0.08f) / 0.24f);\n"
+    "    float sameKeep = saturate((sameDiff - 0.02f) / 0.06f);\n"
     "    float3 sameResult = lerp(baseBlend, nearest, sameKeep);\n"
     "    return float4(lerp(sameResult, motionResult, useWarp), 1.0f);\n"
     "}\n";
@@ -6212,15 +6212,11 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
             bool anyPresented = false;
             bool genOk = true;
             beginFrameGenPacing(count + 1);
-            // 多张生成帧在 prev -> cur 之间保持等间距。权重只移动中心相位，
-            // 且最大偏移限制在 2/(count+1)，避免 weight=100% 时后半段多张生成帧
-            // 全部撞到 t=1（重复当前帧）造成天空/运动抖动。
-            const float phaseShift = 2.0f / (float)(count + 1);
-            const float center = 0.5f + (fgWeight - 0.5f) * phaseShift;
+            // 多张生成帧始终在 prev -> cur 之间等间距相位，不受 strength 滑块
+            // 中心偏移影响（100% 会把多帧挤到 t=1 造成重复/抖动）。
+            (void)fgWeight;
             for (int i = 1; i <= count; ++i) {
-                const float phase = (float)i - 0.5f * (float)(count + 1);
-                float t = center + phase / (float)(count + 1);
-                t = std::max(0.0f, std::min(1.0f, t));
+                const float t = (float)i / (float)(count + 1);
                 paceFrameGenPresent(i - 1);
                 int fgIdx = -1;
                 std::string fgErr;
