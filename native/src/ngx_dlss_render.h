@@ -91,6 +91,23 @@ struct NgxDlssCapturedInputs {
     float jitterPy = 0.0f;
 };
 
+// 自研帧生成使用的当前帧深度/运动矢量快照（主线程在 blit 时绑定到槽位，
+// 渲染线程随后在生成 1..5 张中间帧时读取；槽位环 3 帧内不会被复用）。
+struct NgxDlssFrameMotion {
+    ID3D12Resource* mv = nullptr;
+    ID3D12Resource* depth = nullptr;
+    UINT renderW = 0;
+    UINT renderH = 0;
+    UINT outW = 0;
+    UINT outH = 0;
+    bool valid = false;
+};
+
+void ngxDlssBindSoftwareFgMotion(CommandContext* ctx);
+bool ngxDlssGetSoftwareFgMotion(int slot, NgxDlssFrameMotion& out);
+void ngxDlssSetSoftwareFgActive(bool active);
+bool ngxDlssIsSoftwareFgActive();
+
 // 取当前命令列表槽位本帧的捕获结果；无效（未捕获/槽位不符）返回 false。
 bool ngxDlssGetCapturedInputs(CommandContext* ctx, NgxDlssCapturedInputs& out);
 

@@ -159,7 +159,7 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
      * 同时被渲染线程的 submitCommandList（Close + ExecuteCommandLists + Signal）
      * 修改，未结算就 Reset 会产生数据竞争。
      */
-    private void settlePendingSubmit() {
+    public void settlePendingSubmit() {
         if (!this.pendingSubmit) {
             return;
         }

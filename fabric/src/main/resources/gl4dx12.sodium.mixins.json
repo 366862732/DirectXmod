@@ -4,7 +4,8 @@
     "plugin": "com.xgdt.dx12.mixin.sodium.SodiumMixinPlugin",
     "compatibilityLevel": "JAVA_25",
     "client": [
-        "SodiumConfigBuilderMixin"
+        "SodiumConfigBuilderMixin",
+        "SodiumExtraFrameCounterMixin"
     ],
     "injectors": {
         "defaultRequire": 1

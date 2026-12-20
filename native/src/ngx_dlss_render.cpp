@@ -132,6 +132,8 @@ constexpr int kMaxDlssFrames = 5;
 
 // 外部超分后端（XeSS）请求捕获：即使 DLSS 关闭也要生成深度/运动矢量。
 std::atomic<bool> gExternalCapture{false};
+// 自研帧生成仅在实际游戏世界帧（非菜单/加载/切维度）启用。
+std::atomic<bool> gSoftwareFgActive{false};
 
 bool gFrameActive = false;
 bool gNotRenderingGameFrames = false;
@@ -207,6 +209,9 @@ struct FrameCapture {
 };
 
 FrameCapture gCapture;
+
+// 每个主命令槽位最近一次 blit 绑定的深度/MV（供自研帧生成在渲染线程读取）。
+NgxDlssFrameMotion gFgMotionBindings[3];
 
 // NGX feature / 参数
 NVSDK_NGX_Handle* gSrFeature = nullptr;
@@ -457,6 +462,7 @@ void releaseSlotResources() {
         for (auto& g : s.gen) g.Reset();
         s.renderW = s.renderH = s.outW = s.outH = 0;
     }
+    for (auto& b : gFgMotionBindings) b = NgxDlssFrameMotion{};
 }
 
 bool createSlotResources(UINT renderW, UINT renderH, UINT outW, UINT outH,
@@ -696,10 +702,10 @@ bool captureFrame(CommandContext* ctx, Dx12Surface* s, Dx12Object* depthTex,
         return false;
     }
     const bool dlssWanted = gCfg.srEnabled || gCfg.fgEnabled;
-    if (!dlssWanted && !gExternalCapture.load()) {
+    if (!dlssWanted && !gExternalCapture.load() && !gFrameActive) {
         return false;
     }
-    // 外部后端（XeSS）不依赖 NGX；只有 DLSS 本身需要 NGX 初始化成功。
+    // 外部后端（XeSS/自研帧生成）不依赖 NGX；只有 DLSS 本身需要 NGX 初始化成功。
     if (dlssWanted && !ngxIsInitialized()) {
         err = "DLSS capture: NGX not initialized";
         return false;
@@ -728,13 +734,12 @@ bool captureFrame(CommandContext* ctx, Dx12Surface* s, Dx12Object* depthTex,
     SlotResources& sr = gSlots[slot];
     if (gResourcesDirty || !sr.valid() || sr.renderW != renderW
         || sr.renderH != renderH || sr.outW != outW || sr.outH != outH) {
-        // 资源重建留给 blit 前的 ensureResources（需要 deviceWaitIdle）。
-        gResourcesDirty = true;
-        gSrNeedsReset = true;
-        gFgNeedsReset = true;
-        gMvReset = true;
-        err = "DLSS capture: resources need recreate";
-        return false;
+        // 自研帧生成路径不经过 blit 的 DLSS afterBlit，首次/尺寸变化时在
+        // capture 内触发一次资源重建（deviceWaitIdle 等待此前队列完成）。
+        if (!ensureResources(ctx, s, err)) {
+            if (err.empty()) err = "DLSS capture: ensureResources failed";
+            return false;
+        }
     }
 
     if (!ensureComputePipeline(err)) return false;
@@ -1164,7 +1169,9 @@ bool presentGeneratedFrames(Dx12Surface* s, CommandContext* mainCtx,
     // blitSurface 中复制到 sr.real，因此直接覆盖是安全的。后续每一张都需要
     // acquire 下一个 backbuffer（Present 会同步轮转 DXGI 索引）。
     bool presentedAny = false;
+    beginFrameGenPacing(pending.count + 1);
     for (int i = 0; i < pending.count; ++i) {
+        paceFrameGenPresent(i);
         int idx = -1;
         std::string e;
         if (!copyToBackbuffer(s, sr.gen[i].Get(), i > 0, idx, e)) {
@@ -1177,6 +1184,7 @@ bool presentGeneratedFrames(Dx12Surface* s, CommandContext* mainCtx,
     }
 
     // 最后呈现保留的真实帧（生成帧在前，真实帧在最后，符合 DLSS-G 指南）。
+    paceFrameGenPresent(pending.count);
     int idx = -1;
     std::string e;
     if (!copyToBackbuffer(s, sr.real.Get(), true, idx, e)) {
@@ -1270,12 +1278,48 @@ bool ngxDlssCaptureFrame(CommandContext* ctx, Dx12Surface* s, Dx12Object* depthT
     return captureFrame(ctx, s, depthTex, data, count, err);
 }
 
+void ngxDlssBindSoftwareFgMotion(CommandContext* ctx) {
+    if (!ctx) return;
+    int slot = (int)ctx->currentListSlot;
+    if (slot < 0 || slot >= 3) return;
+    NgxDlssFrameMotion m{};
+    if (gCapture.valid && gCapture.slot == slot && gCapture.frameId == gFrameCounter) {
+        SlotResources& sr = gSlots[slot];
+        if (sr.valid()) {
+            m.mv = sr.mv.Get();
+            m.depth = sr.depth.Get();
+            m.renderW = gCapture.renderW;
+            m.renderH = gCapture.renderH;
+            m.outW = gCapture.outW;
+            m.outH = gCapture.outH;
+            m.valid = m.mv != nullptr;
+        }
+    }
+    gFgMotionBindings[slot] = m;
+}
+
+bool ngxDlssGetSoftwareFgMotion(int slot, NgxDlssFrameMotion& out) {
+    out = NgxDlssFrameMotion{};
+    if (slot < 0 || slot >= 3) return false;
+    out = gFgMotionBindings[slot];
+    return out.valid && out.mv != nullptr && out.renderW > 0 && out.renderH > 0;
+}
+
+void ngxDlssSetSoftwareFgActive(bool active) {
+    gSoftwareFgActive.store(active, std::memory_order_relaxed);
+}
+
+bool ngxDlssIsSoftwareFgActive() {
+    return gSoftwareFgActive.load(std::memory_order_relaxed);
+}
+
 void ngxDlssReset() {
     gSrNeedsReset = true;
     gFgNeedsReset = true;
     gMvReset = true;
     gHasPrev = false;
     gCapture.valid = false;
+    for (auto& b : gFgMotionBindings) b = NgxDlssFrameMotion{};
 }
 
 void ngxDlssSetExternalCapture(bool enabled) {
@@ -1355,6 +1399,7 @@ void ngxRenderShutdown() {
     gResourcesDirty = true;
     gHasPrev = false;
     gCapture = FrameCapture{};
+    for (auto& b : gFgMotionBindings) b = NgxDlssFrameMotion{};
     gFrameActive = false;
     gNotRenderingGameFrames = false;
 }

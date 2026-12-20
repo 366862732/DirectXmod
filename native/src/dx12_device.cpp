@@ -5411,26 +5411,67 @@ bool blitBindRawTextureSRV(CommandContext* ctx, ID3D12Resource* res,
 //   3. present 新 backbuffer
 namespace {
 
-// 插值 PS：t0 = 上一真实帧，t1 = 当前真实帧；b0.x = 向当前帧靠拢的比例。
+// 自研帧生成 PS：在上一真实帧 hist0 与当前真实帧 hist1 之间按运动矢量
+// 重投影采样。静态 UI（两帧同位像素一致）保持原样不参与扭曲；运动区域先用
+// 当前帧 MV 分别向历史/当前方向采样，再对遮挡/不连续像素回退到最近真实帧，
+// 避免简单屏幕空间 cross-fade 造成的拖影与闪动。
 static const char kFrameGenPS[] =
     "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-    "Texture2D<float4> prevTex : register(t0, space0);\n"
-    "Texture2D<float4> curTex : register(t1, space0);\n"
+    "Texture2D<float4> hist0 : register(t0, space0);\n"
+    "Texture2D<float4> hist1 : register(t1, space0);\n"
+    "Texture2D<float2> motionTex : register(t2, space0);\n"
     "SamplerState fgSampler : register(s0, space0);\n"
     "cbuffer FrameGenParams : register(b0, space0) {\n"
     "    float weight;\n"
-    "    float3 pad;\n"
+    "    float hist0IsPrev;\n"
+    "    float hasMotion;\n"
+    "    float pad0;\n"
+    "    float2 outSize;\n"
+    "    float2 mvSize;\n"
     "};\n"
     "float4 main(VS_OUT IN) : SV_Target {\n"
-    "    float4 a = prevTex.Sample(fgSampler, IN.tc);\n"
-    "    float4 b = curTex.Sample(fgSampler, IN.tc);\n"
-    "    float3 blended = lerp(a.rgb, b.rgb, weight);\n"
-    "    // Suppress cross-fade ghosting on moving/high-contrast pixels.\n"
-    "    float3 d = abs(a.rgb - b.rgb);\n"
-    "    float diff = max(d.r, max(d.g, d.b));\n"
-    "    float keep = saturate((diff - 0.03f) / 0.12f);\n"
-    "    float3 nearest = weight < 0.5f ? a.rgb : b.rgb;\n"
-    "    return float4(lerp(blended, nearest, keep), 1.0f);\n"
+    "    float2 uv = IN.tc;\n"
+    "    float4 c0 = hist0.Sample(fgSampler, uv);\n"
+    "    float4 c1 = hist1.Sample(fgSampler, uv);\n"
+    "    float4 prevCol = hist0IsPrev > 0.5f ? c0 : c1;\n"
+    "    float4 curCol = hist0IsPrev > 0.5f ? c1 : c0;\n"
+    "    float3 sameDV = abs(c0.rgb - c1.rgb);\n"
+    "    float sameDiff = max(sameDV.r, max(sameDV.g, sameDV.b));\n"
+    "    float3 baseBlend = lerp(prevCol.rgb, curCol.rgb, weight);\n"
+    "    // HUD/GUI/静态贴图：两帧几乎一致，按权重稳定混合，不能直接返回 c0\n"
+    "    // （hist0 在奇偶帧分别是 prev/cur，会交替闪 1 个色阶）。\n"
+    "    if (sameDiff < 0.012f) return float4(baseBlend, 1.0f);\n"
+    "    // 统一 tie：t=0.5 永远取当前真实帧，避免奇偶帧在 prev/cur 间抖动。\n"
+    "    float3 nearest = weight < 0.5f ? prevCol.rgb : curCol.rgb;\n"
+    "    if (hasMotion < 0.5f) {\n"
+    "        float3 d = abs(prevCol.rgb - curCol.rgb);\n"
+    "        float diff = max(d.r, max(d.g, d.b));\n"
+    "        float keep = saturate((diff - 0.05f) / 0.16f);\n"
+    "        return float4(lerp(baseBlend, nearest, keep), 1.0f);\n"
+    "    }\n"
+    "    float2 mv = motionTex.Sample(fgSampler, uv).xy;\n"
+    "    float2 invMv = 1.0f / max(mvSize, float2(1.0f, 1.0f));\n"
+    "    float2 mvUV = mv * invMv;\n"
+    "    // 无效/过大运动矢量（切镜头、NaN、越界）直接回退真实帧。\n"
+    "    if (!(mv.x == mv.x) || !(mv.y == mv.y) || dot(mvUV, mvUV) > 0.36f) {\n"
+    "        return float4(nearest, 1.0f);\n"
+    "    }\n"
+    "    float2 uvPrev = uv + weight * mvUV;\n"
+    "    float2 uvCur = uv + (weight - 1.0f) * mvUV;\n"
+    "    float4 pWarp = hist0IsPrev > 0.5f ? hist0.Sample(fgSampler, uvPrev)\n"
+    "                                     : hist1.Sample(fgSampler, uvPrev);\n"
+    "    float4 cWarp = hist0IsPrev > 0.5f ? hist1.Sample(fgSampler, uvCur)\n"
+    "                                     : hist0.Sample(fgSampler, uvCur);\n"
+    "    float3 wd = abs(pWarp.rgb - cWarp.rgb);\n"
+    "    float warpDiff = max(wd.r, max(wd.g, wd.b));\n"
+    "    // 运动补偿只有确实比同位采样更一致时才采用（UI/手部/动画贴图走同位路径）。\n"
+    "    float useWarp = step(warpDiff + 0.015f, sameDiff);\n"
+    "    float reject = saturate((warpDiff - 0.06f) / 0.18f);\n"
+    "    float3 warped = lerp(pWarp.rgb, cWarp.rgb, weight);\n"
+    "    float3 motionResult = lerp(warped, nearest, reject);\n"
+    "    float sameKeep = saturate((sameDiff - 0.05f) / 0.16f);\n"
+    "    float3 sameResult = lerp(baseBlend, nearest, sameKeep);\n"
+    "    return float4(lerp(sameResult, motionResult, useWarp), 1.0f);\n"
     "}\n";
 
 struct FrameGenResources {
@@ -5439,9 +5480,11 @@ struct FrameGenResources {
     UINT height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
     ComPtr<ID3D12Resource> histTex[2];                 // 历史真实帧（backbuffer 尺寸）
-    ComPtr<ID3D12DescriptorHeap> srvHeap;              // 2 个 SRV 槽位（shader visible）
-    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu[2]{};
-    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu[2]{};
+    ComPtr<ID3D12Resource> dummyMv;                    // 1x1 R16G16 dummy（无 MV 时绑定）
+    ComPtr<ID3D12DescriptorHeap> srvHeap;              // 5 个 SRV 槽位（shader visible）
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu[5]{};           // 0/1=hist0/1, 2..4=各槽位 MV
+    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu[5]{};
+    ID3D12Resource* boundMvRes[3]{};                   // 各槽位当前绑定到 2..4 的 MV 资源
     int writeIndex = 0;                                // 下一帧写入的 hist 下标
     int filledIndex = 0;                               // 本帧已捕获的 hist 下标（= 当前真实帧）
     bool haveHistory = false;                          // 是否已有一帧可供插值
@@ -5468,7 +5511,9 @@ void fgReleaseHistory() {
     }
     gFrameGen.histTex[0].Reset();
     gFrameGen.histTex[1].Reset();
+    gFrameGen.dummyMv.Reset();
     gFrameGen.srvHeap.Reset();
+    for (auto& r : gFrameGen.boundMvRes) r = nullptr;
     gFrameGen.width = 0;
     gFrameGen.height = 0;
     gFrameGen.ready = false;
@@ -5477,11 +5522,11 @@ void fgReleaseHistory() {
     gFrameGen.filledIndex = 0;
 }
 
-// 根签名：table(SRV t0,t1) + b0(4 x 32bit) + static sampler s0。
+// 根签名：table(hist t0,t1) + table(motion t2) + b0(8 x 32bit) + static sampler s0。
 bool fgCreatePipeline(DXGI_FORMAT rtFormat, std::string& err) {
     D3D12_DESCRIPTOR_RANGE srvRange{};
     srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors = 2;                       // t0 = prev, t1 = cur
+    srvRange.NumDescriptors = 2;                       // t0/t1 = hist0/hist1
     srvRange.BaseShaderRegister = 0;
     srvRange.RegisterSpace = 0;
     srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
@@ -5490,15 +5535,29 @@ bool fgCreatePipeline(DXGI_FORMAT rtFormat, std::string& err) {
     table.NumDescriptorRanges = 1;
     table.pDescriptorRanges = &srvRange;
 
-    D3D12_ROOT_PARAMETER params[2] = {};
+    D3D12_DESCRIPTOR_RANGE mvRange{};
+    mvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    mvRange.NumDescriptors = 1;                        // t2 = 当前帧运动矢量
+    mvRange.BaseShaderRegister = 2;
+    mvRange.RegisterSpace = 0;
+    mvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_ROOT_DESCRIPTOR_TABLE mvTable{};
+    mvTable.NumDescriptorRanges = 1;
+    mvTable.pDescriptorRanges = &mvRange;
+
+    D3D12_ROOT_PARAMETER params[3] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable = table;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[1].Constants.ShaderRegister = 0;
-    params[1].Constants.RegisterSpace = 0;
-    params[1].Constants.Num32BitValues = 4;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = mvTable;
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[2].Constants.ShaderRegister = 0;
+    params[2].Constants.RegisterSpace = 0;
+    params[2].Constants.Num32BitValues = 8;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_STATIC_SAMPLER_DESC staticSam{};
     staticSam.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -5516,7 +5575,7 @@ bool fgCreatePipeline(DXGI_FORMAT rtFormat, std::string& err) {
     staticSam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters = 2;
+    rsDesc.NumParameters = 3;
     rsDesc.pParameters = params;
     rsDesc.NumStaticSamplers = 1;
     rsDesc.pStaticSamplers = &staticSam;
@@ -5641,9 +5700,31 @@ bool fgEnsure(Dx12Surface* s, std::string& err) {
         }
     }
 
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = 1;
+        rd.Height = 1;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R16G16_FLOAT;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        HRESULT hr = gCtx.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE,
+            &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(&gFrameGen.dummyMv));
+        if (FAILED(hr)) {
+            err = "frameGen: create dummy motion texture hr=0x" + hrText(hr);
+            fgReleaseHistory();
+            return false;
+        }
+    }
+
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 2;
+    hd.NumDescriptors = 5;  // hist0, hist1, 3 个槽位的当前帧 MV
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     HRESULT hr = gCtx.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&gFrameGen.srvHeap));
     if (FAILED(hr)) {
@@ -5653,15 +5734,17 @@ bool fgEnsure(Dx12Surface* s, std::string& err) {
     }
     const UINT inc = gCtx.device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    gFrameGen.srvCpu[0] = gFrameGen.srvHeap->GetCPUDescriptorHandleForHeapStart();
-    gFrameGen.srvCpu[1] = gFrameGen.srvCpu[0];
-    gFrameGen.srvCpu[1].ptr += inc;
-    gFrameGen.srvGpu[0] = gFrameGen.srvHeap->GetGPUDescriptorHandleForHeapStart();
-    gFrameGen.srvGpu[1] = gFrameGen.srvGpu[0];
-    gFrameGen.srvGpu[1].ptr += inc;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = gFrameGen.srvHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu0 = gFrameGen.srvHeap->GetGPUDescriptorHandleForHeapStart();
+    for (int i = 0; i < 5; ++i) {
+        gFrameGen.srvCpu[i] = cpu0;
+        gFrameGen.srvCpu[i].ptr += (SIZE_T)i * inc;
+        gFrameGen.srvGpu[i] = gpu0;
+        gFrameGen.srvGpu[i].ptr += (UINT64)i * inc;
+    }
 
-    // SRV 固定绑定 hist0→t0 / hist1→t1；插值方向由 weight 取 1-w 翻转，
-    // 避免每帧改写描述符（描述符可能仍被 GPU 在飞）。
+    // 颜色 SRV 固定绑定 hist0→t0 / hist1→t1；运动矢量 SRV 在 2..4，
+    // 按当前命令槽位取用，避免运行中覆盖 GPU 仍在读取的描述符。
     D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
     sd.Format = s->format;
     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -5669,6 +5752,17 @@ bool fgEnsure(Dx12Surface* s, std::string& err) {
     sd.Texture2D.MipLevels = 1;
     gCtx.device->CreateShaderResourceView(gFrameGen.histTex[0].Get(), &sd, gFrameGen.srvCpu[0]);
     gCtx.device->CreateShaderResourceView(gFrameGen.histTex[1].Get(), &sd, gFrameGen.srvCpu[1]);
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC mvSd{};
+    mvSd.Format = DXGI_FORMAT_R16G16_FLOAT;
+    mvSd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    mvSd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    mvSd.Texture2D.MipLevels = 1;
+    for (int i = 0; i < 3; ++i) {
+        gCtx.device->CreateShaderResourceView(gFrameGen.dummyMv.Get(), &mvSd,
+            gFrameGen.srvCpu[2 + i]);
+        gFrameGen.boundMvRes[i] = gFrameGen.dummyMv.Get();
+    }
 
     if (!gFrameGen.pso) {
         if (!fgCreatePipeline(s->format, err)) { fgReleaseHistory(); return false; }
@@ -5730,10 +5824,27 @@ bool fgCapture(Dx12Surface* s, bool& canInterp, std::string& err) {
     return true;
 }
 
-// 用新 acquire 的 backbuffer 绘制 prev/cur 的线性混合帧。
-// weight 0..1 为上一真实帧到当前真实帧之间的插值相位（已由调用方按帧数换算）。
-// 调用方负责在返回成功后调 presentSurface 并自行处理 present fence。
-bool fgDraw(Dx12Surface* s, float weight, int& presentedIdx, std::string& err) {
+bool fgUpdateMotionSrv(int slot, ID3D12Resource* mv, std::string& err) {
+    if (!gFrameGen.ready || slot < 0 || slot >= 3) return false;
+    ID3D12Resource* res = (mv && mv != gFrameGen.dummyMv.Get())
+        ? mv : gFrameGen.dummyMv.Get();
+    if (!res) { err = "frameGen: no motion resource"; return false; }
+    if (gFrameGen.boundMvRes[slot] == res) return true;
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = DXGI_FORMAT_R16G16_FLOAT;
+    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Texture2D.MipLevels = 1;
+    gCtx.device->CreateShaderResourceView(res, &sd, gFrameGen.srvCpu[2 + slot]);
+    gFrameGen.boundMvRes[slot] = res;
+    return true;
+}
+
+// 用新 acquire 的 backbuffer 绘制 prev/cur 之间 phase=logicalT(0..1) 的帧。
+// motion 非空时使用该槽位捕获的当前帧深度/MV 做运动补偿重投影；否则回退到
+// 静态/屏幕空间混合。调用方负责在返回成功后 present 并处理 present fence。
+bool fgDraw(Dx12Surface* s, float logicalT, const NgxDlssFrameMotion* motion,
+    int motionSlot, int& presentedIdx, std::string& err) {
     presentedIdx = -1;
     CommandContext* ctx = gFrameGen.ctx;
     if (!ctx || !gFrameGen.ready) { err = "frameGen: not ready"; return false; }
@@ -5755,26 +5866,43 @@ bool fgDraw(Dx12Surface* s, float weight, int& presentedIdx, std::string& err) {
     const UINT w = s->width;
     const UINT h = s->height;
 
+    const bool hasMotion = motion && motion->valid && motion->mv
+        && motion->renderW > 0 && motion->renderH > 0
+        && motionSlot >= 0 && motionSlot < 3;
+    if (hasMotion && !fgUpdateMotionSrv(motionSlot, motion->mv, err)) return false;
+    ID3D12Resource* mvRes = hasMotion ? motion->mv : nullptr;
+
     if (!beginCommandList(ctx, err)) return false;
     ID3D12GraphicsCommandList* cmd = ctx->commandList;
 
     transitionTo(ctx, dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
     transitionTo(ctx, prev, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     transitionTo(ctx, cur, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (mvRes) {
+        transitionTo(ctx, mvRes, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
 
-    // 帧生成使用独立描述符堆（2 个 SRV 槽位），块结束前不切回 drawHeap：
-    // 本 list 只用这张堆，主渲染 list 下次 beginCommandList 会自行重置。
+    // 帧生成使用独立描述符堆，块结束前不切回 drawHeap。
     ID3D12DescriptorHeap* heaps[] = { gFrameGen.srvHeap.Get() };
     cmd->SetDescriptorHeaps(1, heaps);
     cmd->SetGraphicsRootSignature(gFrameGen.rootSig.Get());
     cmd->SetPipelineState(gFrameGen.pso.Get());
     cmd->SetGraphicsRootDescriptorTable(0, gFrameGen.srvGpu[0]);
-    // t0 固定 = hist0、t1 固定 = hist1；写入 hist0 时插值方向相反，
-    // 用 1-weight 表达「从 hist1 走向 hist0」，避免每帧改写描述符。
-    const float shaderWeight = (gFrameGen.filledIndex == 1)
-        ? weight : (1.0f - weight);
-    const float params[4] = { shaderWeight, 0.0f, 0.0f, 0.0f };
-    cmd->SetGraphicsRoot32BitConstants(1, 4, params, 0);
+    cmd->SetGraphicsRootDescriptorTable(1,
+        gFrameGen.srvGpu[2 + (hasMotion ? motionSlot : 0)]);
+    // cbuffer: weight, hist0IsPrev, hasMotion, pad, outSize, mvSize
+    const float t = std::max(0.0f, std::min(1.0f, logicalT));
+    const float params[8] = {
+        t,
+        (gFrameGen.filledIndex == 1) ? 1.0f : 0.0f,
+        hasMotion ? 1.0f : 0.0f,
+        0.0f,
+        (float)w, (float)h,
+        hasMotion ? (float)motion->renderW : 1.0f,
+        hasMotion ? (float)motion->renderH : 1.0f
+    };
+    cmd->SetGraphicsRoot32BitConstants(2, 8, params, 0);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = s->rtvHandles[(size_t)idx];
     cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
@@ -5788,6 +5916,10 @@ bool fgDraw(Dx12Surface* s, float weight, int& presentedIdx, std::string& err) {
     cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);
 
     transitionTo(ctx, dst, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+    if (mvRes) {
+        transitionTo(ctx, mvRes, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+    }
 
     if (submitCommandList(ctx, err) == 0) return false;
     presentedIdx = idx;
@@ -5806,6 +5938,62 @@ void getFrameGenParams(int& mode, float& weight, int& frames) {
     mode = gFrameGenMode;
     weight = gFrameGenWeight;
     frames = gFrameGenFrames;
+}
+
+// Present 节拍：把一帧生成的 N 张图按真实帧周期均匀铺开。实测周期用 EMA
+// 平滑；周期异常（加载/暂停/切场景）时忽略并重置。只影响呈现时刻，不改
+// F3/Sodium 的生成帧计数。
+namespace {
+std::chrono::steady_clock::time_point gPaceLastStart{};
+bool gPaceHaveLast = false;
+uint64_t gPaceEmaNs = 0;
+uint64_t gPaceStartNs = 0;
+uint64_t gPaceSlotNs = 0;
+
+inline uint64_t steadyNowNs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+void beginFrameGenPacing(int totalPresents) {
+    uint64_t now = steadyNowNs();
+    if (gPaceHaveLast) {
+        uint64_t dt = now - gPaceStartNs;
+        // 只接受正常游戏帧间隔；加载/切场景的大间隔直接丢弃并重置，且把
+        // 周期上限压在 40ms（6x 时最长铺开 33ms），远低于主线程 100ms
+        // waitForPendingPresents 超时阈值，避免把主线程卡到超时后抢锁。
+        if (dt > 500'000ULL && dt < 50'000'000ULL) {
+            gPaceEmaNs = gPaceEmaNs == 0
+                ? dt
+                : (gPaceEmaNs * 7ULL + dt * 3ULL) / 10ULL;
+            if (gPaceEmaNs > 40'000'000ULL) gPaceEmaNs = 40'000'000ULL;
+        } else if (dt >= 50'000'000ULL) {
+            gPaceEmaNs = 0;
+        }
+    }
+    gPaceLastStart = std::chrono::steady_clock::now();
+    gPaceHaveLast = true;
+    gPaceStartNs = now;
+    int slots = std::max(1, totalPresents);
+    gPaceSlotNs = gPaceEmaNs > 0 ? gPaceEmaNs / (uint64_t)slots : 0;
+}
+
+void paceFrameGenPresent(int index) {
+    if (index <= 0 || gPaceSlotNs == 0) return;
+    uint64_t target = gPaceStartNs + (uint64_t)index * gPaceSlotNs;
+    for (;;) {
+        if (!gRenderRunning) return;
+        uint64_t now = steadyNowNs();
+        if (now >= target) return;
+        uint64_t rem = target - now;
+        if (rem > 2'000'000ULL) {
+            std::this_thread::sleep_for(std::chrono::microseconds((rem - 1'000'000ULL) / 1000ULL));
+        } else if (rem > 120'000ULL) {
+            std::this_thread::yield();
+        }
+        // 最后 ~120us 自旋，保持亚毫秒级均匀间隔。
+    }
 }
 
 void destroyFrameGenResources() {
@@ -5924,6 +6112,9 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
 
         // 全局 queue fence（submitCommandList 已推进 gCtx.queueFenceValue）
         ctx->lastSubmitQueueFence = gCtx.queueFenceValue;
+        // 本帧的主命令槽位；Java 下一帧可能很快开始改写 ctx->currentListSlot，
+        // 之后读取本帧运动矢量/写 present fence 必须用这里捕获的值。
+        const int submitSlot = (int)ctx->currentListSlot;
 
         // per-backbuffer fence
         Dx12Surface* s = getActiveSurface();
@@ -5982,11 +6173,14 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
         bool fgWillDraw = false;
         int fgFrames = 1;
         float fgWeight = 0.5f;
+        NgxDlssFrameMotion fgMotion{};
+        bool hasFgMotion = false;
         {
             int fgMode = 0;
             getFrameGenParams(fgMode, fgWeight, fgFrames);
             ++gFrameGen.realFrameCounter;
-            if (fgMode == 1 && s && !dlssHandledPresent && !ngxDlssIsFgActive()) {
+            if (fgMode == 1 && s && !dlssHandledPresent && !ngxDlssIsFgActive()
+                && ngxDlssIsSoftwareFgActive()) {
                 std::string fgErr;
                 if (!fgEnsure(s, fgErr)) {
                     static bool fgLogged = false;
@@ -5998,6 +6192,9 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
                         static bool fgLoggedCap = false;
                         if (!fgLoggedCap) { fgLoggedCap = true; dbgLog("frameGen: capture FAILED: %s", fgErr.c_str()); }
                     }
+                    // 运动矢量绑定必须在本帧 blit 时已经写入该主命令槽位；
+                    // 槽位环 3 帧内不会被下一帧覆盖。
+                    hasFgMotion = ngxDlssGetSoftwareFgMotion(submitSlot, fgMotion);
                 }
             }
         }
@@ -6015,14 +6212,17 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
             const int count = std::max(1, std::min(5, fgFrames));
             bool anyPresented = false;
             bool genOk = true;
-            // 多张生成帧在 prev -> cur 之间均匀分布，配置权重作为中心相位。
+            beginFrameGenPacing(count + 1);
+            // 多张生成帧始终在 prev -> cur 之间等间距相位，不受 strength 滑块
+            // 中心偏移影响（100% 会把多帧挤到 t=1 造成重复/抖动）。
+            (void)fgWeight;
             for (int i = 1; i <= count; ++i) {
-                const float phase = (float)i - 0.5f * (float)(count + 1);
-                float t = fgWeight + phase / (float)(count + 1);
-                t = std::max(0.0f, std::min(1.0f, t));
+                const float t = (float)i / (float)(count + 1);
+                paceFrameGenPresent(i - 1);
                 int fgIdx = -1;
                 std::string fgErr;
-                if (!fgDraw(fgSurface, t, fgIdx, fgErr)) {
+                if (!fgDraw(fgSurface, t, hasFgMotion ? &fgMotion : nullptr,
+                        submitSlot, fgIdx, fgErr)) {
                     static bool fgLoggedDraw = false;
                     if (!fgLoggedDraw) { fgLoggedDraw = true; dbgLog("frameGen: draw FAILED: %s", fgErr.c_str()); }
                     genOk = false;
@@ -6035,9 +6235,10 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
             if (genOk) {
                 // 真实帧已经由 fgCapture 保存在 hist[filledIndex]；这里以 weight=1
                 // 精确复现当前真实帧，按正常 Present（遵循 vsync）呈现，不丢真实帧。
+                paceFrameGenPresent(count);
                 int realIdx = -1;
                 std::string fgErr;
-                if (fgDraw(fgSurface, 1.0f, realIdx, fgErr)) {
+                if (fgDraw(fgSurface, 1.0f, nullptr, submitSlot, realIdx, fgErr)) {
                     presentSurface(fgSurface);
                     if (realIdx >= 0) fgPresented.push_back(realIdx);
                     fgHandledPresent = true;

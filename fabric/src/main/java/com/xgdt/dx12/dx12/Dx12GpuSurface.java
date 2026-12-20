@@ -63,6 +63,19 @@ public class Dx12GpuSurface implements GpuSurfaceBackend {
         // P48：reconfigure 会 ResizeBuffers，作废任何未完成的推迟 acquire。
         this.acquireDeferred = false;
         this.acquireDeferredFailed = false;
+        // resize 前必须让上一帧的异步提交与生成帧 Present 全部结束；否则旧
+        // swapchain 的 Present/backbuffer 会在 ResizeBuffers 期间并发访问，导致
+        // 缩小窗口后画面疯狂闪烁/串帧。
+        Dx12CommandEncoderBackend encoder = Dx12Device.sharedEncoder();
+        if (encoder != null) {
+            encoder.settlePendingSubmit();
+        }
+        if (Dx12Native.isLoaded()) {
+            try {
+                Dx12Native.dx12WaitForPendingPresents();
+            } catch (Throwable ignored) {
+            }
+        }
         boolean ok = Dx12Native.dx12ConfigureSurface(this.handle, config.width(), config.height(),
             config.presentMode().ordinal());
         System.err.println("[dx12-java] configureSurface: " + config.width() + "x" + config.height()

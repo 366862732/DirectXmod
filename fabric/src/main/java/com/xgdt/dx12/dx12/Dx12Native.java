@@ -780,6 +780,9 @@ public final class Dx12Native {
     public static native void dx12DlssBeginFrame(boolean active,
         boolean notRenderingGameFrames);
 
+    /** 自研帧生成是否只在真实游戏世界帧启用（菜单/加载/切维度时关闭）。 */
+    public static native void dx12SetSoftwareFgActive(boolean active);
+
     /**
      * 世界渲染完成后捕获深度与相机矩阵，由原生 compute shader 生成运动矢量。
      *
@@ -819,6 +822,9 @@ public final class Dx12Native {
 
     /** 返回一行 XeSS 状态文案（供视频设置「图形增强」页显示）。 */
     public static native String dx12GetXessStatus();
+
+    /** 等待异步渲染线程完成当前帧的提交与 Present（窗口 resize 前防止旧 swapchain 在飞）。 */
+    public static native void dx12WaitForPendingPresents();
 
     /** Present the current back buffer (vsync follows the configured mode). */
     public static native void dx12PresentSurface(long surface);
