@@ -2686,7 +2686,26 @@ bool beginRenderPass(CommandContext* ctx, Dx12Object* const* colorViews,
 
     ctx->commandList->OMSetRenderTargets((UINT)rtvs.size(),
         rtvs.empty() ? nullptr : rtvs.data(), false, hasDsv ? &dsv : nullptr);
-    D3D12_VIEWPORT vp{ (FLOAT)x, (FLOAT)y, (FLOAT)w, (FLOAT)h, 0.0f, 1.0f };
+    // viewport 始终覆盖整张附件纹理；RenderArea 只作为裁剪区域。
+    // 之前把 viewport 设为 RenderArea 子矩形，GuiItemAtlas 的槽位 pass
+    // 会把按整张图集投影的物品再压进 32x32 子区域 → 物品图标空白。
+    UINT targetW = 0, targetH = 0;
+    for (int i = 0; i < colorCount; ++i) {
+        if (colorViews[i] && colorViews[i]->resource) {
+            auto rd = colorViews[i]->resource->GetDesc();
+            targetW = (UINT)rd.Width;
+            targetH = (UINT)rd.Height;
+            break;
+        }
+    }
+    if ((targetW == 0 || targetH == 0) && depthView && depthView->resource) {
+        auto rd = depthView->resource->GetDesc();
+        targetW = (UINT)rd.Width;
+        targetH = (UINT)rd.Height;
+    }
+    if (targetW == 0) targetW = (UINT)std::max(1, w);
+    if (targetH == 0) targetH = (UINT)std::max(1, h);
+    D3D12_VIEWPORT vp{ 0.0f, 0.0f, (FLOAT)targetW, (FLOAT)targetH, 0.0f, 1.0f };
     ctx->commandList->RSSetViewports(1, &vp);
     D3D12_RECT scissor{ x, y, x + w, y + h };
     ctx->commandList->RSSetScissorRects(1, &scissor);

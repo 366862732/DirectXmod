@@ -43,6 +43,8 @@ public final class Dx12CompiledRenderPipeline
     /** P59：bindings 在管线生命周期内恒定，缓存以避免每帧重复构建（含 stream/集合分配）。 */
     private volatile @Nullable List<Dx12BindGroupEntry> cachedBindings;
     private volatile boolean closed;
+    /** 由 Dx12Device 标记：该管线是 GUI 离屏 pass 的 flipY 变体。 */
+    boolean flipYVariant = false;
 
     /** 旧路径：由 DX12 后端自己完成 GLSL -> SPIR-V -> HLSL 编译（自检用）。 */
     public Dx12CompiledRenderPipeline(RenderPipeline info, long handle,
@@ -80,6 +82,15 @@ public final class Dx12CompiledRenderPipeline
 
     public CompiledRenderPipeline.@Nullable CreateInfo createInfo() {
         return this.createInfo;
+    }
+
+    /** 已解析的 SPIR-V 模块，供 flipY 变体复用（SpvModule 字节此时可能已失效）。 */
+    Dx12IntermediaryShaderModule vertexShaderModule() {
+        return this.vertexShader;
+    }
+
+    Dx12IntermediaryShaderModule fragmentShaderModule() {
+        return this.fragmentShader;
     }
 
     /** 管线 location / name（日志、诊断用，永远非空）。 */

@@ -187,6 +187,14 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
                 "Pipeline " + (pipeline == null ? "null" : pipeline.getClass().getName())
                     + " is not a valid D3D12 pipeline");
         }
+        // GUI 离屏物品图集/PIP pass：前端传入的是通用管线，需改用 flipY 变体
+        // （顶点 shader 注入 Y 翻转，并修正 item_cutout 深度测试/剔除）。
+        if (this.flipY) {
+            Dx12Device dev = this.device != null ? this.device : Dx12Device.current();
+            if (dev != null) {
+                compiled = dev.getOrCompileFlipYVariant(compiled);
+            }
+        }
         this.pipeline = compiled;
         this.anyDescriptorDirty = true;
         // P22：desc.hasDepth 来自渲染 pass（是否有 depth attachment），但 PSO 变体选择

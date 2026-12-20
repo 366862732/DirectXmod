@@ -122,6 +122,9 @@ public class Dx12Device implements GpuDeviceBackend {
      * → flipY 管线每帧重编译（spvc + HLSL dump + D3DCompile），是低帧率主因。
      */
     private final Map<FlipYKey, Dx12CompiledRenderPipeline> pipelineCacheFlipY = new HashMap<>();
+    /** 26.4 前端 PipelineCache 产出的 CreateInfo 管线 -> 该管线的 flipY 变体。 */
+    private final Map<Dx12CompiledRenderPipeline, Dx12CompiledRenderPipeline> pipelineFlipYVariants =
+        new IdentityHashMap<>();
     private final Map<ShaderCompilationKey, Dx12IntermediaryShaderModule> shaderCache = new HashMap<>();
     @Nullable
     private Dx12ShaderCompiler glslCompiler;
@@ -278,6 +281,36 @@ public class Dx12Device implements GpuDeviceBackend {
             ignored -> this.compilePipeline(pipeline, this.defaultShaderSource, true));
     }
 
+    /**
+     * 26.4 正常渲染路径由前端 PipelineCache 调 {@link #compilePipeline(CompiledRenderPipeline.CreateInfo)}
+     * 编译管线，不再经过 {@link #getOrCompilePipeline(RenderPipeline, boolean)}。
+     * GUI 离屏物品图集/PIP pass 需要独立的 flipY 变体，这里以已编译管线为键
+     * 用同一份 SpvModule 重新生成该变体（每帧缓存，不重复编译）。
+     */
+    public Dx12CompiledRenderPipeline getOrCompileFlipYVariant(Dx12CompiledRenderPipeline base) {
+        if (base == null || !base.isValid() || base.flipYVariant) {
+            return base;
+        }
+        Dx12CompiledRenderPipeline cached = this.pipelineFlipYVariants.get(base);
+        if (cached != null) {
+            return cached;
+        }
+        Dx12CompiledRenderPipeline variant;
+        CompiledRenderPipeline.CreateInfo info = base.createInfo();
+        if (info != null) {
+            // 复用已解析的 SPIR-V 模块：SpvModule 背后的 ByteBuffer 在基管线编译后可能已被释放。
+            variant = this.compileCreateInfoPipeline(info,
+                base.vertexShaderModule(), base.fragmentShaderModule(), true);
+        } else if (base.info() != null) {
+            variant = this.compilePipeline(base.info(), this.defaultShaderSource, true);
+        } else {
+            variant = base;
+        }
+        variant.flipYVariant = true;
+        this.pipelineFlipYVariants.put(base, variant);
+        return variant;
+    }
+
     public CompiledRenderPipeline precompilePipeline(RenderPipeline pipeline,
         @Nullable ShaderSource shaderSource) {
         ShaderSource source = shaderSource == null ? this.defaultShaderSource : shaderSource;
@@ -290,6 +323,8 @@ public class Dx12Device implements GpuDeviceBackend {
         this.pipelineCache.clear();
         this.pipelineCacheFlipY.values().forEach(Dx12CompiledRenderPipeline::close);
         this.pipelineCacheFlipY.clear();
+        this.pipelineFlipYVariants.values().forEach(Dx12CompiledRenderPipeline::close);
+        this.pipelineFlipYVariants.clear();
         this.shaderCache.values().forEach(Dx12IntermediaryShaderModule::close);
         this.shaderCache.clear();
     }
@@ -318,13 +353,15 @@ public class Dx12Device implements GpuDeviceBackend {
         }
         final Dx12IntermediaryShaderModule vertexShader = vertex;
         final Dx12IntermediaryShaderModule fragmentShader = fragment;
-        return () -> this.compileCreateInfoPipeline(info, vertexShader, fragmentShader);
+        final boolean flipY = isOffscreenScreenBlit(info.name());
+        return () -> this.compileCreateInfoPipeline(info, vertexShader, fragmentShader, flipY);
     }
 
     private Dx12CompiledRenderPipeline compileCreateInfoPipeline(
         CompiledRenderPipeline.CreateInfo info,
         Dx12IntermediaryShaderModule vertexShader,
-        Dx12IntermediaryShaderModule fragmentShader) {
+        Dx12IntermediaryShaderModule fragmentShader,
+        boolean flipY) {
         try {
             if (vertexShader == Dx12IntermediaryShaderModule.INVALID
                 || fragmentShader == Dx12IntermediaryShaderModule.INVALID) {
@@ -349,13 +386,8 @@ public class Dx12Device implements GpuDeviceBackend {
                 entries.add(new Dx12BindGroupEntry(Dx12BindGroupEntry.Type.UNIFORM_BUFFER,
                     Dx12CompiledRenderPipeline.PUSH_CONSTANT_BINDING, null));
             }
-            // 26.4 improvedFog 路径把天空渲染到离屏 sky target 再经 blit_sky 采样回主目标。
-            // sky target 在 D3D12 中是 top-down 存储，而 blit_sky（screentriangle + blit_screen）
-            // 按 GL bottom-up 的 v 约定采样，结果整幅天空被上下镜像：太阳/月亮/星空/天色
-            // 全部倒置，抬头时太阳从下方进入视野。仅对读取离屏纹理的 blit_screen 系列
-            // （blit_sky / entity_outline_blit）在顶点着色器翻转 gl_Position.y，使采样行序
-            // 与 D3D12 存储一致。主画面直接渲染到 main target 的路径不受影响。
-            boolean flipY = isOffscreenScreenBlit(info.name());
+            // flipY：主路径仅天空/轮廓离屏 blit 需要；GUI 物品图集/PIP pass
+            // 由 getOrCompileFlipYVariant 以 true 重新编译同一份 SPIR-V。
             Dx12CompiledShader compiled = this.getOrCreateCompiler()
                 .compile(info, vertexShader, fragmentShader, entries, flipY);
             ByteBuffer desc = buildNativeDesc(compiled, info, entries, flipY);

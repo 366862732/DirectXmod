@@ -377,8 +377,21 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             System.err.println("[dx12-java] " + sb);
             System.err.flush();
         }
+        // outputWidth/outputHeight 是渲染目标纹理的完整尺寸（不是 RenderArea 子区域），
+        // 供 flipY/disableScissor 等换算坐标使用；RenderArea 单独保存在 area 字段。
+        int targetW = w, targetH = h;
+        if (colorCount > 0 && colorAttachments.get(0) != null
+            && colorAttachments.get(0).textureView() != null) {
+            GpuTextureView targetView = colorAttachments.get(0).textureView();
+            targetW = targetView.getWidth(0);
+            targetH = targetView.getHeight(0);
+        } else if (depthAttachment != null && depthAttachment.textureView() != null) {
+            GpuTextureView targetView = depthAttachment.textureView();
+            targetW = targetView.getWidth(0);
+            targetH = targetView.getHeight(0);
+        }
         Dx12RenderPassBackend pass = new Dx12RenderPassBackend(this.device, this.ctx,
-            area, w, h, hasDepth, colorCount > 0 ? colorTextures[0] : 0L, flipY);
+            area, targetW, targetH, hasDepth, colorCount > 0 ? colorTextures[0] : 0L, flipY);
         this.currentRenderPass = pass;
         return pass;
     }
