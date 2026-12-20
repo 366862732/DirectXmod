@@ -133,7 +133,8 @@ public class Dx12Backend implements GpuBackend {
         Dx12Config cfg = Dx12Config.getInstance();
         // DLSS-G 开启时关闭自研插帧：两套帧生成同时 Present 会互相抢 back buffer。
         int mode = cfg.isCustomFrameGenActive() ? 1 : 0;
-        Dx12Native.dx12SetFrameGenParams(mode, cfg.getFrameGenStrength() / 100.0f);
+        Dx12Native.dx12SetFrameGenParams(mode, cfg.getFrameGenStrength() / 100.0f,
+            cfg.getFrameGenFrames());
     }
 
     /**

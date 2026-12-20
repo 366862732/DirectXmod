@@ -52,6 +52,10 @@ public final class Dx12Native {
             // DXC runtime DLLs sit next to dx12_mc.dll; extract them if bundled.
             extractResourceIfChanged("dxil.dll", dllDir.resolve("dxil.dll"));
             extractResourceIfChanged("dxcompiler.dll", dllDir.resolve("dxcompiler.dll"));
+            // Keep NGX runtime versions matched to the SDK headers; the driver's
+            // older nvngx_dlssg.dll rejects newer DLSS-G evaluation parameters.
+            extractResourceIfChanged("nvngx_dlssg.dll", dllDir.resolve("nvngx_dlssg.dll"));
+            extractResourceIfChanged("nvngx_dlss.dll", dllDir.resolve("nvngx_dlss.dll"));
 
             // 与 JAR 内资源做**内容比对**：只有本地文件与 JAR 内字节完全相同时才
             // 跳过提取，否则一律用 JAR 里的 DLL 覆盖本地。
@@ -739,10 +743,11 @@ public final class Dx12Native {
     /**
      * 帧生成参数推送（自研帧间线性插值，非 NVIDIA DLSS-G）。
      *
-     * @param mode   0 = 关闭，1 = 开启（每个真实帧后额外 present 一帧插值帧）
+     * @param mode   0 = 关闭，1 = 开启（每个真实帧后额外 present 插值帧）
      * @param weight 0..1 插值权重（越大越靠近当前真实帧）
+     * @param frames 每个真实帧额外生成的帧数（1..5，即 2x..6x）
      */
-    public static native void dx12SetFrameGenParams(int mode, float weight);
+    public static native void dx12SetFrameGenParams(int mode, float weight, int frames);
 
     /**
      * NGX（DLSS）配置推送。设备创建后调用一次；两个 ID 都为空时原生侧只记日志，

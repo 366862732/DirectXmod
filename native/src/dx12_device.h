@@ -267,13 +267,15 @@ struct RtvDsvKeyHash {
     }
 };
 
+constexpr UINT kMaxCommandRing = 16;
+
 struct CommandContext {
-    ComPtr<ID3D12CommandAllocator> allocators[3];   // 三帧飞行，等待 value-2 后复用
-    // P55：command list 也改为 3 路 ring（此前只有单条 list，导致主线程必须等上一帧
-    // GPU 执行完才能 Reset 同一条 list → CPU 录制与 GPU 执行被完全串行化，
-    // 实测 GPU 仅 33%、CPU 仅 29% 却只跑到 ~680 FPS）。现在 list 与 allocator 一一
-    // 对应同一槽位，主线程录制帧 N 时用的是与帧 N-3 相同的槽位，只需等该槽位的 fence。
-    ComPtr<ID3D12GraphicsCommandList> commandLists[3];
+    // 默认 3 路 ring；帧生成上下文需要在一个真实帧内连续提交 6 次
+    // （捕获 + 最多 5 张生成帧），使用更大的 ring 避免被自己的 in-flight
+    // per-list fence 挡住（否则每帧都要等 GPU 跑完主帧才能继续录制）。
+    UINT ringSize = 3;
+    ComPtr<ID3D12CommandAllocator> allocators[kMaxCommandRing];
+    ComPtr<ID3D12GraphicsCommandList> commandLists[kMaxCommandRing];
     ComPtr<ID3D12Fence> fence;
     UINT64 fenceValue = 0;              // 最近一次 Signal 的值（从 1 开始递增）
     HANDLE fenceEvent = nullptr;        // SetEventOnCompletion 用
@@ -284,7 +286,7 @@ struct CommandContext {
     UINT currentListSlot = 0;
     // P55：各槽位最后一次提交的 per-list fence 值。begin 时等本槽位的值，
     // 保证该槽位的 list/allocator 不再被 GPU 引用后再 Reset。
-    UINT64 slotFence[3] = {0, 0, 0};
+    UINT64 slotFence[kMaxCommandRing] = {};
     // P55：指向 commandLists[currentListSlot] 的裸指针，供全部录制调用点直接使用
     // （保持原有 `ctx->commandList->Foo()` 写法不变）。由 beginCommandListWithWait 指向当前槽位。
     ID3D12GraphicsCommandList* commandList = nullptr;
@@ -358,8 +360,10 @@ struct CommandContext {
     }
 };
 
-// 创建命令上下文：3 个 allocator + command list + fence + event。
+// 创建命令上下文：默认 3 个 allocator + command list + fence + event。
 CommandContext* createCommandEncoder(std::string& err);
+// 自定义 ring 深度（帧生成/多帧呈现一次真实帧内会连续提交多次，需要更大 ring）。
+CommandContext* createCommandEncoderWithRing(UINT ringSlots, std::string& err);
 void destroyCommandEncoder(CommandContext* ctx);
 
 // 开始录制：先等待 GPU 完成 waitForValue 对应的提交（若 waitForValue > 0），
@@ -683,11 +687,12 @@ struct BlitPipeline {
 void setBlitUpscaleParams(int mode, float sharpness);
 void getBlitUpscaleParams(int& mode, float& sharpness);
 
-// 帧生成配置（自研帧间插值：真实帧之后再 present 一张 prev/cur 的混合帧）：
+// 帧生成配置（自研帧间插值：真实帧之后再 present N 张 prev/cur 的混合帧）：
 //   mode   0 = 关闭（默认）, 1 = 开启
 //   weight 0..1 混合权重（越大越靠近当前真实帧）
-void setFrameGenParams(int mode, float weight);
-void getFrameGenParams(int& mode, float& weight);
+//   frames 每个真实帧额外生成的帧数（1..5，即 2x..6x）
+void setFrameGenParams(int mode, float weight, int frames);
+void getFrameGenParams(int& mode, float& weight, int& frames);
 
 // 懒初始化 blit 管线（线程安全：第一次调用创建，后续直接返回）。
 void initBlitPipeline(std::string& err);
@@ -781,9 +786,9 @@ bool drawIndirect(CommandContext* ctx, Dx12Object* commands, long long offset,
 // PresentMode 序数 = 官方枚举 ordinal：IMMEDIATE=0, MAILBOX=1, FIFO=2,
 // FIFO_RELAXED=3。DXGI FLIP 模型支持 {0, 2, 3}（MAILBOX 无直接对应）。
 // ---------------------------------------------------------------------------
-// DLSS-G 多帧生成：每个真实帧最多额外生成 3 帧，加上真实帧共 4 次 Present，
-// 因此 swapchain 至少需要 4 个 back buffer，避免 Present 时等待空闲 buffer。
-constexpr UINT kSurfaceBufferCount = 4;  // 镜像官方 minImageCount max(3, min)
+// DLSS-G / 自研帧生成：每个真实帧最多额外生成 5 帧，加上真实帧共 6 次 Present，
+// 因此 swapchain 至少需要 6 个 back buffer，避免同一真实帧内复用尚未上屏的 buffer。
+constexpr UINT kSurfaceBufferCount = 6;  // 镜像官方 minImageCount max(3, min)
 
 struct Dx12Surface {
     ComPtr<IDXGISwapChain3> swapChain;

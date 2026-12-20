@@ -95,6 +95,10 @@ processResources {
     // VMProtect 产物只用于本地加壳实验，不进发布 jar（否则体积从 1.4MB 涨到 4MB）。
     exclude 'dx12_mc.vmp.dll'
     exclude 'dx12_mc.dll.vmp'
+    // 随 jar 分发与头文件同版本的 NGX 运行库，避免驱动自带旧版 nvngx_dlssg.dll
+    // 与 SDK 310.9.16 参数不匹配导致 DLSS-G EvaluateFeature 返回 0xBAD00005。
+    from('../DLSS/lib/Windows_x86_64/rel/nvngx_dlssg.dll')
+    from('../DLSS/lib/Windows_x86_64/rel/nvngx_dlss.dll')
 }
 
 tasks.withType(JavaCompile).configureEach {

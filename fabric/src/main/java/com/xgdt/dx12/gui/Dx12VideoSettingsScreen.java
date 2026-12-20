@@ -102,6 +102,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private OptionInstance<Integer> upscaleModeOption;
     private OptionInstance<Integer> upscaleSharpnessOption;
     private OptionInstance<Integer> frameGenOption;
+    private OptionInstance<Integer> frameGenFramesOption;
     private OptionInstance<Integer> frameGenStrengthOption;
     private OptionInstance<Integer> dlssSrOption;
     private OptionInstance<Integer> dlssQualityOption;
@@ -267,6 +268,16 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
                 cfg.setFrameGen(value);
                 Dx12Backend.pushFrameGenParams();
             });
+        this.frameGenFramesOption = new OptionInstance<>(
+            "options.gl4dx12.frame_gen_frames", OptionInstance.noTooltip(),
+            (caption, value) -> Options.genericValueLabel(caption,
+                Component.literal(this.frameGenFramesLabel(value))),
+            new OptionInstance.Enum<>(List.of(1, 2, 3, 4, 5), Codec.INT),
+            cfg.getFrameGenFrames(),
+            value -> {
+                cfg.setFrameGenFrames(value);
+                Dx12Backend.pushFrameGenParams();
+            });
         this.frameGenStrengthOption = new OptionInstance<>(
             "options.gl4dx12.frame_gen_strength", OptionInstance.noTooltip(),
             (caption, value) -> Options.genericValueLabel(caption,
@@ -318,7 +329,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
             "options.gl4dx12.dlss_fg_frames", OptionInstance.noTooltip(),
             (caption, value) -> Options.genericValueLabel(caption,
                 Component.literal(this.dlssFgFramesLabel(value))),
-            new OptionInstance.Enum<>(List.of(1, 2, 3), Codec.INT),
+            new OptionInstance.Enum<>(List.of(1, 2, 3, 4, 5), Codec.INT),
             cfg.getDlssFgFrames(),
             value -> {
                 cfg.setDlssFgFrames(value);
@@ -441,6 +452,19 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         return switch (value) {
             case 2 -> chinese ? "3x（2 张生成帧）" : "3x (2 generated)";
             case 3 -> chinese ? "4x（3 张生成帧）" : "4x (3 generated)";
+            case 4 -> chinese ? "5x（4 张生成帧）" : "5x (4 generated)";
+            case 5 -> chinese ? "6x（5 张生成帧）" : "6x (5 generated)";
+            default -> chinese ? "2x（1 张生成帧）" : "2x (1 generated)";
+        };
+    }
+
+    private String frameGenFramesLabel(int value) {
+        boolean chinese = this.isChinese();
+        return switch (value) {
+            case 2 -> chinese ? "3x（2 张生成帧）" : "3x (2 generated)";
+            case 3 -> chinese ? "4x（3 张生成帧）" : "4x (3 generated)";
+            case 4 -> chinese ? "5x（4 张生成帧）" : "5x (4 generated)";
+            case 5 -> chinese ? "6x（5 张生成帧）" : "6x (5 generated)";
             default -> chinese ? "2x（1 张生成帧）" : "2x (1 generated)";
         };
     }
@@ -546,7 +570,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
             this.upscaleSharpnessOption, this.dlssSrOption, this.dlssQualityOption,
             this.dlssPresetOption, this.dlssFgOption, this.dlssFgFramesOption,
             this.xessSrOption, this.xessQualityOption,
-            this.frameGenOption, this.frameGenStrengthOption,
+            this.frameGenOption, this.frameGenFramesOption, this.frameGenStrengthOption,
             this.lodEnabledOption, this.lodDistanceOption, this.lodQualityOption);
     }
 
@@ -1570,8 +1594,9 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
             if (this.option == Dx12VideoSettingsScreen.this.frameGenOption) {
                 return Dx12VideoSettingsScreen.this.dlssFgOption.get() != 1;
             }
-            // 插值权重仅在自研插帧开启（且 DLSS-G 关闭）时生效。
-            if (this.option == Dx12VideoSettingsScreen.this.frameGenStrengthOption) {
+            // 自研插帧生成帧数与插值权重仅在自研插帧开启（且 DLSS-G 关闭）时生效。
+            if (this.option == Dx12VideoSettingsScreen.this.frameGenFramesOption
+                || this.option == Dx12VideoSettingsScreen.this.frameGenStrengthOption) {
                 return Dx12VideoSettingsScreen.this.frameGenOption.get() == 1
                     && Dx12VideoSettingsScreen.this.dlssFgOption.get() != 1;
             }

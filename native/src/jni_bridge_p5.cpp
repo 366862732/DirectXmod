@@ -101,9 +101,10 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12SetUpscaleParams(
 }
 
 JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12SetFrameGenParams(
-    JNIEnv*, jclass, jint mode, jfloat weight) {
-    setFrameGenParams((int)mode, (float)weight);
-    dbgLogInfo("dx12SetFrameGenParams: mode=%d weight=%.2f", (int)mode, (float)weight);
+    JNIEnv*, jclass, jint mode, jfloat weight, jint frames) {
+    setFrameGenParams((int)mode, (float)weight, (int)frames);
+    dbgLogInfo("dx12SetFrameGenParams: mode=%d weight=%.2f frames=%d",
+        (int)mode, (float)weight, (int)frames);
 }
 
 // NGX（DLSS）配置推送：设备创建后由 Java 侧调用一次。

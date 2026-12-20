@@ -78,6 +78,19 @@ public final class SodiumConfigIntegration implements ConfigEntryPoint {
                 Dx12Backend.pushFrameGenParams();
             });
 
+        IntegerOptionBuilder frameGenFrames = builder.createIntegerOption(id("frame_gen_frames"))
+            .setName(Component.translatable("options.gl4dx12.frame_gen_frames"))
+            .setTooltip(Component.translatable("options.gl4dx12.frame_gen_frames.tooltip"))
+            .setDefaultValue(1)
+            .setRange(1, 5, 1)
+            .setValueFormatter(value -> Component.translatable(
+                "options.gl4dx12.frame_gen_frames." + (value + 1) + "x"))
+            .setStorageHandler(NO_OP_STORAGE)
+            .setBinding(value -> {
+                cfg.setFrameGenFrames(value);
+                Dx12Backend.pushFrameGenParams();
+            }, cfg::getFrameGenFrames);
+
         IntegerOptionBuilder frameGenStrength = builder.createIntegerOption(id("frame_gen_strength"))
             .setName(Component.translatable("options.gl4dx12.frame_gen_strength"))
             .setTooltip(Component.translatable("options.gl4dx12.frame_gen_strength.tooltip"))
@@ -174,6 +187,7 @@ public final class SodiumConfigIntegration implements ConfigEntryPoint {
             .addOption(upscaleMode)
             .addOption(upscaleSharpness)
             .addOption(frameGen)
+            .addOption(frameGenFrames)
             .addOption(frameGenStrength)
             .addOption(dlssSr)
             .addOption(dlssQuality)
@@ -318,7 +332,7 @@ public final class SodiumConfigIntegration implements ConfigEntryPoint {
     }
 
     private enum DlssFgFrames {
-        X2(1), X3(2), X4(3);
+        X2(1), X3(2), X4(3), X5(4), X6(5);
 
         private final int value;
 
@@ -344,6 +358,8 @@ public final class SodiumConfigIntegration implements ConfigEntryPoint {
                 case X2 -> "options.gl4dx12.dlss_fg_frames.2x";
                 case X3 -> "options.gl4dx12.dlss_fg_frames.3x";
                 case X4 -> "options.gl4dx12.dlss_fg_frames.4x";
+                case X5 -> "options.gl4dx12.dlss_fg_frames.5x";
+                case X6 -> "options.gl4dx12.dlss_fg_frames.6x";
             });
         }
     }

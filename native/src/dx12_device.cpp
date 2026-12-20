@@ -1771,18 +1771,21 @@ bool deviceWaitIdle(std::string& err) {
     return true;
 }
 
-CommandContext* createCommandEncoder(std::string& err) {
+CommandContext* createCommandEncoderWithRing(UINT ringSlots, std::string& err) {
     if (!ensureDevice(err)) return nullptr;
     DBG_LOG_DEBUG("createCommandEncoder: enter");
+    if (ringSlots < 1) ringSlots = 1;
+    if (ringSlots > kMaxCommandRing) ringSlots = kMaxCommandRing;
     auto ctx = std::make_unique<CommandContext>();
-    for (int i = 0; i < 3; ++i) {
+    ctx->ringSize = ringSlots;
+    for (UINT i = 0; i < ringSlots; ++i) {
         if (FAILED(gCtx.device->CreateCommandAllocator(
                 D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ctx->allocators[i])))) {
             err = "createCommandEncoder: CreateCommandAllocator failed"; return nullptr;
         }
     }
-    // P55：创建 3 条 command list，与 3 个 allocator 一一对应（多帧飞行）。
-    for (int i = 0; i < 3; ++i) {
+    // P55：每条 command list 与 allocator 一一对应（多帧飞行）。
+    for (UINT i = 0; i < ringSlots; ++i) {
         if (FAILED(gCtx.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ctx->allocators[i].Get(), nullptr, IID_PPV_ARGS(&ctx->commandLists[i])))) {
             err = "createCommandEncoder: CreateCommandList failed"; return nullptr;
@@ -1797,8 +1800,12 @@ CommandContext* createCommandEncoder(std::string& err) {
     }
     ctx->fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!ctx->fenceEvent) { err = "createCommandEncoder: CreateEvent failed"; return nullptr; }
-    dbgLogInfo("createCommandEncoder: done ctx=%p", (void*)ctx.get());
+    dbgLogInfo("createCommandEncoder: done ctx=%p ring=%u", (void*)ctx.get(), ringSlots);
     return ctx.release();
+}
+
+CommandContext* createCommandEncoder(std::string& err) {
+    return createCommandEncoderWithRing(3, err);
 }
 
 void destroyCommandEncoder(CommandContext* ctx) {
@@ -1838,7 +1845,7 @@ bool beginCommandList(CommandContext* ctx, std::string& err) {
     // CPU 29% 却只跑到 ~680 FPS）。现在 list 与 allocator 一一对应同一槽位，
     // 录制帧 N 时用的是帧 N-3 的槽位，只需等该槽位**上一次**提交的 per-list
     // fence（slotFence[slot]）完成，即可与最近两帧的 GPU 执行重叠。
-    UINT slot = (UINT)(ctx->fenceValue % 3u);
+    UINT slot = (UINT)(ctx->fenceValue % (UINT64)ctx->ringSize);
     ctx->currentListSlot = slot;
     ctx->commandList = ctx->commandLists[slot].Get();
     // P55：DX12_CMD_RING=0 回退为旧的串行行为（等最近一次提交的 per-list fence，
@@ -1866,20 +1873,11 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     // queue fence 仅表示命令已入队执行，GPU 可能仍在处理；
     // per-command-list fence 在 GPU 真正执行完该命令列表后才 signal，
     // 保证 allocator 不再被 GPU 引用，Reset 不会 hang。
-    if (waitForValue > 0) {
-        UINT64 cv = 0ULL;
-        if (gCtx.queueFence) cv = gCtx.queueFence->GetCompletedValue();
-        dbgLogDebug("beginCommandListWithWait: checking qf=%llu cv=%llu qfVal=%llu",
-            (unsigned long long)waitForValue, cv,
-            (unsigned long long)gCtx.queueFenceValue);
-        if (!waitForQueueFenceValue(waitForValue, 5'000'000'000ULL, err)) {
-            dbgLog("beginCommandListWithWait: wait FAILED: %s", err.c_str());
-            return false;
-        }
-        dbgLogDebug("beginCommandListWithWait: wait done");
-    }
-    // P40：等待 per-command-list fence 完成，确保 GPU 已实际执行完引用该
-    // allocator 的所有命令，再 Reset——避免 allocator->Reset() 内部 hang。
+    // 等待 per-command-list fence 完成，确保 GPU 已实际执行完引用该 allocator
+    // 的所有命令，再 Reset——避免 allocator->Reset() 内部 hang。
+    // 注意：waitForValue 来自 ctx->fenceValue / slotFence（per-context 时间线），
+    // 不能用它去等待全局 queueFence（那是另一条独立递增的时间线），否则会
+    // 把当前帧阻塞在毫不相干的全局 fence 上（实测帧生成路径 1.5ms+ 卡顿）。
     if (waitForValue > 0) {
         std::string fenceErr;
         if (!waitForFenceValue(ctx, waitForValue, 5'000'000'000ULL, fenceErr)) {
@@ -5401,7 +5399,13 @@ static const char kFrameGenPS[] =
     "float4 main(VS_OUT IN) : SV_Target {\n"
     "    float4 a = prevTex.Sample(fgSampler, IN.tc);\n"
     "    float4 b = curTex.Sample(fgSampler, IN.tc);\n"
-    "    return float4(lerp(a.rgb, b.rgb, weight), 1.0f);\n"
+    "    float3 blended = lerp(a.rgb, b.rgb, weight);\n"
+    "    // Suppress cross-fade ghosting on moving/high-contrast pixels.\n"
+    "    float3 d = abs(a.rgb - b.rgb);\n"
+    "    float diff = max(d.r, max(d.g, d.b));\n"
+    "    float keep = saturate((diff - 0.03f) / 0.12f);\n"
+    "    float3 nearest = weight < 0.5f ? a.rgb : b.rgb;\n"
+    "    return float4(lerp(blended, nearest, keep), 1.0f);\n"
     "}\n";
 
 struct FrameGenResources {
@@ -5426,6 +5430,7 @@ struct FrameGenResources {
 static FrameGenResources gFrameGen;
 static int gFrameGenMode = 0;
 static float gFrameGenWeight = 0.5f;
+static int gFrameGenFrames = 1;
 
 // 释放历史纹理与 SRV 堆（先等 GPU 完成上一笔帧生成提交，避免 use-after-free）。
 void fgReleaseHistory() {
@@ -5644,7 +5649,9 @@ bool fgEnsure(Dx12Surface* s, std::string& err) {
         if (!fgCreatePipeline(s->format, err)) { fgReleaseHistory(); return false; }
     }
     if (!gFrameGen.ctx) {
-        gFrameGen.ctx = createCommandEncoder(err);
+        // 每真实帧最多 1 次捕获 + 5 张生成帧，用 16 路 ring 避免被刚提交的
+        // per-list fence 阻塞（否则生成循环会被主帧 GPU 执行时间串行化）。
+        gFrameGen.ctx = createCommandEncoderWithRing(kMaxCommandRing, err);
         if (!gFrameGen.ctx) { fgReleaseHistory(); return false; }
     }
 
@@ -5699,8 +5706,9 @@ bool fgCapture(Dx12Surface* s, bool& canInterp, std::string& err) {
 }
 
 // 用新 acquire 的 backbuffer 绘制 prev/cur 的线性混合帧。
+// weight 0..1 为上一真实帧到当前真实帧之间的插值相位（已由调用方按帧数换算）。
 // 调用方负责在返回成功后调 presentSurface 并自行处理 present fence。
-bool fgDraw(Dx12Surface* s, int& presentedIdx, std::string& err) {
+bool fgDraw(Dx12Surface* s, float weight, int& presentedIdx, std::string& err) {
     presentedIdx = -1;
     CommandContext* ctx = gFrameGen.ctx;
     if (!ctx || !gFrameGen.ready) { err = "frameGen: not ready"; return false; }
@@ -5738,9 +5746,9 @@ bool fgDraw(Dx12Surface* s, int& presentedIdx, std::string& err) {
     cmd->SetGraphicsRootDescriptorTable(0, gFrameGen.srvGpu[0]);
     // t0 固定 = hist0、t1 固定 = hist1；写入 hist0 时插值方向相反，
     // 用 1-weight 表达「从 hist1 走向 hist0」，避免每帧改写描述符。
-    const float weight = (gFrameGen.filledIndex == 1)
-        ? gFrameGenWeight : (1.0f - gFrameGenWeight);
-    const float params[4] = { weight, 0.0f, 0.0f, 0.0f };
+    const float shaderWeight = (gFrameGen.filledIndex == 1)
+        ? weight : (1.0f - weight);
+    const float params[4] = { shaderWeight, 0.0f, 0.0f, 0.0f };
     cmd->SetGraphicsRoot32BitConstants(1, 4, params, 0);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = s->rtvHandles[(size_t)idx];
@@ -5763,14 +5771,16 @@ bool fgDraw(Dx12Surface* s, int& presentedIdx, std::string& err) {
 
 }  // namespace
 
-void setFrameGenParams(int mode, float weight) {
+void setFrameGenParams(int mode, float weight, int frames) {
     gFrameGenMode = mode == 1 ? 1 : 0;
     gFrameGenWeight = weight < 0.0f ? 0.0f : (weight > 1.0f ? 1.0f : weight);
+    gFrameGenFrames = std::max(1, std::min(5, frames));
 }
 
-void getFrameGenParams(int& mode, float& weight) {
+void getFrameGenParams(int& mode, float& weight, int& frames) {
     mode = gFrameGenMode;
     weight = gFrameGenWeight;
+    frames = gFrameGenFrames;
 }
 
 void destroyFrameGenResources() {
@@ -5855,12 +5865,6 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
 
         // 步骤 6：等待主线程完成命令录制（超时保护：5s 后放弃当前帧）
         dbgLogDebug("renderThread: waiting for gEvtCommandsReady ctx=%p", (void*)ctx);
-        // P3-native 插桩（DX12_PROF=1）：把主线程观测到的 waitSubmit 拆成
-        // 「等主线程命令就绪 / Close+Execute+Signal / Present」三段，定位耗时归属。
-        static const bool sProf = (getenv("DX12_PROF") != nullptr);
-        static UINT64 sProfFrames = 0;
-        static double sProfWaitCmdMs = 0.0, sProfSubmitMs = 0.0, sProfPresentMs = 0.0;
-        const double tProfWait0 = sProf ? nowMs() : 0.0;
         int commandsWaitLoops = 0;
         for (;;) {
             if (!gRenderRunning) { destroySurfaceNoWaitIdle(getActiveSurface()); return 0; }
@@ -5883,10 +5887,8 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
         }
 
         // 步骤 7：end + submit + present
-        const double tProfWait1 = sProf ? nowMs() : 0.0;
         std::string submitErr;
         UINT64 value = submitCommandList(ctx, submitErr);
-        const double tProfSubmit1 = sProf ? nowMs() : 0.0;
         if (value == 0) {
             dbgLog("renderThread: submitCommandList FAILED: %s", submitErr.c_str());
             // P41 fix：不清除 surface（submit 失败不代表 surface 无效）
@@ -5953,10 +5955,11 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
         // 捕获必须在本帧 present **之前**：Present 之后 backbuffer 归 DXGI 所有，
         // 再 CopyResource 读取属于未定义行为。
         bool fgWillDraw = false;
+        int fgFrames = 1;
+        float fgWeight = 0.5f;
         {
             int fgMode = 0;
-            float fgWeight = 0.5f;
-            getFrameGenParams(fgMode, fgWeight);
+            getFrameGenParams(fgMode, fgWeight, fgFrames);
             ++gFrameGen.realFrameCounter;
             if (fgMode == 1 && s && !dlssHandledPresent && !ngxDlssIsFgActive()) {
                 std::string fgErr;
@@ -5974,45 +5977,63 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
             }
         }
 
-        // present（presentSurface 返回 void）
-        // DLSS-G 已经完成生成帧 + 真实帧的 Present 时跳过普通 present。
-        dbgLogDebug("renderThread: about to presentSurface qf=%llu bbIdx=%d dlss=%d",
-            (unsigned long long)gCtx.queueFenceValue, bbIdx, (int)dlssHandledPresent);
-        if (!dlssHandledPresent) {
-            presentSurface(getActiveSurface());
-        }
-        // P3-native 插桩：累加三段耗时，每 300 帧打印一次均值。
-        if (sProf) {
-            const double tProfPresent1 = nowMs();
-            sProfWaitCmdMs += tProfWait1 - tProfWait0;
-            sProfSubmitMs += tProfSubmit1 - tProfWait1;
-            sProfPresentMs += tProfPresent1 - tProfSubmit1;
-            if (++sProfFrames % 300 == 0) {
-                const double inv = 1.0 / 300.0;
-                dbgLog("P3-native prof n=300: waitCommands=%.2fms close+exec+signal=%.2fms present=%.2fms",
-                    sProfWaitCmdMs * inv, sProfSubmitMs * inv, sProfPresentMs * inv);
-                sProfWaitCmdMs = sProfSubmitMs = sProfPresentMs = 0.0;
-            }
-        }
-        // ---- 图形增强：帧生成（绘制并 present 插值帧）----
-        // 必须在 ++gPresentedFrames 之前完成：该计数器一旦递增就会放行主线程的
-        // acquireSurface，与本处并发的 acquireSurfaceForFrameGen 抢同一个 back buffer。
+        // ---- 图形增强：帧生成（先 present prev→cur 插值帧，最后 present 真实帧）----
+        // 必须保持真实帧顺序与节奏：每张生成帧都插在上一真实帧与当前真实帧之间，
+        // 因此先呈现生成帧，再把当前真实帧呈现为这一段帧序列的最后一帧（与 DLSS-G
+        // 指南一致）。若先 present 真实帧再 present 旧区间插值帧，画面会来回跳变，
+        // 看起来像闪屏/撕裂。
+        // 本段必须在 ++gPresentedFrames 之前完成，避免主线程提前 acquire 同一 back buffer。
+        std::vector<int> fgPresented;
+        bool fgHandledPresent = false;
         if (fgWillDraw && !dlssHandledPresent) {
-            int fgIdx = -1;
-            std::string fgErr;
-            if (fgDraw(getActiveSurface(), fgIdx, fgErr)) {
-                presentSurfaceInterpolated(getActiveSurface());
-                if (s && fgIdx >= 0) {
-                    UINT64 pv2 = ++gCtx.queueFenceValue;
-                    gCtx.queue->Signal(gCtx.queueFence.Get(), pv2);
-                    if (s->surfacePresentFences.size() < (size_t)kSurfaceBufferCount)
-                        s->surfacePresentFences.resize(kSurfaceBufferCount, 0);
-                    s->surfacePresentFences[(size_t)fgIdx] = pv2;
+            Dx12Surface* fgSurface = getActiveSurface();
+            const int count = std::max(1, std::min(5, fgFrames));
+            bool anyPresented = false;
+            bool genOk = true;
+            // 多张生成帧在 prev -> cur 之间均匀分布，配置权重作为中心相位。
+            for (int i = 1; i <= count; ++i) {
+                const float phase = (float)i - 0.5f * (float)(count + 1);
+                float t = fgWeight + phase / (float)(count + 1);
+                t = std::max(0.0f, std::min(1.0f, t));
+                int fgIdx = -1;
+                std::string fgErr;
+                if (!fgDraw(fgSurface, t, fgIdx, fgErr)) {
+                    static bool fgLoggedDraw = false;
+                    if (!fgLoggedDraw) { fgLoggedDraw = true; dbgLog("frameGen: draw FAILED: %s", fgErr.c_str()); }
+                    genOk = false;
+                    break;
+                }
+                presentSurfaceInterpolated(fgSurface);
+                if (fgIdx >= 0) fgPresented.push_back(fgIdx);
+                anyPresented = true;
+            }
+            if (genOk) {
+                // 真实帧已经由 fgCapture 保存在 hist[filledIndex]；这里以 weight=1
+                // 精确复现当前真实帧，按正常 Present（遵循 vsync）呈现，不丢真实帧。
+                int realIdx = -1;
+                std::string fgErr;
+                if (fgDraw(fgSurface, 1.0f, realIdx, fgErr)) {
+                    presentSurface(fgSurface);
+                    if (realIdx >= 0) fgPresented.push_back(realIdx);
+                    fgHandledPresent = true;
+                } else {
+                    static bool fgLoggedReal = false;
+                    if (!fgLoggedReal) { fgLoggedReal = true; dbgLog("frameGen: real draw FAILED: %s", fgErr.c_str()); }
+                    fgHandledPresent = anyPresented;
                 }
             } else {
-                static bool fgLoggedDraw = false;
-                if (!fgLoggedDraw) { fgLoggedDraw = true; dbgLog("frameGen: draw FAILED: %s", fgErr.c_str()); }
+                // 生成帧失败：若尚未呈现任何帧，当前 backbuffer 仍是真实帧，回退普通 Present。
+                fgHandledPresent = anyPresented;
             }
+        }
+
+        // present（presentSurface 返回 void）
+        // DLSS-G / 自建帧生成已接管 Present 时跳过普通 present。
+        dbgLogDebug("renderThread: about to presentSurface qf=%llu bbIdx=%d dlss=%d fg=%d",
+            (unsigned long long)gCtx.queueFenceValue, bbIdx,
+            (int)dlssHandledPresent, (int)fgHandledPresent);
+        if (!dlssHandledPresent && !fgHandledPresent) {
+            presentSurface(getActiveSurface());
         }
 
         // P48：Present 完成，放行主线程的 back buffer acquire。
@@ -6037,11 +6058,16 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
                     }
                 }
             }
-        } else if (s && bbIdx >= 0) {
+        } else if (s && (bbIdx >= 0 || !fgPresented.empty())) {
             UINT64 pv = signalQueueFence();
             if (s->surfacePresentFences.size() < (size_t)kSurfaceBufferCount)
                 s->surfacePresentFences.resize(kSurfaceBufferCount, 0);
-            s->surfacePresentFences[(size_t)bbIdx] = pv;
+            if (bbIdx >= 0) s->surfacePresentFences[(size_t)bbIdx] = pv;
+            for (int idx : fgPresented) {
+                if (idx >= 0 && idx < (int)kSurfaceBufferCount) {
+                    s->surfacePresentFences[(size_t)idx] = pv;
+                }
+            }
         }
 
         // P33 fix：在 present fence signal 之后才 flush 延迟删除对象，确保所有
