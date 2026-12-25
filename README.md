@@ -12,18 +12,20 @@ Lelouch | izaart95-jpg (DirectX11)
 
 ## 模块概览
 
-项目包含两套并行的 Minecraft 版本后端，以及一套共享的原生 C++ DLL 工程：
+仓库统一在 `main` 分支维护，按 Minecraft 版本分目录存放（`fabric-<版本>` / `native-<版本>`）：
 
 | 模块 | 目录 | 说明 |
 |---|---|---|
-| **DirectXmod** | `fabric/` | D3D12 后端，面向 Minecraft 26.2（Java 25），支持 DLSS / XESS / RT 阴影 / 体素 LOD |
-| **DirectX11mod** | `fabric-1.21.11/` | D3D11 后端，面向 Minecraft 1.21.11（Java 21），面向 Intel HD 3000 级别旧硬件 |
+| **DirectXmod (26.4)** | `fabric-26.4/` | D3D12 后端，面向 Minecraft 26.4.1（Java 25） |
+| **DirectXmod (26.3)** | `fabric-26.3/` | D3D12 后端，面向 Minecraft 26.3（Java 25） |
+| **DirectXmod (26.2)** | `fabric-26.2/` | D3D12 后端，面向 Minecraft 26.2（Java 25） |
+| **DirectX11mod** | `fabric-1.21.11/` | D3D11 后端，面向 Minecraft 1.21.11，面向 Intel HD 3000 级别旧硬件 |
 | **DirectX11mod-perf** | `fabric-1.21.11/perf/` | DirectX11mod 的可选性能层，提供区域渲染、即时模式批处理、裁剪、上传调度及 `/dx11perf` 调试覆盖层 |
-| **原生 DLL** | `native/` | C++ 工程，编译 `dx12_mc.dll`，承载 D3D12 设备、交换链、射线追踪场景、DLSS/XESS 调用 |
-| **原生 DLL（D3D11）** | `native-dx11/` | C++ 工程，编译 `dx11_mc.dll`，承载 D3D11 设备与交换链 |
+| **原生 DLL (D3D12)** | `native-26.4/`、`native-26.3/`、`native-26.2/` | C++ 工程，编译对应版本的 `dx12_mc.dll` |
+| **原生 DLL (D3D11)** | `native-1.21.11/` | C++ 工程，编译 `dx11_mc.dll`，承载 D3D11 设备与交换链 |
 | **DLSS SDK** | `DLSS/` | NVIDIA NGX SDK（含 DLSS / DLSS-Frame-Gen / DLSS-Deep-DLSS 头文件与库） |
 | **Voxy 参考** | `voxy/` | Voxy LOD 渲染引擎源码（作为体素 LOD 设计的参考实现） |
-| **CI 构建** | `.github/workflows/manual-build.yml` | GitHub Actions 手动触发：CMake 编译 DLL → Gradle 构建 fabric jar |
+| **CI 构建** | `.github/workflows/` | `build-26.4.yml`、`build-26.3.yml` 按路径自动构建；`manual-build.yml` 手动构建 26.2 与 1.21.11 |
 
 ---
 
@@ -62,53 +64,28 @@ Lelouch | izaart95-jpg (DirectX11)
 
 ```
 DirectXmod/
-├── fabric/                  # DirectXmod 主模块（MC 26.2）
-│   ├── src/main/java/com/xgdt/dx12/
-│   │   ├── Dx12Mod.java       # Fabric 入口
-│   │   ├── config/            # 配置管理
-│   │   ├── d3d12/             # D3D12 设备/上下文抽象
-│   │   ├── dx12/              # D3D12 渲染管线实现
-│   │   ├── gui/               # 设置界面 / 视频设置界面 / Shader Pack 界面
-│   │   ├── lod/               # 体素 LOD 区块缓存/meshing
-│   │   ├── mixin/             # 全部 Mixin 注入点
-│   │   └── shaderpack/        # Shader Pack 管理
-│   ├── src/main/resources/
-│   │   ├── dx12_mc.dll        # 预编译 D3D12 原生 DLL
-│   │   ├── fabric.mod.json
-│   │   └── DirectXmod.mixins.json
-│   ├── build.gradle
-│   └── gradle.properties
-│
+├── fabric-26.4/             # DirectXmod 主模块（MC 26.4.1）
+├── fabric-26.3/             # DirectXmod 模块（MC 26.3）
+├── fabric-26.2/             # DirectXmod 兼容模块（MC 26.2）
 ├── fabric-1.21.11/          # DirectX11mod 模块（MC 1.21.11）
 │   ├── src/main/java/com/xgdt/dx11/
 │   ├── perf/                # 可选性能层
 │   ├── build.gradle
 │   └── README.md            # DirectX11mod 独立文档
 │
-├── native/                  # C++ 原生 DLL 工程（D3D12）
+├── native-26.4/             # C++ 原生 DLL 工程（D3D12，MC 26.4）
+├── native-26.3/             # C++ 原生 DLL 工程（D3D12，MC 26.3）
+├── native-26.2/             # C++ 原生 DLL 工程（D3D12，MC 26.2）
+├── native-1.21.11/          # C++ 原生 DLL 工程（D3D11，MC 1.21.11）
 │   ├── src/
-│   │   ├── dx12_device.cpp/h
-│   │   ├── dx12_raytracing.cpp
-│   │   ├── dx12_rt_scene.cpp/h
-│   │   ├── dx12_surface.cpp
-│   │   ├── ngx_dlss.cpp/h       # DLSS 封装
-│   │   ├── ngx_dlss_render.cpp/h
-│   │   ├── xess_render.cpp/h    # XESS 封装
-│   │   └── jni_bridge*.cpp      # JNI 桥接
-│   ├── third_party/xess/         # AMD XESS 头文件
-│   └── CMakeLists.txt
-│
-├── native-dx11/            # C++ 原生 DLL 工程（D3D11）
-│   ├── src/
-│   │   ├── dx11_device.cpp/h
-│   │   ├── dx11_probe.cpp/h
-│   │   └── jni_bridge*.cpp
 │   └── build.bat
 │
-├── DLSS/                   # NVIDIA NGX SDK（DLSS/DLSS-FG/DLSS-D）
-├── voxy/                   # Voxy LOD 参考实现
+├── DLSS/                    # NVIDIA NGX SDK（DLSS/DLSS-FG/DLSS-D）
+├── voxy/                    # Voxy LOD 参考实现
 ├── .github/workflows/
-│   └── manual-build.yml    # CI：CMake + Gradle 手动构建
+│   ├── build-26.4.yml       # 26.4 自动构建
+│   ├── build-26.3.yml       # 26.3 自动构建
+│   └── manual-build.yml     # 手动构建 26.2 / 1.21.11
 └── settings.gradle
 ```
 
@@ -122,9 +99,9 @@ DirectXmod/
 |---|---|
 | 操作系统 | Windows 10/11 x64 |
 | Java（JDK） | 25（64-bit） |
-| Minecraft | 26.2 |
-| Fabric Loader | ≥ 0.19.3 |
-| Fabric API | 0.156.0+26.2 |
+| Minecraft | 26.2 / 26.3 / 26.4.x（按目录选择） |
+| Fabric Loader | ≥ 0.19.3（26.4 / 26.3 为 0.20.1） |
+| Fabric API | 对应版本（见各 `fabric-*/gradle.properties`） |
 | GPU | 支持 D3D12 的独立显卡（DLSS/XESS 需对应厂商标志显卡） |
 | 构建 | Visual Studio 2022 Build Tools + CMake 3.20+（原生 DLL） |
 
@@ -143,27 +120,27 @@ DirectXmod/
 
 ## 构建
 
-### DirectXmod（fabric/）
+### DirectXmod（`fabric-26.4/`、`fabric-26.3/`、`fabric-26.2/`）
 
 1. **编译原生 DLL**（可选，若使用预编译 `dx12_mc.dll` 可跳过）：
    ```bat
-   cd native
+   cd native-26.4
    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
    cmake --build build --config Release --parallel
    ```
-   产物写入 `build/bin/Release/dx12_mc.dll`，Gradle 构建时自动打包进 jar。
+   把对应版本目录名换成 `native-26.3` 或 `native-26.2`。产物写入 `build/bin/Release/dx12_mc.dll`，Gradle 构建时自动打包进 jar。
 
 2. **编译 fabric jar**：
    ```bat
-   cd fabric
+   cd fabric-26.4
    gradlew.bat build
    ```
-   产物：`fabric/build/libs/DirectXmod-0.1.0.jar`
+   产物：`fabric-26.4/build/libs/*.jar`（其他版本在对应的 `fabric-<版本>/build/libs/`）。
 
-### DirectX11mod（fabric-1.21.11/）
+### DirectX11mod（`fabric-1.21.11/`）
 
 ```bat
-cd native-dx11
+cd native-1.21.11
 build.bat
 
 cd ..\fabric-1.21.11
@@ -171,16 +148,15 @@ gradlew.bat build
 ```
 
 产物：
-- `build/libs/DirectX11mod-0.1.0.jar`（核心 D3D11 引擎，必须）
-- `perf/build/libs/DirectX11mod-perf-0.1.0.jar`（性能层，可选）
+- `build/libs/*.jar`（核心 D3D11 引擎，必须）
+- `perf/build/libs/*.jar`（性能层，可选）
 - `fabric-api-0.161.1+26.2.jar`（Fabric API是必须的）
 
 ### CI（GitHub Actions）
 
-仓库提供手动触发的 `.github/workflows/manual-build.yml`：
-1. 在 Windows Runner 上用 CMake 编译 `dx12_mc.dll`
-2. 下载产物到 `fabric/src/main/resources/native/`
-3. 执行 `gradlew.bat build -x test`
+- `.github/workflows/build-26.4.yml`：`main` 上 `fabric-26.4/**` 或 `native-26.4/**` 变化时自动构建 26.4。
+- `.github/workflows/build-26.3.yml`：`main` 上 `fabric-26.3/**` 或 `native-26.3/**` 变化时自动构建 26.3。
+- `.github/workflows/manual-build.yml`：手动触发，用 CMake 编译 26.2 与 1.21.11 的原生 DLL，再分别用 Gradle 构建 `fabric-26.2`、`fabric-1.21.11`。
 
 ---
 
@@ -190,12 +166,12 @@ gradlew.bat build
 
 ```
 mods/
-├── DirectXmod-0.1.0.jar        # 主模块
-├── modmenu-20.0.1.jar       # ModMenu（可选，提供设置界面）
+├── DirectXmod-1.7-Alpha-<游戏版本>.jar   # 按游戏版本选择对应 jar
+├── modmenu-20.0.1.jar                 # ModMenu（可选，提供设置界面）
 └── ...
 ```
 
-DirectX11mod 场景下可额外放入 `DirectX11mod-perf-0.1.0.jar` 启用性能层。
+DirectX11mod 场景下可额外放入 `fabric-1.21.11/perf` 构建出的性能层 jar 启用性能层。
 
 ---
 
