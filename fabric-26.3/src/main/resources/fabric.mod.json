@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "gl4dx12",
+  "version": "${version}",
+  "name": "DirectXMod",
+  "description": "在官方 GPU 后端架构上嵌入原生 D3D12 渲染后端（学习官方 Vulkan 实现）",
+  "authors": [
+    "xiaozi Graphics Development Team"
+  ],
+    "contributors": [
+      "Lelouch"
+  ],
+  "contact": {},
+  "license": "Apache 2.0",
+  "icon": "assets/dx12mod/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "client": [
+      "com.xgdt.dx12.Dx12Mod"
+    ],
+    "modmenu": [
+      "com.xgdt.dx12.ModMenuIntegration"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  },
+  "mixins": [
+    "gl4dx12.mixins.json"
+  ],
+  "suggests": {
+    "flamingo": "*"
+  }
+}

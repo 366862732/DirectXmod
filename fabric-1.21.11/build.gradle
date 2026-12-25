@@ -62,11 +62,11 @@ dependencies {
 }
 
 // Package the separately built native DLL when it exists.  The native project
-// is built with native-dx11/build.bat (MSVC); a Java-only checkout simply
+// is built with native-1.21.11/build.bat (MSVC); a Java-only checkout simply
 // omits it, and Dx11Native falls back to -Dgl4dx11.nativePath.
 def dx11NativeDll = [
-    file('../native-dx11/build/bin/Release/dx11_mc.dll'),
-    file('../native-dx11/build/bin/Debug/dx11_mc.dll'),
+    file('../native-1.21.11/build/bin/Release/dx11_mc.dll'),
+    file('../native-1.21.11/build/bin/Debug/dx11_mc.dll'),
 ].find { it.isFile() }
 
 processResources {

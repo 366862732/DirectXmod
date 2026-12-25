@@ -1,0 +1,123 @@
+name: Build 26.3
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'fabric-26.3/**'
+      - 'native-26.3/**'
+      - 'DLSS/**'
+      - '.github/workflows/build-26.3.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'fabric-26.3/**'
+      - 'native-26.3/**'
+      - 'DLSS/**'
+      - '.github/workflows/build-26.3.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-26.3-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ==================== Native DX12 DLL (26.3) ====================
+  native:
+    name: Native DX12 DLL (CMake, 26.3)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Configure CMake
+        shell: powershell
+        run: |
+          cmake -S native-26.3 -B native-26.3/build -DCMAKE_BUILD_TYPE=Release `
+                -DJAVA_HOME="$env:JAVA_HOME"
+
+      - name: Build DLL
+        shell: powershell
+        run: cmake --build native-26.3/build --config Release --parallel
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: dx12-native-26.3
+          path: |
+            native-26.3/build/bin/Release/*.dll
+            native-26.3/build/bin/Release/*.pdb
+          if-no-files-found: error
+
+      - name: Upload import library
+        uses: actions/upload-artifact@v4
+        with:
+          name: dx12-native-26.3-lib
+          path: native-26.3/build/bin/Release/*.lib
+          if-no-files-found: error
+
+  # ==================== Fabric jar (26.3) ====================
+  fabric:
+    name: Fabric jar (26.3)
+    needs: native
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: fabric-26.3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      # 26.3's LWJGL version format needs Loom >= 1.19.x;
+      # Loom 1.20 needs Gradle 9.9, so use Gradle 9.8.1 + Loom 1.19.7 here.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.1'
+
+      - name: Download DLL
+        uses: actions/download-artifact@v4
+        with:
+          name: dx12-native-26.3
+          path: fabric-26.3/src/main/resources
+
+      - name: Compile
+        id: compile
+        continue-on-error: true
+        run: gradle compileJava --no-daemon --console=plain
+
+      - name: Package
+        if: steps.compile.outcome == 'success'
+        run: gradle assemble -x test --no-daemon --console=plain
+
+      - name: Upload jar
+        if: steps.compile.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gl4dx12-26.3
+          path: fabric-26.3/build/libs/*.jar
+          if-no-files-found: warn
+
+      - name: Fail if compile failed
+        if: steps.compile.outcome != 'success'
+        run: |
+          Write-Host "26.3 compileJava failed; see the log above."
+          exit 1
