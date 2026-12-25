@@ -162,6 +162,11 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DlssBeginFrame(
     ngxDlssBeginFrame(active == JNI_TRUE, notRenderingGameFrames == JNI_TRUE);
 }
 
+JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12SetSoftwareFgActive(
+    JNIEnv*, jclass, jboolean active) {
+    ngxDlssSetSoftwareFgActive(active == JNI_TRUE);
+}
+
 // 世界渲染完成、深度尚未清除时捕获深度并生成相机运动矢量。
 JNIEXPORT jboolean JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DlssCaptureFrame(
     JNIEnv* env, jclass, jlong ctx, jlong surface, jlong depthTex,
@@ -234,6 +239,11 @@ JNIEXPORT jstring JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetXessStatus(
     JNIEnv* env, jclass) {
     std::string text = xessStatusText();
     return env->NewStringUTF(text.c_str());
+}
+
+JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12WaitForPendingPresents(
+    JNIEnv*, jclass) {
+    waitForPendingPresents();
 }
 
 JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12PresentSurface(

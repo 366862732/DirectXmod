@@ -870,6 +870,10 @@ void presentSurface(Dx12Surface* s);
 // 帧生成专用：插值帧立刻上屏（syncInterval=0，允许 tearing 时带 ALLOW_TEARING），
 // 避免每个真实帧占用两个垂直同步周期导致帧率减半。
 void presentSurfaceInterpolated(Dx12Surface* s);
+// 自研/DLSS-G 帧生成的 Present 节拍器：把本周期 totalPresents 张图均匀铺在
+// 实测真实帧间隔内，避免所有中间帧在同一瞬间连续 Present 造成撕裂/闪烁。
+void beginFrameGenPacing(int totalPresents);
+void paceFrameGenPresent(int index);
 // 实际上屏帧计数（包含真实帧与帧生成插值帧），供 F3 / Sodium 统计生成帧。
 void getPresentedFrameStats(uint64_t& totalPresented, uint64_t& generatedPresented);
 void destroySurface(Dx12Surface* s);

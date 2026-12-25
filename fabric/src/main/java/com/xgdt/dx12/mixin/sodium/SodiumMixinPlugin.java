@@ -11,6 +11,8 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 public final class SodiumMixinPlugin implements IMixinConfigPlugin {
     private static final boolean SODIUM_PRESENT =
         FabricLoader.getInstance().isModLoaded("sodium");
+    private static final boolean SODIUM_EXTRA_PRESENT =
+        FabricLoader.getInstance().isModLoaded("sodium-extra");
 
     @Override
     public void onLoad(String mixinPackage) {
@@ -23,6 +25,9 @@ public final class SodiumMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        if (mixinClassName.endsWith("SodiumExtraFrameCounterMixin")) {
+            return SODIUM_EXTRA_PRESENT;
+        }
         return SODIUM_PRESENT;
     }
 
