@@ -232,6 +232,16 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12ClearDepthTextureR
     }
 }
 
+JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12ClearUavTexture(
+    JNIEnv* env, jclass, jlong ctx, jlong texture) {
+    std::string err;
+    if (!dx12mc::clearUavTexture(
+            reinterpret_cast<dx12mc::CommandContext*>(ctx),
+            fromHandle(texture), err)) {
+        throwJava(env, "dx12ClearUavTexture: " + err);
+    }
+}
+
 JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12BeginRenderPass(
     JNIEnv* env, jclass, jlong ctx, jlongArray colorTextures,
     jintArray colorMips, jbyteArray colorClearFlags, jfloatArray clearColors,

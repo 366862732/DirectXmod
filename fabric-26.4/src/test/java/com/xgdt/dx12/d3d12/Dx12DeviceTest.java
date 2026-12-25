@@ -318,6 +318,84 @@ public class Dx12DeviceTest {
         }
     }
 
+    @Test
+    @Order(19)
+    void testClearUavVolumeTexture() {
+        final int TEX = 64;
+        final int DEPTH = 2;
+        final long SLICE_BYTES = (long) TEX * TEX * 4L;
+        final int FORMAT_RGBA8 = 6;
+        final int FORMAT_R32_UINT = 32;
+        // COPY_DST | TEXTURE_BINDING | ALLOW_UNORDERED_ACCESS | 3D
+        final int USAGE_VOLUME_UAV = 1 | 4 | 32 | 64;
+        Dx12DeviceContext device = Dx12DeviceContext.create();
+        assertNotNull(device, "Device context must be created");
+
+        long ctx = Dx12Native.dx12CreateCommandEncoder();
+        assertNotEquals(0L, ctx, "Command encoder must be created");
+        long upload = Dx12Native.dx12CreateBuffer(2 /* MAP_WRITE */, SLICE_BYTES);
+        long readback = Dx12Native.dx12CreateBuffer(1 /* MAP_READ */, SLICE_BYTES);
+        assertNotEquals(0L, upload, "Upload buffer must be created");
+        assertNotEquals(0L, readback, "Readback buffer must be created");
+        try {
+            ByteBuffer up = Dx12Native.dx12MapBuffer(upload, 0, SLICE_BYTES, false, true);
+            assertNotNull(up, "Upload buffer must be mappable");
+            for (int i = 0; i < SLICE_BYTES; i++) {
+                up.put(i, (byte) 0x5A);
+            }
+            Dx12Native.dx12UnmapBuffer(upload);
+
+            for (int fmt : new int[] {FORMAT_RGBA8, FORMAT_R32_UINT}) {
+                long tex = Dx12Native.dx12CreateTexture(
+                    USAGE_VOLUME_UAV, fmt, TEX, TEX, DEPTH, 1);
+                assertNotEquals(0L, tex, "3D texture must be created for format " + fmt);
+                try {
+                    // Fill both Z slices with a non-zero pattern.
+                    Dx12Native.dx12BeginCommandList(ctx);
+                    for (int z = 0; z < DEPTH; z++) {
+                        Dx12Native.dx12CopyBufferToTexture(ctx, upload, 0, TEX, TEX,
+                            tex, 0, z, 0, 0, TEX, TEX);
+                    }
+                    Dx12Native.dx12CopyTextureToBuffer(
+                        ctx, tex, 0, 0, 0, 0, TEX, TEX, readback, 0);
+                    long fence = Dx12Native.dx12Submit(ctx);
+                    assertTrue(Dx12Native.dx12WaitForFence(ctx, fence, 10_000_000_000L),
+                        "GPU must finish volume fill");
+                    ByteBuffer rb = Dx12Native.dx12MapBuffer(
+                        readback, 0, SLICE_BYTES, true, false);
+                    assertNotNull(rb, "Readback buffer must be mappable");
+                    assertEquals((byte) 0x5A, rb.get(0),
+                        "volume fill byte 0 must be visible before clear, fmt=" + fmt);
+                    assertEquals((byte) 0x5A, rb.get((int) SLICE_BYTES - 1),
+                        "volume fill tail byte must be visible before clear, fmt=" + fmt);
+                    Dx12Native.dx12UnmapBuffer(readback);
+
+                    // Full-volume GPU UAV clear to zero, then read slice 0 back.
+                    Dx12Native.dx12BeginCommandList(ctx);
+                    Dx12Native.dx12ClearUavTexture(ctx, tex);
+                    Dx12Native.dx12CopyTextureToBuffer(
+                        ctx, tex, 0, 0, 0, 0, TEX, TEX, readback, 0);
+                    fence = Dx12Native.dx12Submit(ctx);
+                    assertTrue(Dx12Native.dx12WaitForFence(ctx, fence, 10_000_000_000L),
+                        "GPU must finish UAV clear");
+                    rb = Dx12Native.dx12MapBuffer(readback, 0, SLICE_BYTES, true, false);
+                    assertNotNull(rb, "Readback buffer must be mappable");
+                    for (int i = 0; i < SLICE_BYTES; i++) {
+                        assertEquals(0, rb.get(i) & 0xFF,
+                            "3D UAV clear must zero byte " + i + " fmt=" + fmt);
+                    }
+                    Dx12Native.dx12UnmapBuffer(readback);
+                } finally {
+                    Dx12Native.dx12DestroyResource(tex);
+                }
+            }
+        } finally {
+            Dx12Native.dx12DestroyResource(readback);
+            Dx12Native.dx12DestroyResource(upload);
+            Dx12Native.dx12DestroyCommandEncoder(ctx);
+        }
+    }
+
     /**
      * 光影包（Foxy）全 pass 离线编译校验。
      *

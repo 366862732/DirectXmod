@@ -97,6 +97,8 @@ struct DeviceContext {
     // （同步 ring 可用整段 kDrawHeapPerFrame）。由 dx12AsyncDescriptorCreate 设置。
     // Iris/DX12: per-frame transient sampler descriptors.
     ComPtr<ID3D12DescriptorHeap> drawSamplerHeap;
+    // CPU-only CBV_SRV_UAV heap for ClearUnorderedAccessView* ViewCPUHandle.
+    ComPtr<ID3D12DescriptorHeap> clearUavCpuHeap;
 
     UINT syncRingReserve = 0;
 
@@ -311,10 +313,14 @@ struct CommandContext {
     // Iris/DX12: per-frame transient sampler ring.
     UINT drawSamplerSlotBase = 0;
     UINT nextSamplerSlot = 0;
-    // Iris/DX12: 每帧 sampler 组合缓存（key=sampler 句柄 FNV-1a 哈希，value=槽位偏移）。
+    // Iris/DX12: 按 PSO/pipeline 隔离的每帧 sampler 段。
+    struct PipelineSamplerState {
+        UINT offset = 0;
+        std::vector<Dx12Object*> samplers;
+    };
+    std::unordered_map<const void*, PipelineSamplerState> pipelineSamplerState;
     uint64_t samplerCacheHits = 0;
     uint64_t samplerCacheMisses = 0;
-    std::unordered_map<uint64_t, UINT> frameSamplerCache;
 
     // P33 async：记录上一次 submitCommandList 写入的 queue fence 值。
     // beginCommandListWithWait 据此等待 GPU 完成上一帧后再 Reset allocator，
@@ -483,6 +489,9 @@ bool clearColorTextureRegion(CommandContext* ctx, Dx12Object* tex,
 bool clearDepthTextureRegion(CommandContext* ctx, Dx12Object* tex, double depth,
     int x, int y, int w, int h, std::string& err);
 
+// Clear an ALLOW_UNORDERED_ACCESS texture (2D / 2D array / 3D) to zero on the GPU.
+bool clearUavTexture(CommandContext* ctx, Dx12Object* tex, std::string& err);
+
 // ---------------------------------------------------------------------------
 // 纹理拷贝（P3）：CopyTextureRegion 系列
 // ---------------------------------------------------------------------------
@@ -561,6 +570,7 @@ struct Dx12Pipeline {
     ComPtr<ID3D12PipelineState> withDepth;     // 总是创建；DSV=D32_FLOAT（镜像官方 depthAttachmentFormat=126）
     ComPtr<ID3D12PipelineState> withoutDepth;  // 仅 depthState==null 时创建；DSV=UNKNOWN
     int topology = 4;  // MC PrimitiveTopology ordinal（setPipeline 时 IASetPrimitiveTopology 用）
+    int dynamicSamplerCount = 0; // bindings 中 type 8 的数量
     bool suppressDraw = false;  // GS input primitive incompatible with draw topology
     // P6：per-slot 修正 stride（由 inputElements 实际格式推算，覆盖 Java 侧 getVertexSize() 的错误值）
     std::unordered_map<int, UINT> vertexStrides;

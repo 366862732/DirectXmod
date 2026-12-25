@@ -554,6 +554,9 @@ public final class Dx12Native {
     public static native void dx12ClearDepthTextureRegion(long ctx, long texture,
         double depth, int x, int y, int w, int h);
 
+    /** Record a full-texture UAV clear to zero (storage 2D/3D texture). */
+    public static native void dx12ClearUavTexture(long ctx, long texture);
+
     /**
      * Begin a render pass: create RTV/DSV descriptors, transition attachments,
      * OMSetRenderTargets, viewport/scissor, optional clears.

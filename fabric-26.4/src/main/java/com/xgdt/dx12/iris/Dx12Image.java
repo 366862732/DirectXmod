@@ -13,6 +13,7 @@ import net.irisshaders.iris.gl.texture.TextureType;
 /** DX12-backed Iris custom image (shader-pack storage/raw texture). */
 final class Dx12Image implements IrisImage {
     private final Dx12RenderBackend backend;
+    private final String name;
     private final TextureType type;
     private final GpuFormat format;
     private final int width;
@@ -30,6 +31,7 @@ final class Dx12Image implements IrisImage {
                 + "x" + depth);
         }
         this.backend = backend;
+        this.name = name;
         this.type = type;
         this.format = Dx12Formats.imageFormat(format);
         this.width = width;
@@ -123,9 +125,24 @@ final class Dx12Image implements IrisImage {
         Dx12RenderBackend backend = this.backend;
         backend.encoder().dx12EnsureOpen();
         boolean volume = this.type == TextureType.TEXTURE_3D;
-        if (!volume && this.storage) {
-            Dx12Native.dx12ClearColorTexture(backend.encoder().nativeHandle(),
-                this.texture.handle(), 0.0f, 0.0f, 0.0f, 0.0f);
+        if (this.storage) {
+            if (volume) {
+                // 3D storage images (voxel masks/LPV/wave sims) are cleared every
+                // frame by Iris. Clearing via staging uploads churns hundreds of
+                // 512 KiB UPLOAD buffers per frame and exhausts D3D12 memory
+                // (0x8007000E). Clear on the GPU with a full-volume UAV instead.
+                try {
+                    Dx12Native.dx12ClearUavTexture(backend.encoder().nativeHandle(),
+                        this.texture.handle());
+                } catch (RuntimeException e) {
+                    throw new IllegalStateException("clearUavTexture failed for image "
+                        + this.name + " (" + this.type + " " + this.format + " " + this.width
+                        + "x" + this.height + "x" + this.depth + ")", e);
+                }
+            } else {
+                Dx12Native.dx12ClearColorTexture(backend.encoder().nativeHandle(),
+                    this.texture.handle(), 0.0f, 0.0f, 0.0f, 0.0f);
+            }
             return;
         }
         int sliceBytes = this.width * this.height * Math.max(1, this.format.blockSize());

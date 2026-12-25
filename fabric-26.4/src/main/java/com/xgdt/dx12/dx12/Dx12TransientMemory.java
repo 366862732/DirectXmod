@@ -280,8 +280,19 @@ public class Dx12TransientMemory implements TransientMemory {
             // ≥STAGING_POOL_COUNT 帧，GPU 早已执行完它的拷贝，close 安全。
             pooled.close();
         }
-        return new Dx12GpuBuffer(
-            GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_SRC, blockSize);
+        try {
+            return new Dx12GpuBuffer(
+                GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_SRC, blockSize);
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("acquireStagingBlock: staging buffer creation failed"
+                + " blockSize=" + blockSize + " requested=" + size + " align=" + align
+                + " poolIdx=" + this.stagingPoolIdx
+                + " poolBytes=" + java.util.Arrays.toString(this.stagingPoolBytes)
+                + " currentBlock=" + (this.stagingBlock == null ? "null"
+                    : Long.toString(this.stagingBlock.size()))
+                + " pooled=" + this.stagingBlockPooled
+                + " retired=" + this.retiredPooledStagingBlocks.size(), e);
+        }
     }
 
     private static long roundUp(long value, long alignment) {

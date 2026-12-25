@@ -673,7 +673,7 @@ bool ensureDevice(std::string& errorOut) {
     // createTextureView 解引用 null 堆 → 原生 AV。堆全建成功才视为初始化完成。
     if (gCtx.device && gCtx.srvHeap && gCtx.srvCpuHeap && gCtx.rtvHeap &&
         gCtx.frameRtvHeap && gCtx.dsvHeap && gCtx.samplerHeap && gCtx.samplerCpuHeap &&
-        gCtx.drawHeap && gCtx.drawSamplerHeap) return true;
+        gCtx.drawHeap && gCtx.drawSamplerHeap && gCtx.clearUavCpuHeap) return true;
 
     // 诊断：D3D12 调试层默认**关闭**。调试层会对每次 API 调用做完整状态校验，
     // 实测使绘制热路径每 draw 多出约 3µs（~800ns/命令），是帧率的主要瓶颈之一。
@@ -830,7 +830,10 @@ bool ensureDevice(std::string& errorOut) {
         !createHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             kDrawHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, gCtx.drawHeap) ||
         !createHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-            kDrawSamplerHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, gCtx.drawSamplerHeap)) {
+            kDrawSamplerHeapSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, gCtx.drawSamplerHeap) ||
+        // CPU-only single descriptor for ClearUnorderedAccessView* ViewCPUHandle.
+        !createHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, gCtx.clearUavCpuHeap)) {
         errorOut = "CreateDescriptorHeap failed";
         return false;
     }
@@ -1206,7 +1209,12 @@ Dx12Object* createBuffer(int usage, long long size, std::string& err) {
         &heap, D3D12_HEAP_FLAG_NONE, &desc, initialStateFor(heapType),
         nullptr, IID_PPV_ARGS(&obj->resource));
     if (FAILED(hr)) {
-        err = "CreateCommittedResource(buffer): " + hrText(hr);
+        char extra[192];
+        snprintf(extra, sizeof(extra),
+            " (size=%lld aligned=%llu usage=0x%x heap=%d pendingDeletes=%zu openLists=%d)",
+            (long long)size, (unsigned long long)alignedSize, usage, (int)heapType,
+            pendingDeletesCount(), gOpenListCount);
+        err = "CreateCommittedResource(buffer): " + hrText(hr) + extra;
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
             hr == DXGI_ERROR_DEVICE_HUNG) {
             err += " — " + deviceStatusText();
@@ -1910,7 +1918,7 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     ctx->nextDrawSlot = 0;
     ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawSamplerPerFrame;
     ctx->nextSamplerSlot = 0;
-    ctx->frameSamplerCache.clear();
+    ctx->pipelineSamplerState.clear();
     // RTV/DSV 是 CPU-only 描述符堆：命令列表提交时驱动已捕获描述符内容，
     // 双 allocator + value-2 完成等待保证旧命令已结束，可每帧从 0 复用。
     // P24：仅帧级瞬态堆（frameRtvHeap/dsvHeap）每帧清零；rtvHeap 上的
@@ -2425,6 +2433,111 @@ bool clearDepthTextureRegion(CommandContext* ctx, Dx12Object* tex, double depth,
     ctx->commandList->ClearDepthStencilView(cpu,
         D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, (FLOAT)depth, 0, 1, &rc);
     // P64：不回切 COMMON（与 clearDepthTexture 一致，交由 endCommandList 收尾）。
+    return true;
+}
+
+static bool isIntegerUavFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R8_UINT:
+        case DXGI_FORMAT_R8_SINT:
+        case DXGI_FORMAT_R8G8_UINT:
+        case DXGI_FORMAT_R8G8_SINT:
+        case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_SINT:
+        case DXGI_FORMAT_R16_UINT:
+        case DXGI_FORMAT_R16_SINT:
+        case DXGI_FORMAT_R16G16_UINT:
+        case DXGI_FORMAT_R16G16_SINT:
+        case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R32_UINT:
+        case DXGI_FORMAT_R32_SINT:
+        case DXGI_FORMAT_R32G32_UINT:
+        case DXGI_FORMAT_R32G32_SINT:
+        case DXGI_FORMAT_R32G32B32A32_UINT:
+        case DXGI_FORMAT_R32G32B32A32_SINT:
+        case DXGI_FORMAT_R10G10B10A2_UINT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool clearUavTexture(CommandContext* ctx, Dx12Object* tex, std::string& err) {
+    if (!ctx || !ctx->listOpen) { err = "clearUavTexture: no open command list"; return false; }
+    if (!tex || tex->kind != Dx12Object::Kind::Texture || !tex->resource) {
+        err = "clearUavTexture: invalid texture"; return false;
+    }
+    if (!(tex->usage & (32 | 1048576))) {
+        err = "clearUavTexture: texture lacks UNORDERED_ACCESS usage"; return false;
+    }
+    if (!gCtx.drawHeap || !gCtx.drawSamplerHeap || !gCtx.clearUavCpuHeap) {
+        err = "clearUavTexture: descriptor heaps not initialized"; return false;
+    }
+    const D3D12_RESOURCE_DESC rdesc = tex->resource->GetDesc();
+    if (!(rdesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+        err = "clearUavTexture: resource lacks ALLOW_UNORDERED_ACCESS"; return false;
+    }
+    if (ctx->nextDrawSlot + 1 > syncRingCapacity()) {
+        err = "clearUavTexture: draw descriptor heap exhausted (next="
+            + std::to_string((long long)ctx->nextDrawSlot)
+            + " cap=" + std::to_string((long long)syncRingCapacity())
+            + " fence=" + std::to_string((long long)ctx->fenceValue) + ")";
+        return false;
+    }
+
+    const UINT slot = ctx->drawHeapSlotBase + ctx->nextDrawSlot++;
+    D3D12_CPU_DESCRIPTOR_HANDLE gpuCpu = gCtx.drawHeap->GetCPUDescriptorHandleForHeapStart();
+    gpuCpu.ptr += (SIZE_T)slot * gCtx.drawInc;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = gCtx.drawHeap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += (UINT64)slot * gCtx.drawInc;
+    const D3D12_CPU_DESCRIPTOR_HANDLE cpu =
+        gCtx.clearUavCpuHeap->GetCPUDescriptorHandleForHeapStart();
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = rdesc.Format;
+    if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        uav.Texture3D.MipSlice = 0;
+        uav.Texture3D.FirstWSlice = 0;
+        uav.Texture3D.WSize = rdesc.DepthOrArraySize;
+    } else if (rdesc.DepthOrArraySize > 1) {
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        uav.Texture2DArray.MipSlice = 0;
+        uav.Texture2DArray.FirstArraySlice = 0;
+        uav.Texture2DArray.ArraySize = rdesc.DepthOrArraySize;
+        uav.Texture2DArray.PlaneSlice = 0;
+    } else {
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        uav.Texture2D.MipSlice = 0;
+        uav.Texture2D.PlaneSlice = 0;
+    }
+    gCtx.device->CreateUnorderedAccessView(tex->resource.Get(), nullptr, &uav, gpuCpu);
+    gCtx.device->CreateUnorderedAccessView(tex->resource.Get(), nullptr, &uav, cpu);
+
+    // ClearUnorderedAccessView* reads the GPU descriptor from the currently
+    // bound shader-visible heap; make sure the draw heaps are current.
+    ID3D12DescriptorHeap* heaps[] = { gCtx.drawHeap.Get(), gCtx.drawSamplerHeap.Get() };
+    ctx->commandList->SetDescriptorHeaps(2, heaps);
+    transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // ClearUAV is unordered like a UAV write: bracket it with UAV barriers.
+    D3D12_RESOURCE_BARRIER uavBarrier{};
+    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBarrier.UAV.pResource = tex->resource.Get();
+    ctx->commandList->ResourceBarrier(1, &uavBarrier);
+    if (isIntegerUavFormat(rdesc.Format)) {
+        const UINT zeros[4] = { 0, 0, 0, 0 };
+        ctx->commandList->ClearUnorderedAccessViewUint(
+            gpu, cpu, tex->resource.Get(), zeros, 0, nullptr);
+    } else {
+        const FLOAT zeros[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        ctx->commandList->ClearUnorderedAccessViewFloat(
+            gpu, cpu, tex->resource.Get(), zeros, 0, nullptr);
+    }
+    ctx->commandList->ResourceBarrier(1, &uavBarrier);
+    DBG_LOG_DEBUG("clearUavTexture: tex=%p fmt=%d dim=%d size=%ux%ux%u", (void*)tex,
+        (int)rdesc.Format, (int)rdesc.Dimension, rdesc.Width, rdesc.Height,
+        rdesc.DepthOrArraySize);
     return true;
 }
 
@@ -3625,6 +3738,11 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     pipeline->topology = desc.topology;
     pipeline->suppressDraw = suppressDraw;
 
+    // 其实注释想怎么写都可以
+    pipeline->dynamicSamplerCount = 0;
+    for (const PipelineDesc::Binding& b : desc.bindings) {
+        if (b.type == 8) ++pipeline->dynamicSamplerCount;
+    }
     // 记录 per-slot 修正 stride，供 setVertexBuffer 覆盖 Java 传入的错误值。
     for (const auto& ie : inputLayout) {
         int slot = (int)ie.InputSlot;
@@ -6551,31 +6669,44 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
             + " cap=" + std::to_string((long long)syncRingCapacity()) + ")";
         return false;
     }
-    // Iris/DX12: 本帧 sampler 组合缓存。同组 sampler 复用槽位，不推进 nextSamplerSlot。
-    uint64_t samplerHash = 1469598103934665603ULL;
-    bool samplerCacheHit = false;
+
+    // 按 pipeline（PSO）隔离的每帧 sampler 段：
     UINT allocSamplerOffset = ctx->nextSamplerSlot;
-    if (samplerCount > 0) {
-        for (const DrawBinding& b : bindings) {
-            if (b.type == 8) {
-                samplerHash ^= (uint64_t)(uintptr_t)b.sampler;
-                samplerHash *= 1099511628211ULL;
-            }
+    bool samplerNeedsWrite = false;
+    std::vector<Dx12Object*> curSamplers;
+    curSamplers.reserve(samplerCount);
+    for (const DrawBinding& b : bindings) {
+        if (b.type == 8) {
+            curSamplers.push_back(b.sampler);
         }
-        samplerHash ^= (uint64_t)samplerCount;
-        samplerHash *= 1099511628211ULL;
-        auto it = ctx->frameSamplerCache.find(samplerHash);
-        if (it != ctx->frameSamplerCache.end()) {
-            samplerCacheHit = true;
-            allocSamplerOffset = it->second;
-            ++ctx->samplerCacheHits;
-        } else {
+    }
+    const void* pipelineKey = ctx->cachedPso
+        ? (const void*)ctx->cachedPso
+        : (const void*)ctx->currentPipeline;
+    if (samplerCount > 0) {
+        auto it = ctx->pipelineSamplerState.find(pipelineKey);
+        if (it == ctx->pipelineSamplerState.end()) {
             if (ctx->nextSamplerSlot + samplerCount > kDrawSamplerPerFrame) {
                 err = "bindDescriptorsEx: sampler descriptor ring exhausted";
                 return false;
             }
-            ctx->frameSamplerCache.emplace(samplerHash, allocSamplerOffset);
+            CommandContext::PipelineSamplerState state;
+            state.offset = ctx->nextSamplerSlot;
+            state.samplers = curSamplers;
+            allocSamplerOffset = state.offset;
+            ctx->nextSamplerSlot += samplerCount;
+            ctx->pipelineSamplerState.emplace(pipelineKey, std::move(state));
+            samplerNeedsWrite = true;
             ++ctx->samplerCacheMisses;
+        } else {
+            allocSamplerOffset = it->second.offset;
+            if (it->second.samplers != curSamplers) {
+                it->second.samplers = curSamplers;
+                samplerNeedsWrite = true;
+                ++ctx->samplerCacheMisses;
+            } else {
+                ++ctx->samplerCacheHits;
+            }
         }
     }
 
@@ -6623,7 +6754,7 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
                 gCtx.device->CopyDescriptorsSimple(1, dst, b.view->cpuHandle,
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 ++srvIdx;
-                if (!samplerCacheHit) {
+                if (samplerNeedsWrite) {
                     D3D12_CPU_DESCRIPTOR_HANDLE sdst{
                         samplerCpu.ptr + (SIZE_T)samplerIdx * gCtx.samplerInc };
                     if (!b.sampler || b.sampler->kind != Dx12Object::Kind::Sampler ||
@@ -6816,9 +6947,6 @@ bool bindDescriptorsEx(CommandContext* ctx, const std::vector<DrawBinding>& bind
         }
     }
     ctx->nextDrawSlot += srvCount + uavCount;
-    if (!samplerCacheHit) {
-        ctx->nextSamplerSlot += samplerCount;
-    }
 
     auto setTable = [&](UINT rootIndex, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
         if (compute) ctx->commandList->SetComputeRootDescriptorTable(rootIndex, handle);

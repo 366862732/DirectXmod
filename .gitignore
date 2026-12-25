@@ -63,8 +63,7 @@ Picture/
 优化.md
 
 
-## 脚本/程序
-copilot.exe
+cdcopilot.exe
 *.ps1
 *.py
 Helian-MMCO_v0.6.14_Sundial-lite_edit.zip
@@ -85,5 +84,5 @@ photon/
 photon_移植报告.md
 blaze3d/
 /Eclipse-Shader-Unstable/
-/dist/
+dist/
 /Eclipse-Shader-Unstable/
