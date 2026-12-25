@@ -82,7 +82,56 @@ def buildCommit = providers.exec {
 }.standardOutput.asText.map { it.trim() }.getOrElse('unknown')
 def buildTime = new Date().format('yyyy-MM-dd HH:mm')
 
+// 本地构建优先打包刚编译出来的 native-26.4 产物；没有本地 native 构建时，
+// 使用 src/main/resources 下随仓库提交的 DLL（云端 workflow 也会把新 DLL 下载到这里）。
+def dx12NativeDll = [
+    file('../native-26.4/build/bin/Release/dx12_mc.dll'),
+    file('../native-26.4/build/bin/Debug/dx12_mc.dll'),
+].find { it.isFile() }
+// 只从资源目录中排除已提交的 DLL；processResources 顶层 exclude 也会作用于
+// 后面 from(dx12NativeDll) 加入的文件，所以这里改在 sourceSet 上排除。
+if (dx12NativeDll != null) {
+    sourceSets.main.resources.exclude 'dx12_mc.dll'
+}
+
+// 26.4 的 Iris 光影包路径需要 DXC（SM6）运行时。云端 workflow 会把
+// dxcompiler.dll / dxil.dll 下载到 src/main/resources；本地构建则复用仓库根目录
+// .tools/dxc（已有就无需重复下载），都没有时从 NuGet 拉取到 build/dxc-runtime。
+def dxcVersion = '1.9.2609.5'
+def dxcLocalDir = file('../.tools/dxc/bin/x64')
+def dxcInSource = file('src/main/resources/dxcompiler.dll').isFile() && file('src/main/resources/dxil.dll').isFile()
+def dxcInTools = new File(dxcLocalDir, 'dxcompiler.dll').isFile() && new File(dxcLocalDir, 'dxil.dll').isFile()
+def dxcRuntimeDir = layout.buildDirectory.dir('dxc-runtime')
+
+tasks.register('prepareDxcRuntime') {
+    outputs.dir dxcRuntimeDir
+    onlyIf { !dxcInSource && !dxcInTools }
+    doLast {
+        def outDir = dxcRuntimeDir.get().asFile
+        outDir.mkdirs()
+        def nupkg = new File(temporaryDir, "Microsoft.Direct3D.DXC.${dxcVersion}.nupkg")
+        new URL("https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DXC/${dxcVersion}").withInputStream { input ->
+            nupkg.withOutputStream { output -> output << input }
+        }
+        def zip = new java.util.zip.ZipFile(nupkg)
+        try {
+            ['dxcompiler.dll', 'dxil.dll'].each { name ->
+                def entry = zip.getEntry("build/native/bin/x64/${name}")
+                if (entry == null) {
+                    throw new GradleException("DXC package is missing build/native/bin/x64/${name}")
+                }
+                new File(outDir, name).withOutputStream { output ->
+                    zip.getInputStream(entry).withCloseable { input -> output << input }
+                }
+            }
+        } finally {
+            zip.close()
+        }
+    }
+}
+
 processResources {
+    dependsOn 'prepareDxcRuntime'
     inputs.property 'version', project.version
     inputs.property 'buildCommit', buildCommit
     inputs.property 'buildTime', buildTime
@@ -92,6 +141,10 @@ processResources {
     filesMatching('dx12-build.properties') {
         expand 'version': project.version, buildCommit: buildCommit, buildTime: buildTime
     }
+    // 本地 native 构建优先于仓库里提交的 DLL。
+    if (dx12NativeDll != null) {
+        from(dx12NativeDll)
+    }
     // VMProtect 产物只用于本地加壳实验，不进发布 jar（否则体积从 1.4MB 涨到 4MB）。
     exclude 'dx12_mc.vmp.dll'
     exclude 'dx12_mc.dll.vmp'
@@ -99,6 +152,11 @@ processResources {
     // 与 SDK 310.9.16 参数不匹配导致 DLSS-G EvaluateFeature 返回 0xBAD00005。
     from('../DLSS/lib/Windows_x86_64/rel/nvngx_dlssg.dll')
     from('../DLSS/lib/Windows_x86_64/rel/nvngx_dlss.dll')
+    if (!dxcInSource) {
+        from(dxcInTools ? dxcLocalDir : dxcRuntimeDir) {
+            include 'dxcompiler.dll', 'dxil.dll'
+        }
+    }
 }
 
 tasks.withType(JavaCompile).configureEach {
