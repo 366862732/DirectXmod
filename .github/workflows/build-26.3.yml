@@ -62,7 +62,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dx12-native-26.3-lib
-          path: native-26.3/build/bin/Release/*.lib
+          path: |
+            native-26.3/build/Release/*.lib
+            native-26.3/build/Release/*.exp
           if-no-files-found: error
 
   # ==================== Fabric jar (26.3) ====================
