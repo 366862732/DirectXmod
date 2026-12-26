@@ -19,6 +19,8 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import net.fabricmc.api.EnvType;
@@ -65,6 +67,7 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
     private @Nullable GpuBufferSlice pushConstantSlice;
     private final Map<String, GpuBufferSlice> uniforms = new HashMap<>();
     private final Map<String, TextureViewAndSampler> textures = new HashMap<>();
+    private static final Set<String> warnedFallbackUniforms = ConcurrentHashMap.newKeySet();
     /** P22：帧计数，用于每帧打印一次 DynamicTransforms offset 诊断（确认 ring buffer rotate 生效）。 */
     private int frameCount = 0;
 
@@ -340,7 +343,7 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
                             this.pushConstantSlice = value;
                         }
                     } else {
-                        value = requireUniform(entry.name());
+                        value = uniformOrDefault(entry.name());
                     }
                     GpuBuffer buffer = value.buffer();
                     types[i] = 0;
@@ -405,6 +408,43 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
             throw new IllegalStateException("Uniform '" + name + "' buffer is closed");
         }
         return value;
+    }
+
+    /**
+     * Uniform buffers with a compatibility fallback.
+     *
+     * <p>Caxton supplies its {@code UnitRangeU} uniform from a mixin injected
+     * into vanilla {@code GuiRenderer.executeDraw}. FancyMenu replaces that
+     * draw path with its own copy, bypassing the injection. Resolve Caxton's
+     * real page buffer from the bound {@code Sampler0} texture when possible;
+     * otherwise bind a zero UBO instead of crashing the render frame.
+     */
+    private GpuBufferSlice uniformOrDefault(String name) {
+        GpuBufferSlice value = this.uniforms.get(name);
+        if (value != null) {
+            if (value.buffer().isClosed()) {
+                throw new IllegalStateException("Uniform '" + name + "' buffer is closed");
+            }
+            return value;
+        }
+        if ("UnitRangeU".equals(name)) {
+            TextureViewAndSampler sampler0 = this.textures.get("Sampler0");
+            if (sampler0 != null && !sampler0.view().isClosed()) {
+                GpuBufferSlice caxton = Dx12CaxtonCompat.unitRangeFor(sampler0.view().texture());
+                if (caxton != null && !caxton.buffer().isClosed()) {
+                    return caxton;
+                }
+            }
+        }
+        if (warnedFallbackUniforms.add(name)) {
+            LOGGER.warn("DX12: uniform '{}' was not set before draw; binding zero fallback",
+                name);
+        }
+        Dx12Device dev = this.device != null ? this.device : Dx12Device.current();
+        if (dev == null) {
+            throw new IllegalStateException("Uniform '" + name + "' was not set before draw");
+        }
+        return dev.zeroUniformSlice();
     }
 
     // -----------------------------------------------------------------------

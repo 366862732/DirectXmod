@@ -94,6 +94,7 @@ public class Dx12Device implements GpuDeviceBackend {
     }
     private final DeviceInfo deviceInfo;
     private long timestampCtx;
+    private @Nullable Dx12GpuBuffer zeroUniformBuffer;
 
     // 官方 VulkanDevice 构造时创建一次共享 CommandEncoder，createCommandEncoder()
     // 每次返回同一实例（blit 与 submit 用同一 encoder，整帧命令一次提交）。
@@ -211,6 +212,28 @@ public class Dx12Device implements GpuDeviceBackend {
     public GpuBuffer createBuffer(@Nullable Supplier<String> label, @GpuBuffer.Usage int usage, long size) {
         // D3D12 buffers cannot have zero size; Iris may request empty frame UBOs.
         return new Dx12GpuBuffer(usage, Math.max(16L, size));
+    }
+
+    /**
+     * Shared 256-byte zero uniform buffer used as a safe fallback when a
+     * pipeline expects a uniform buffer that a modded draw path did not bind
+     * (e.g. Caxton's UnitRangeU under FancyMenu's custom GuiRenderer path).
+     */
+    public GpuBufferSlice zeroUniformSlice() {
+        Dx12GpuBuffer buffer = this.zeroUniformBuffer;
+        if (buffer == null || buffer.isClosed()) {
+            buffer = new Dx12GpuBuffer(GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_UNIFORM
+                | GpuBuffer.USAGE_COPY_SRC, 256L);
+            try (GpuBufferSlice.MappedView view = buffer.map(0L, 256L, false, true)) {
+                ByteBuffer data = view.data();
+                data.clear();
+                for (int i = 0; i < 256 / 8; i++) {
+                    data.putLong(0L);
+                }
+            }
+            this.zeroUniformBuffer = buffer;
+        }
+        return buffer.slice();
     }
 
     @Override
@@ -503,6 +526,11 @@ public class Dx12Device implements GpuDeviceBackend {
         appendJavaLog("device.close: after sharedEncoder.close");
         this.clearPipelineCache();
         appendJavaLog("device.close: after clearPipelineCache");
+        Dx12GpuBuffer zeroUniform = this.zeroUniformBuffer;
+        this.zeroUniformBuffer = null;
+        if (zeroUniform != null) {
+            zeroUniform.close();
+        }
         Dx12ShaderCompiler compiler = this.glslCompiler;
         if (compiler != null) {
             compiler.close();
