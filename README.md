@@ -166,7 +166,7 @@ gradlew.bat build
 
 ```
 mods/
-├── DirectXmod-1.7-Alpha-<游戏版本>.jar   # 按游戏版本选择对应 jar
+├── DirectXmod-1.7-Beta-<游戏版本>.jar   # 按游戏版本选择对应 jar
 ├── modmenu-20.0.1.jar                 # ModMenu（可选，提供设置界面）
 └── ...
 ```
