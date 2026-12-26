@@ -189,7 +189,11 @@ public final class Dx12RenderBackend implements RenderBackend {
 
     @Override
     public void generateMipmaps(GpuTexture texture, boolean linear) {
-        this.generateDepthMips(texture);
+        if (!(texture instanceof Dx12GpuTexture dx12) || texture.getMipLevels() <= 1) {
+            return;
+        }
+        this.encoder.dx12EnsureOpen();
+        Dx12Native.dx12GenerateMipmaps(this.encoder.nativeHandle(), dx12.handle(), linear);
     }
 
     @Override

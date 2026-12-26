@@ -313,6 +313,9 @@ struct CommandContext {
     // Iris/DX12: per-frame transient sampler ring.
     UINT drawSamplerSlotBase = 0;
     UINT nextSamplerSlot = 0;
+    // Mipmap-generation SRV descriptor ring (per-frame section, bump allocated).
+    UINT mipSrvSlotBase = 0;
+    UINT mipSrvNextSlot = 0;
     // Iris/DX12: 按 PSO/pipeline 隔离的每帧 sampler 段。
     struct PipelineSamplerState {
         UINT offset = 0;

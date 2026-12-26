@@ -54,7 +54,7 @@ struct PendingDelete {
     UINT64 requiredFence;
 };
 std::vector<PendingDelete> gPendingDeletes;
-int gOpenListCount = 0;  // 当前打开（已 begin 未提交）的命令列表数
+std::atomic<int> gOpenListCount{0};  // 当前打开（已 begin 未提交）的命令列表数
 
 // P47 fix（#921 CORRUPTION 根因）：destroyObject 发生时若仍有**打开**的命令列表
 // （gOpenListCount>0），该对象可能被这条"尚未提交"的列表引用，而它的提交时刻
@@ -189,8 +189,8 @@ void recyclePooledBuffer(Dx12Object* obj) {
 // 描述符堆槽位分配（P2 简单递增；P3 渲染层再做槽位回收）
 UINT gNextSrv = 0;
 UINT gNextRtv = 0;        // 持久 RTV 槽位（surface backbuffer 用，不随帧清零）
-UINT gNextFrameRtv = 0;   // P24：帧级瞬态 RTV 槽位（beginRenderPass/clearColorTexture）
-UINT gNextDsv = 0;
+thread_local UINT gNextFrameRtv = 0;   // P24：帧级瞬态 RTV 槽位（beginRenderPass/clearColorTexture）
+thread_local UINT gNextDsv = 0;
 UINT gNextSampler = 0;
 
 // P6 修复（srv heap exhausted）：Minecraft 资源包加载/窗口 resize 的瞬时
@@ -288,7 +288,7 @@ int allocSrvSlot(std::string& err) {
         err = "srv heap exhausted (next=" + std::to_string((long long)gNextSrv)
             + " free=" + std::to_string((long long)freeSrvSlotCount())
             + " pending=" + std::to_string((long long)pendingDeletesCount())
-            + " openLists=" + std::to_string(gOpenListCount) + ")";
+            + " openLists=" + std::to_string(gOpenListCount.load()) + ")";
         return -1;
     }
     return (int)gNextSrv++;
@@ -307,7 +307,7 @@ int allocSamplerSlot(std::string& err) {
         err = "sampler heap exhausted (next=" + std::to_string((long long)gNextSampler)
             + " free=" + std::to_string((long long)freeSamplerSlotCount())
             + " pending=" + std::to_string((long long)pendingDeletesCount())
-            + " openLists=" + std::to_string(gOpenListCount) + ")";
+            + " openLists=" + std::to_string(gOpenListCount.load()) + ")";
         return -1;
     }
     return (int)gNextSampler++;
@@ -612,7 +612,7 @@ LONG WINAPI dx12CrashFilter(EXCEPTION_POINTERS* ep) {
         std::fprintf(stderr,
             "[dx12] FATAL context: pendingDeletes=%lld openList=%d flushInProgress=%ld "
             "deletingObj=%p deletingIndex=%ld deletingTotal=%ld\n",
-            (long long)gPendingDeletes.size(), gOpenListCount, (long)gPdInProgress,
+            (long long)gPendingDeletes.size(), gOpenListCount.load(), (long)gPdInProgress,
             (void*)gPdDeletingObj, (long)gPdDeletingIndex, (long)gPdDeletingTotal);
         // P44 诊断：正被 delete 的对象详情。若该对象确为 Texture/Buffer
         // （resource != null），说明崩溃在其 ID3D12Resource::Release()。
@@ -878,6 +878,7 @@ bool ensureDevice(std::string& errorOut) {
 
 // 帧生成资源清理（实现在本文件后部的帧生成模块中）。
 void destroyFrameGenResources();
+static void resetMipGenResources();
 
 void destroyDevice() {
     dbgLog("destroyDevice: enter");
@@ -903,6 +904,7 @@ void destroyDevice() {
     // 帧生成：历史纹理 / SRV 堆 / 独立 CommandContext 必须在设备销毁前释放，
     // 否则 D3D12 调试层会报 live object。
     destroyFrameGenResources();
+    resetMipGenResources();
     // NGX：必须在 ID3D12Device 释放前关闭，否则 NGX 内部仍持有设备引用。
     ngxShutdown();
     // 进程退出前释放所有延迟删除对象（若此后不再有 submit，pending 不会
@@ -1213,7 +1215,7 @@ Dx12Object* createBuffer(int usage, long long size, std::string& err) {
         snprintf(extra, sizeof(extra),
             " (size=%lld aligned=%llu usage=0x%x heap=%d pendingDeletes=%zu openLists=%d)",
             (long long)size, (unsigned long long)alignedSize, usage, (int)heapType,
-            pendingDeletesCount(), gOpenListCount);
+            pendingDeletesCount(), gOpenListCount.load());
         err = "CreateCommittedResource(buffer): " + hrText(hr) + extra;
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
             hr == DXGI_ERROR_DEVICE_HUNG) {
@@ -1834,7 +1836,7 @@ void destroyCommandEncoder(CommandContext* ctx) {
     if (ctx->listOpen) {
         ctx->listOpen = 0;
         if (gOpenListCount > 0) --gOpenListCount;
-        dbgLog("destroyCommandEncoder: openList now=%d", gOpenListCount);
+        dbgLog("destroyCommandEncoder: openList now=%d", gOpenListCount.load());
         if (gOpenListCount == 0) flushPendingDeletes();
     }
     if (ctx->fenceEvent) CloseHandle(ctx->fenceEvent);
@@ -1908,7 +1910,7 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     ctx->inRenderPass = 0;
     ctx->colorTargetsWritten = false;  // 新 command list 从零开始追踪绘制状态
     ++gOpenListCount;  // 延迟销毁：登记打开计数，submit 完成前不释放资源
-    dbgLogDebug("beginCommandListWithWait: post-increment openList=%d ctx=%p", gOpenListCount, (void*)ctx);
+    dbgLogDebug("beginCommandListWithWait: post-increment openList=%d ctx=%p", gOpenListCount.load(), (void*)ctx);
     // submit 阻塞等待 GPU 完成（见 submitCommandList），此处清空 resourceState
     // 后一切资源视为初始态是正确且保守的（D3D12 驱动会按实际 GPU 状态纠正）。
     ctx->resourceState.clear();
@@ -1919,6 +1921,8 @@ bool beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue, std::str
     ctx->drawSamplerSlotBase = (UINT)(ctx->fenceValue % kDrawHeapSections) * kDrawSamplerPerFrame;
     ctx->nextSamplerSlot = 0;
     ctx->pipelineSamplerState.clear();
+    ctx->mipSrvSlotBase = (UINT)(ctx->fenceValue % 4) * 1024;
+    ctx->mipSrvNextSlot = 0;
     // RTV/DSV 是 CPU-only 描述符堆：命令列表提交时驱动已捕获描述符内容，
     // 双 allocator + value-2 完成等待保证旧命令已结束，可每帧从 0 复用。
     // P24：仅帧级瞬态堆（frameRtvHeap/dsvHeap）每帧清零；rtvHeap 上的
@@ -1995,7 +1999,7 @@ bool endCommandList(CommandContext* ctx, std::string& err) {
     // 线程 abort 路径不再重复递减。注意此处**不**触发 flush——延迟删除
     // 必须等到渲染线程 present fence 之后（见 renderThread post-present）。
     if (gOpenListCount > 0) --gOpenListCount;
-    dbgLogDebug("endCommandList: openList now=%d ctx=%p", gOpenListCount, (void*)ctx);
+    dbgLogDebug("endCommandList: openList now=%d ctx=%p", gOpenListCount.load(), (void*)ctx);
     return true;
 }
 
@@ -2758,12 +2762,20 @@ bool beginRenderPass(CommandContext* ctx, Dx12Object* const* colorViews,
         transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (colorClearFlags && colorClearFlags[i] && clearColors) {
             const float* c = clearColors + i * 4;
-            ctx->commandList->ClearRenderTargetView(cpu, c, 0, nullptr);
+            // 仅清理 RenderArea 子区域（与 Vulkan loadOp CLEAR 的 renderArea 语义一致）。
+            // 关键场景：GuiItemAtlas 对 STALE 槽位用带 clear 的 render pass 重绘；
+            // 若此处清整张图集，会把其它已缓存的物品图标全部抹掉，滚动列表时物品消失。
+            if (x >= 0 && y >= 0 && w > 0 && h > 0) {
+                D3D12_RECT clearRect{ (LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h) };
+                ctx->commandList->ClearRenderTargetView(cpu, c, 1, &clearRect);
+            } else {
+                ctx->commandList->ClearRenderTargetView(cpu, c, 0, nullptr);
+            }
             // P6 诊断：每 60 帧打印一次 clear 颜色（确认画面底色=clear 值）。
             static int rpDbg = 0;
             if ((++rpDbg % 60) == 1) {
-                dbgLog("beginRenderPass clear[%d] = (%.3f, %.3f, %.3f, %.3f)",
-                    i, (double)c[0], (double)c[1], (double)c[2], (double)c[3]);
+                dbgLog("beginRenderPass clear[%d] = (%.3f, %.3f, %.3f, %.3f) area=%d,%d %dx%d",
+                    i, (double)c[0], (double)c[1], (double)c[2], (double)c[3], x, y, w, h);
             }
         }
     }
@@ -2787,11 +2799,19 @@ bool beginRenderPass(CommandContext* ctx, Dx12Object* const* colorViews,
         // GREATER_EQUAL 深度测试丢弃几乎所有片元 → 全黑屏。
         // 正确行为：LOAD 不 clear（保持 pre-clear 值），仅显式 CLEAR 时 clear。
         if (depthClearFlag) {
-            ctx->commandList->ClearDepthStencilView(dsv,
-                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
-                (FLOAT)depthClearValue, 0, 0, nullptr);
+            if (x >= 0 && y >= 0 && w > 0 && h > 0) {
+                D3D12_RECT clearRect{ (LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h) };
+                ctx->commandList->ClearDepthStencilView(dsv,
+                    D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                    (FLOAT)depthClearValue, 0, 1, &clearRect);
+            } else {
+                ctx->commandList->ClearDepthStencilView(dsv,
+                    D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                    (FLOAT)depthClearValue, 0, 0, nullptr);
+            }
             // P27：降级（数千次 pass 调用 × 高频写文件）。
-            DBG_LOG_DEBUG("beginRenderPass depth clear=explicit val=%.3f", (FLOAT)depthClearValue);
+            DBG_LOG_DEBUG("beginRenderPass depth clear=explicit val=%.3f area=%d,%d %dx%d",
+                (FLOAT)depthClearValue, x, y, w, h);
         } else {
             DBG_LOG_DEBUG("beginRenderPass depth load (no clear)");
         }
@@ -5794,7 +5814,12 @@ bool fgEnsure(Dx12Surface* s, std::string& err) {
         gFrameGen.height == s->height && gFrameGen.format == s->format) {
         return true;
     }
+    const bool formatChanged = gFrameGen.format != s->format;
     fgReleaseHistory();
+    if (formatChanged) {
+        gFrameGen.pso.Reset();
+        gFrameGen.rootSig.Reset();
+    }
 
     for (int i = 0; i < 2; ++i) {
         D3D12_HEAP_PROPERTIES hp{};
@@ -6417,7 +6442,7 @@ static DWORD WINAPI renderThreadFunc(LPVOID /*param*/) {
         // P33 fix：在 present fence signal 之后才 flush 延迟删除对象，确保所有
         // GPU 工作（含 display controller flip）完成后才释放资源，避免 CORRUPTION。
         dbgLogDebug("renderThread: post-present qf=%llu openList=%d",
-            (unsigned long long)gCtx.queueFenceValue, gOpenListCount);
+            (unsigned long long)gCtx.queueFenceValue, gOpenListCount.load());
         if (gOpenListCount == 0) flushPendingDeletes();
 
         // 步骤 8：本帧结束。submitDone 已在本帧 present **之前**置位（P48 多帧飞行），
@@ -7005,20 +7030,279 @@ bool setViewport(CommandContext* ctx, int x, int y, int w, int h, std::string& e
     return true;
 }
 
-bool generateMipmaps(CommandContext* ctx, Dx12Object* tex, bool linear,
-    std::string& err) {
-    (void)linear;
-    if (!ctx || !ctx->listOpen) { err = "generateMipmaps: no open command list"; return false; }
-    if (!tex || tex->kind != Dx12Object::Kind::Texture || !tex->resource) {
-        err = "generateMipmaps: invalid texture"; return false;
+namespace {
+
+constexpr UINT kMipGenSrvSections = 4;
+constexpr UINT kMipGenSrvPerFrame = 1024;
+
+const char kMipGenVS[] =
+    "struct VS_OUT { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VS_OUT main(uint id : SV_VertexID) {\n"
+    "    float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    VS_OUT o;\n"
+    "    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n"
+    "    o.uv = float2(p.x, 1.0f - p.y);\n"
+    "    return o;\n"
+    "}\n";
+
+const char kMipGenColorPS[] =
+    "struct VS_OUT { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "Texture2D<float4> srcTex : register(t0);\n"
+    "SamplerState mipSampler : register(%s);\n"
+    "float4 main(VS_OUT IN) : SV_Target {\n"
+    "    return srcTex.SampleLevel(mipSampler, IN.uv, 0.0f);\n"
+    "}\n";
+
+const char kMipGenDepthPS[] =
+    "struct VS_OUT { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "Texture2D<float4> srcDepth : register(t0);\n"
+    "SamplerState mipSampler : register(s0);\n"
+    "struct PS_OUT { float depth : SV_Depth; };\n"
+    "PS_OUT main(VS_OUT IN) {\n"
+    "    PS_OUT o;\n"
+    "    o.depth = srcDepth.SampleLevel(mipSampler, IN.uv, 0.0f).x;\n"
+    "    return o;\n"
+    "}\n";
+
+struct MipGenState {
+    ComPtr<ID3D12RootSignature> rootSig;
+    ComPtr<ID3D12DescriptorHeap> srvHeap;
+    ComPtr<ID3DBlob> vsBlob;
+    ComPtr<ID3DBlob> psColorLinear;
+    ComPtr<ID3DBlob> psColorPoint;
+    ComPtr<ID3DBlob> psDepth;
+    std::unordered_map<int, ComPtr<ID3D12PipelineState>> colorLinear;
+    std::unordered_map<int, ComPtr<ID3D12PipelineState>> colorPoint;
+    std::unordered_map<int, ComPtr<ID3D12PipelineState>> depth;
+    UINT srvInc = 0;
+    UINT srvCount = 0;
+};
+
+MipGenState gMipGen;
+
+bool isDepthDxgi(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_D32_FLOAT || f == DXGI_FORMAT_D16_UNORM ||
+           f == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || f == DXGI_FORMAT_D24_UNORM_S8_UINT;
+}
+
+bool isIntegerDxgi(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SINT:
+        case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SINT:
+        case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT:
+        case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT:
+        case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16G16_SINT:
+        case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+        case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+        case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+        case DXGI_FORMAT_R10G10B10A2_UINT:
+            return true;
+        default:
+            return false;
     }
-    auto rd = tex->resource->GetDesc();
-    UINT mips = rd.MipLevels;
-    if (mips <= 1) return true;
-    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return true;
-    // Place resource in COMMON so same-resource subresource copies are legal
-    // without per-subresource barriers.
-    transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_COMMON);
+}
+
+DXGI_FORMAT mipDepthSampleFormat(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        default: return f;
+    }
+}
+
+bool ensureMipGen(std::string& err) {
+    if (gMipGen.rootSig && gMipGen.srvHeap && gMipGen.vsBlob &&
+        gMipGen.psColorLinear && gMipGen.psColorPoint && gMipGen.psDepth) {
+        return true;
+    }
+    std::vector<uint8_t> vsSrc(kMipGenVS, kMipGenVS + sizeof(kMipGenVS) - 1);
+    std::string psLinearSrc = std::string(kMipGenColorPS);
+    psLinearSrc.replace(psLinearSrc.find("%s"), 2, "s0");
+    std::string psPointSrc = std::string(kMipGenColorPS);
+    psPointSrc.replace(psPointSrc.find("%s"), 2, "s1");
+    std::vector<uint8_t> psLinear(psLinearSrc.begin(), psLinearSrc.end());
+    std::vector<uint8_t> psPoint(psPointSrc.begin(), psPointSrc.end());
+    std::vector<uint8_t> psDepthSrc(kMipGenDepthPS, kMipGenDepthPS + sizeof(kMipGenDepthPS) - 1);
+    if (!compileShaderBytecode(vsSrc, "mipgen_vs", "vs_5_1", gMipGen.vsBlob, err)) return false;
+    if (!compileShaderBytecode(psLinear, "mipgen_ps_color_linear", "ps_5_1",
+            gMipGen.psColorLinear, err)) return false;
+    if (!compileShaderBytecode(psPoint, "mipgen_ps_color_point", "ps_5_1",
+            gMipGen.psColorPoint, err)) return false;
+    if (!compileShaderBytecode(psDepthSrc, "mipgen_ps_depth", "ps_5_1",
+            gMipGen.psDepth, err)) return false;
+
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 1;
+    srvRange.BaseShaderRegister = 0;
+    srvRange.RegisterSpace = 0;
+    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_ROOT_DESCRIPTOR_TABLE srvTable{};
+    srvTable.NumDescriptorRanges = 1;
+    srvTable.pDescriptorRanges = &srvRange;
+
+    D3D12_ROOT_PARAMETER param{};
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    param.DescriptorTable = srvTable;
+    param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+    samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samplers[0].AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samplers[0].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samplers[0].MipLODBias = 0.0f;
+    samplers[0].MaxAnisotropy = 1;
+    samplers[0].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    samplers[0].BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+    samplers[0].MinLOD = 0.0f;
+    samplers[0].MaxLOD = D3D12_FLOAT32_MAX;
+    samplers[0].ShaderRegister = 0;
+    samplers[0].RegisterSpace = 0;
+    samplers[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    samplers[1] = samplers[0];
+    samplers[1].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    samplers[1].ShaderRegister = 1;
+
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.NumParameters = 1;
+    rsDesc.pParameters = &param;
+    rsDesc.NumStaticSamplers = 2;
+    rsDesc.pStaticSamplers = samplers;
+    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    ComPtr<ID3DBlob> blob, rsErr;
+    HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0,
+        &blob, &rsErr);
+    if (FAILED(hr)) {
+        err = "ensureMipGen: SerializeRootSignature hr=0x" + hrText(hr);
+        return false;
+    }
+    hr = gCtx.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+        IID_PPV_ARGS(&gMipGen.rootSig));
+    if (FAILED(hr)) {
+        err = "ensureMipGen: CreateRootSignature hr=0x" + hrText(hr);
+        return false;
+    }
+
+    gMipGen.srvCount = kMipGenSrvSections * kMipGenSrvPerFrame;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = gMipGen.srvCount;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr = gCtx.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&gMipGen.srvHeap));
+    if (FAILED(hr)) {
+        err = "ensureMipGen: CreateDescriptorHeap hr=0x" + hrText(hr);
+        return false;
+    }
+    gMipGen.srvInc = gCtx.device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return true;
+}
+
+bool getMipGenPSO(DXGI_FORMAT fmt, bool depth, bool linear,
+    ID3D12PipelineState** out, std::string& err) {
+    if (!ensureMipGen(err)) return false;
+    auto& map = depth ? gMipGen.depth
+                      : (linear ? gMipGen.colorLinear : gMipGen.colorPoint);
+    int key = (int)fmt;
+    auto it = map.find(key);
+    if (it != map.end()) {
+        *out = it->second.Get();
+        return true;
+    }
+    D3D12_RENDER_TARGET_BLEND_DESC rtBlend{};
+    rtBlend.BlendEnable = FALSE;
+    rtBlend.LogicOpEnable = FALSE;
+    rtBlend.SrcBlend = D3D12_BLEND_ONE;
+    rtBlend.DestBlend = D3D12_BLEND_ZERO;
+    rtBlend.BlendOp = D3D12_BLEND_OP_ADD;
+    rtBlend.SrcBlendAlpha = D3D12_BLEND_ONE;
+    rtBlend.DestBlendAlpha = D3D12_BLEND_ZERO;
+    rtBlend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    rtBlend.LogicOp = D3D12_LOGIC_OP_NOOP;
+    rtBlend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+    D3D12_BLEND_DESC blendDesc{};
+    blendDesc.AlphaToCoverageEnable = FALSE;
+    blendDesc.IndependentBlendEnable = FALSE;
+    blendDesc.RenderTarget[0] = rtBlend;
+
+    D3D12_RASTERIZER_DESC raster{};
+    raster.FillMode = D3D12_FILL_MODE_SOLID;
+    raster.CullMode = D3D12_CULL_MODE_NONE;
+    raster.FrontCounterClockwise = FALSE;
+    raster.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
+    raster.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+    raster.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+    raster.DepthClipEnable = TRUE;
+    raster.MultisampleEnable = FALSE;
+    raster.AntialiasedLineEnable = FALSE;
+
+    D3D12_DEPTH_STENCIL_DESC ds{};
+    if (depth) {
+        ds.DepthEnable = TRUE;
+        ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        ds.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        ds.StencilEnable = FALSE;
+    } else {
+        ds.DepthEnable = FALSE;
+        ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        ds.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        ds.StencilEnable = FALSE;
+    }
+
+    ID3DBlob* ps = depth ? gMipGen.psDepth.Get()
+                         : (linear ? gMipGen.psColorLinear.Get() : gMipGen.psColorPoint.Get());
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = gMipGen.rootSig.Get();
+    psoDesc.VS = { gMipGen.vsBlob->GetBufferPointer(), gMipGen.vsBlob->GetBufferSize() };
+    psoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    psoDesc.BlendState = blendDesc;
+    psoDesc.SampleMask = UINT_MAX;
+    psoDesc.RasterizerState = raster;
+    psoDesc.DepthStencilState = ds;
+    psoDesc.InputLayout = { nullptr, 0 };
+    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    if (depth) {
+        psoDesc.NumRenderTargets = 0;
+        psoDesc.DSVFormat = fmt;
+    } else {
+        psoDesc.NumRenderTargets = 1;
+        psoDesc.RTVFormats[0] = fmt;
+        psoDesc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    }
+    psoDesc.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> pso;
+    HRESULT hr = gCtx.device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
+    if (FAILED(hr)) {
+        err = "getMipGenPSO: CreateGraphicsPipelineState hr=0x" + hrText(hr)
+            + " fmt=" + std::to_string((int)fmt) + (depth ? " depth" : " color");
+        return false;
+    }
+    ID3D12PipelineState* raw = pso.Get();
+    map.emplace(key, std::move(pso));
+    *out = raw;
+    return true;
+}
+
+void resourceBarrierSub(ID3D12GraphicsCommandList* list, ID3D12Resource* res, UINT sub,
+    D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    if (!list || !res || from == to) return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = res;
+    b.Transition.Subresource = sub;
+    b.Transition.StateBefore = from;
+    b.Transition.StateAfter = to;
+    list->ResourceBarrier(1, &b);
+}
+
+bool mipGenFallbackCopy(CommandContext* ctx, Dx12Object* tex, const D3D12_RESOURCE_DESC& rd,
+    UINT mips) {
     const UINT layers = rd.DepthOrArraySize;
     for (UINT layer = 0; layer < layers; ++layer) {
         for (UINT m = 1; m < mips; ++m) {
@@ -7039,6 +7323,127 @@ bool generateMipmaps(CommandContext* ctx, Dx12Object* tex, bool linear,
         }
     }
     return true;
+}
+
+}  // namespace
+
+static void resetMipGenResources() {
+    gMipGen = MipGenState{};
+}
+
+bool generateMipmaps(CommandContext* ctx, Dx12Object* tex, bool linear,
+    std::string& err) {
+    if (!ctx || !ctx->listOpen) { err = "generateMipmaps: no open command list"; return false; }
+    if (!tex || tex->kind != Dx12Object::Kind::Texture || !tex->resource) {
+        err = "generateMipmaps: invalid texture"; return false;
+    }
+    auto rd = tex->resource->GetDesc();
+    UINT mips = rd.MipLevels;
+    if (mips <= 1) return true;
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return true;
+
+    // Normalize whole-resource state, then forget the tracked entry so the
+    // per-subresource barriers below fully own the transitions.
+    transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_COMMON);
+    ctx->resourceState.erase(tex->resource.Get());
+
+    const DXGI_FORMAT fmt = tex->dxgiFormat;
+    const bool depth = isDepthDxgi(fmt);
+    const bool supported = rd.DepthOrArraySize == 1 && !isIntegerDxgi(fmt) &&
+        (depth || !isDepthDxgi(fmt));
+    if (!supported || ctx->inRenderPass) {
+        dbgLog("generateMipmaps: fallback copy (unsupported or inRenderPass)");
+        bool ok = mipGenFallbackCopy(ctx, tex, rd, mips);
+        ctx->cachedPso = nullptr;
+        ctx->currentPipeline = nullptr;
+        return ok;
+    }
+
+    ID3D12PipelineState* pso = nullptr;
+    if (!getMipGenPSO(fmt, depth, linear, &pso, err)) {
+        // Keep rendering alive even if the mip pipeline could not be created.
+        dbgLog("generateMipmaps: pipeline unavailable, fallback copy: %s", err.c_str());
+        err.clear();
+        bool ok = mipGenFallbackCopy(ctx, tex, rd, mips);
+        ctx->cachedPso = nullptr;
+        ctx->currentPipeline = nullptr;
+        return ok;
+    }
+    if (ctx->mipSrvNextSlot + (mips - 1) > kMipGenSrvPerFrame) {
+        dbgLog("generateMipmaps: fallback copy (srv slots exhausted)");
+        bool ok = mipGenFallbackCopy(ctx, tex, rd, mips);
+        ctx->cachedPso = nullptr;
+        ctx->currentPipeline = nullptr;
+        return ok;
+    }
+
+    const DXGI_FORMAT sampleFmt = depth ? mipDepthSampleFormat(fmt) : fmt;
+    std::vector<D3D12_RESOURCE_STATES> states(mips, D3D12_RESOURCE_STATE_COMMON);
+    const D3D12_RESOURCE_STATES writeState = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE
+                                                   : D3D12_RESOURCE_STATE_RENDER_TARGET;
+    ID3D12GraphicsCommandList* cmd = ctx->commandList;
+    ID3D12DescriptorHeap* mipHeaps[] = { gMipGen.srvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, mipHeaps);
+    cmd->SetGraphicsRootSignature(gMipGen.rootSig.Get());
+    cmd->SetPipelineState(pso);
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    bool ok = true;
+    for (UINT m = 1; m < mips && ok; ++m) {
+        UINT src = m - 1;
+        UINT dst = m;
+        resourceBarrierSub(cmd, tex->resource.Get(), src, states[src],
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        states[src] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        resourceBarrierSub(cmd, tex->resource.Get(), dst, states[dst], writeState);
+        states[dst] = writeState;
+
+        UINT slot = ctx->mipSrvSlotBase + ctx->mipSrvNextSlot++;
+        D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = gMipGen.srvHeap->GetCPUDescriptorHandleForHeapStart();
+        srvCpu.ptr += (SIZE_T)slot * gMipGen.srvInc;
+        D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = gMipGen.srvHeap->GetGPUDescriptorHandleForHeapStart();
+        srvGpu.ptr += (UINT64)slot * gMipGen.srvInc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = sampleFmt;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MostDetailedMip = src;
+        srv.Texture2D.MipLevels = 1;
+        gCtx.device->CreateShaderResourceView(tex->resource.Get(), &srv, srvCpu);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE target{};
+        if (depth) {
+            if (!frameDsvFor(ctx, tex, (int)dst, target, err)) { ok = false; break; }
+        } else {
+            if (!frameRtvFor(ctx, tex, (int)dst, target, err)) { ok = false; break; }
+        }
+        UINT dstW = std::max(1u, (UINT)rd.Width >> m);
+        UINT dstH = std::max(1u, (UINT)rd.Height >> m);
+        D3D12_VIEWPORT vp{ 0.0f, 0.0f, (FLOAT)dstW, (FLOAT)dstH, 0.0f, 1.0f };
+        D3D12_RECT rect{ 0, 0, (LONG)dstW, (LONG)dstH };
+        cmd->RSSetViewports(1, &vp);
+        cmd->RSSetScissorRects(1, &rect);
+        cmd->SetGraphicsRootDescriptorTable(0, srvGpu);
+        if (depth) {
+            cmd->OMSetRenderTargets(0, nullptr, FALSE, &target);
+        } else {
+            cmd->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        }
+        cmd->DrawInstanced(3, 1, 0, 0);
+    }
+
+    for (UINT i = 0; i < mips; ++i) {
+        resourceBarrierSub(cmd, tex->resource.Get(), i, states[i],
+            D3D12_RESOURCE_STATE_COMMON);
+    }
+    ctx->resourceState.erase(tex->resource.Get());
+
+    ID3D12DescriptorHeap* restoreHeaps[] = { gCtx.drawHeap.Get(), gCtx.drawSamplerHeap.Get() };
+    cmd->SetDescriptorHeaps(2, restoreHeaps);
+    cmd->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+    ctx->cachedPso = nullptr;
+    ctx->currentPipeline = nullptr;
+    return ok;
 }
 
 Dx12ComputePipelineEx* createIrisComputePipeline(const PipelineDesc& desc, std::string& err) {
