@@ -3,6 +3,7 @@
   "package": "com.xgdt.dx11.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "MappableRingBufferMixin",
     "RenderSystemMixin",
     "VertexFormatBuilderMixin",
     "WindowMixin"

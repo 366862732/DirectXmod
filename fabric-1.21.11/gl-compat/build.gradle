@@ -1,0 +1,86 @@
+plugins {
+    id 'fabric-loom' version '1.15.5'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+    archivesName = 'gl4dx11-glcompat'
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        name = 'Fabric'
+        url = 'https://maven.fabricmc.net/'
+    }
+}
+
+loom {
+    accessWidenerPath = file('src/main/resources/glcompat.accesswidener')
+    mods {
+        register('gl4dx11-glcompat') {
+            sourceSet(sourceSets['main'])
+        }
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings loom.officialMojangMappings()
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+    // The compatibility layer never uses @Mixin itself; it wraps the Mixin
+    // transformer through the public IMixinTransformer interface.  Compile
+    // against the same mixin build Fabric Loader ships so the interface and
+    // the ASM tree API it transitively provides match at runtime.
+    compileOnly 'net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7'
+    compileOnly 'org.ow2.asm:asm-tree:9.10.1'
+    compileOnly 'org.ow2.asm:asm:9.10.1'
+
+    // Compiles against the core mod but never bundles it (see perf/build.gradle
+    // for why this is compileOnly rather than modImplementation).
+    compileOnly project(':')
+    testImplementation project(':')
+
+    testImplementation 'net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7'
+    testImplementation 'org.ow2.asm:asm-tree:9.10.1'
+    testImplementation 'org.ow2.asm:asm:9.10.1'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.12.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') {
+        expand 'version': project.version
+    }
+    ['LICENSE', 'NOTICE', 'ASSET-LICENSE'].each { name ->
+        def licenseFile = file("../../${name}")
+        if (licenseFile.isFile()) {
+            from(licenseFile)
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 21
+}
+
+java {
+    withSourcesJar()
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+    // Loom resolves the root project dependency to its remapped jar on the
+    // test runtime classpath, while these tests are compiled against the named
+    // mappings. Prefer the core's named output so Minecraft-typed core APIs
+    // (for example GlSamplerNames.register) keep the descriptors the test
+    // bytecode was compiled against.
+    classpath = files(project(':').sourceSets.main.output) + classpath
+}

@@ -41,6 +41,7 @@ class PerfConfigTest {
         assertTrue(config.fastGuiLayerLookup);
         assertTrue(config.mapAtlasGeneration);
         assertTrue(config.signTextBuffering);
+        assertTrue(config.guiOptimization);
         assertFalse(config.debugHud);
         assertFalse(config.debugOverlay);
         assertEquals(256, config.regionArenaLimitMb);
@@ -70,6 +71,7 @@ class PerfConfigTest {
         config.compactVertices = true;
         config.translucentRegion = true;
         config.uploadMaxSectionsPerFrame = 12;
+        config.guiOptimization = false;
         config.debugHud = true;
         config.save(file);
 
@@ -81,6 +83,7 @@ class PerfConfigTest {
         assertTrue(result.config().compactVertices);
         assertTrue(result.config().translucentRegion);
         assertEquals(12, result.config().uploadMaxSectionsPerFrame);
+        assertFalse(result.config().guiOptimization);
         assertTrue(result.config().debugHud);
     }
 

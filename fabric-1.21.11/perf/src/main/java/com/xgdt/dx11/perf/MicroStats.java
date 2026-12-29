@@ -1,7 +1,7 @@
 package com.xgdt.dx11.perf;
 
 /**
- * Counters for the Lithium-style client micro-optimizations.
+ * Counters for the client-side micro-optimizations.
  *
  * <p>These are diagnostics only, so they are plain {@code long}s: the counters
  * are incremented from the client thread (and occasionally the integrated

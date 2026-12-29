@@ -48,6 +48,10 @@ dependencies {
 
     testImplementation 'org.junit.jupiter:junit-jupiter:5.12.2'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    // MixinCompatibilityTest parses the compiled mixin annotations.  The
+    // versions match the ASM that Loom already puts in the Gradle cache.
+    testImplementation 'org.ow2.asm:asm:9.9'
+    testImplementation 'org.ow2.asm:asm-tree:9.9'
 }
 
 processResources {

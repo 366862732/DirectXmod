@@ -64,10 +64,50 @@ dependencies {
 // Package the separately built native DLL when it exists.  The native project
 // is built with native-1.21.11/build.bat (MSVC); a Java-only checkout simply
 // omits it, and Dx11Native falls back to -Dgl4dx11.nativePath.
-def dx11NativeDll = [
-    file('../native-1.21.11/build/bin/Release/dx11_mc.dll'),
-    file('../native-1.21.11/build/bin/Debug/dx11_mc.dll'),
-].find { it.isFile() }
+//
+// Discover the native output directories and select the newest DLL. The
+// build id is verified below so a stale binary cannot be packaged unnoticed.
+def dx11NativeDll = fileTree('../native-1.21.11') {
+    include 'build*/dx11_mc.dll'
+    include 'build/bin/dx11_mc.dll'
+    include 'build/bin/**/dx11_mc.dll'
+}.files.findAll { it.isFile() }.max { it.lastModified() }
+
+def dx11BuildInfoSource = file('src/main/java/com/xgdt/dx11/BuildInfo.java')
+def dx11ExpectedNativeId = null
+if (dx11BuildInfoSource.isFile()) {
+    def matcher = dx11BuildInfoSource.getText('UTF-8') =~
+        /public static final String ID\s*=\s*"([^"]+)";/
+    if (matcher.find()) {
+        dx11ExpectedNativeId = matcher.group(1)
+    }
+}
+
+if (dx11NativeDll != null) {
+    if (dx11ExpectedNativeId == null) {
+        throw new GradleException(
+            "BuildInfo.ID could not be read; cannot verify ${dx11NativeDll}")
+    }
+    def dllBytes = dx11NativeDll.bytes
+    logger.lifecycle(
+        "[dx11] Packaging native library ${dx11NativeDll} (build ${dx11ExpectedNativeId})")
+    // The build id is a literal in both dx11_build.h and BuildInfo.java. A
+    // selected DLL without it predates the handshake or belongs to a different
+    // revision and must not be packaged into a release jar.
+    def allowStale = providers.gradleProperty('gl4dx11.allowStaleNative')
+        .getOrElse('false') == 'true'
+    if (!new String(dllBytes, 'ISO-8859-1').contains(dx11ExpectedNativeId)) {
+        def message =
+            "Native DLL ${dx11NativeDll} does not contain build id " +
+            "${dx11ExpectedNativeId}. Rebuild native-1.21.11, delete the stale DLL " +
+            "for a Java-only build, or pass -Pgl4dx11.allowStaleNative=true."
+        if (allowStale) {
+            logger.warn('[dx11] WARNING: ' + message)
+        } else {
+            throw new GradleException(message)
+        }
+    }
+}
 
 processResources {
     inputs.property 'version', project.version
@@ -128,6 +168,11 @@ java {
 
 tasks.withType(Test).configureEach {
     jvmArgs '--enable-native-access=ALL-UNNAMED'
+    // Keep Dx11Native's extraction out of the project tree. The config tests
+    // instantiate the bridge, and without this a test run overwrites a local
+    // dx11mod/dx11_mc.dll.
+    systemProperty 'gl4dx11.nativeDir',
+        layout.buildDirectory.dir('test-native').get().asFile.absolutePath
     useJUnitPlatform()
 }
 
