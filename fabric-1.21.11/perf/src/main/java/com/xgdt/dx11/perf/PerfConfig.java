@@ -15,7 +15,7 @@ import java.util.List;
 /**
  * Persistent configuration for the experimental D3D11 region renderer.
  *
- * <p>The file is deliberately separate from the early system-property
+ * <p>The file is separate from the early system-property
  * configuration in {@code Dx11Config}: the backend is selected automatically
  * on Windows when the native probe succeeds, while this file controls the perf
  * layer and can be edited while the game is closed.  A missing file is created
@@ -37,9 +37,9 @@ public final class PerfConfig {
     public boolean enabled = true;
 
     /**
-     * Umbrella switch for the Sodium-style region renderer and the culling
-     * features that feed it.  Turning this off leaves the ImmediatelyFast
-     * layer and the debug tooling untouched.
+     * Umbrella switch for the region renderer and the culling features that
+     * feed it.  Turning this off leaves the immediate-batch layer and the
+     * debug tooling untouched.
      */
     public boolean regionEnabled = true;
 
@@ -82,9 +82,9 @@ public final class PerfConfig {
     public boolean entityCulling = true;
     public boolean visibleTextureAnimation = true;
 
-    // Lithium-style client tick micro-optimizations.  Independent of the
-    // region renderer and the ImmediatelyFast layer, but still part of the
-    // perf layer's optimization set.
+    // Client tick micro-optimizations.  Independent of the region renderer
+    // and the immediate-batch layer, but still part of the perf layer's
+    // optimization set.
     /** Fastutil reference map plus a resolved-type fast path for entity queries. */
     public boolean fastEntityLookup = true;
     /** Skip ambient sound attempts for client-side mobs (Breeze excepted). */
@@ -114,11 +114,11 @@ public final class PerfConfig {
     /** Pack large atlases with stb_rect_pack instead of the growing tree. */
     public boolean fastStitcher = true;
 
-    // ImmediatelyFast-style non-terrain optimizations.  Each one is
-    // independent so a regression can be isolated without rebuilding.
+    // Non-terrain immediate-batch optimizations.  Each one is independent so
+    // a regression can be isolated without rebuilding.
     /**
-     * Umbrella switch for the whole ImmediatelyFast-style layer.  Turning this
-     * off leaves the region renderer and the debug tooling untouched.
+     * Umbrella switch for the whole immediate-batch layer.  Turning this off
+     * leaves the region renderer and the debug tooling untouched.
      */
     public boolean immediateEnabled = true;
     /** Reusable/ pooled entity, block-entity, particle and text draw buffers. */
@@ -138,6 +138,8 @@ public final class PerfConfig {
     /** Cache sign text in a render-target atlas. */
     public boolean signTextBuffering = true;
     public int signAtlasSize = 4096;
+    /** Coalesce per-mesh HUD/GUI vertex-buffer uploads into one mapped range per buffer. */
+    public boolean guiOptimization = true;
 
     public boolean debugHud = false;
     public boolean debugOverlay = false;

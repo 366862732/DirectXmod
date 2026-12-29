@@ -3,7 +3,7 @@ package com.xgdt.dx11.perf.immediate;
 import com.xgdt.dx11.perf.PerfConfig;
 
 /**
- * Cached ImmediatelyFast-style feature switches.
+ * Cached immediate-batch feature switches.
  *
  * <p>The hot render paths (text glyphs, GUI hit tests, per-buffer lookups) must
  * not walk the config object on every call.  {@link #apply} is called from
@@ -18,6 +18,7 @@ public final class ImmediateFlags {
     private static volatile boolean guiLayerLookup;
     private static volatile boolean mapAtlas;
     private static volatile boolean signTextBuffering;
+    private static volatile boolean guiOptimization;
 
     private static volatile int fontAtlasSize = 256;
     private static volatile int mapAtlasSize = 2048;
@@ -35,6 +36,7 @@ public final class ImmediateFlags {
         guiLayerLookup = on && config.fastGuiLayerLookup;
         mapAtlas = on && config.mapAtlasGeneration;
         signTextBuffering = on && config.signTextBuffering;
+        guiOptimization = on && config.guiOptimization;
         fontAtlasSize = on && config.fontAtlasResizing ? config.fontAtlasSize : 256;
         mapAtlasSize = on ? config.mapAtlasSize : 2048;
         signAtlasSize = on ? config.signAtlasSize : 4096;
@@ -74,6 +76,10 @@ public final class ImmediateFlags {
 
     public static boolean signTextBuffering() {
         return signTextBuffering;
+    }
+
+    public static boolean guiOptimization() {
+        return guiOptimization;
     }
 
     public static int signAtlasSize() {

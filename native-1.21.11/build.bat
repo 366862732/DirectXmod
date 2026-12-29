@@ -20,7 +20,23 @@ if not defined JAVA_HOME (
     exit /b 1
 )
 
+rem SPIRV-Tools generates its grammar tables with Python 3 at configure time.
+where python >nul 2>nul
+if errorlevel 1 (
+    where py >nul 2>nul
+    if errorlevel 1 (
+        echo [dx11] Python 3 is required to build SPIRV-Tools ^(grammar tables^).
+        echo [dx11] Install Python 3 and make sure python or py is on PATH.
+        exit /b 1
+    )
+)
+
 echo [dx11] JAVA_HOME=%JAVA_HOME%
+if defined DX11_SPIRV_TOOLS_DIR echo [dx11] SPIRV-Tools=%DX11_SPIRV_TOOLS_DIR%
+if defined DX11_SPIRV_HEADERS_DIR echo [dx11] SPIRV-Headers=%DX11_SPIRV_HEADERS_DIR%
+rem The first build fetches SPIRV-Tools v2026.5 and SPIRV-Headers with Git and
+rem compiles them statically into dx11_mc.dll.  For offline builds, point
+rem DX11_SPIRV_TOOLS_DIR and DX11_SPIRV_HEADERS_DIR at source checkouts.
 cmake -S "%~dp0." -B "%~dp0build" -DCMAKE_BUILD_TYPE=Release -DJAVA_HOME="%JAVA_HOME%"
 if errorlevel 1 exit /b 1
 

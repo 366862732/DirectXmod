@@ -18,7 +18,7 @@ class PerfCommandTest {
         assertTrue(PerfCommand.requiresChunkRebuild("/dx11perf toggle cullLeafFaces"));
         assertTrue(PerfCommand.requiresChunkRebuild("/dx11perf toggle leafcull"));
         assertTrue(PerfCommand.requiresChunkRebuild("/dx11perf toggle leaves"));
-        assertTrue(PerfCommand.requiresChunkRebuild("/dx11perf toggle sodium"));
+        assertTrue(PerfCommand.requiresChunkRebuild("/dx11perf toggle regions"));
         assertTrue(PerfCommand.requiresChunkRebuild("/dx11perf performancemode on"));
         assertTrue(PerfCommand.requiresChunkRebuild("/dx11perf performancemode off"));
         assertTrue(PerfCommand.requiresChunkRebuild("/dx11perf perfmode toggle"));
@@ -40,6 +40,9 @@ class PerfCommandTest {
         assertFalse(PerfCommand.requiresChunkRebuild("/dx11perf toggle fastAmbientParticles"));
         assertFalse(PerfCommand.requiresChunkRebuild("/dx11perf toggle fastEntityQueries"));
         assertFalse(PerfCommand.requiresChunkRebuild("/dx11perf toggle fastStitcher"));
+        assertFalse(PerfCommand.requiresChunkRebuild("/dx11perf toggle guiOptimization"));
+        assertFalse(PerfCommand.requiresChunkRebuild("/dx11perf toggle guiopt"));
+        assertFalse(PerfCommand.requiresChunkRebuild("/dx11perf toggle gui"));
         assertFalse(PerfCommand.requiresChunkRebuild("/say hello"));
         assertFalse(PerfCommand.requiresChunkRebuild(null));
     }
@@ -76,6 +79,7 @@ class PerfCommandTest {
         assertFalse(config.fastGuiLayerLookup);
         assertFalse(config.mapAtlasGeneration);
         assertFalse(config.signTextBuffering);
+        assertFalse(config.guiOptimization);
         assertFalse(PerfCommand.allPerformanceFeaturesEnabled(config));
 
         PerfCommand.applyPerformanceMode(config, true);
@@ -93,6 +97,7 @@ class PerfCommandTest {
         assertTrue(config.fastStitcher);
         assertTrue(config.immediateEnabled);
         assertTrue(config.signTextBuffering);
+        assertTrue(config.guiOptimization);
         assertTrue(PerfCommand.allPerformanceFeaturesEnabled(config));
     }
 }

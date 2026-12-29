@@ -1,0 +1,55 @@
+accessWidener v2 named
+
+# DirectStateAccess's methods are package-private. Under Fabric's runtime
+# mappings the class lives in net.minecraft while our implementation stays in
+# com.mojang.blaze3d.opengl, where package-private methods cannot be
+# overridden. Widening them makes GlCompatDirectStateAccess's public methods
+# real overrides for every caller (GlTextureView.getFbo, mods, engine code).
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess createBuffer ()I
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess bufferData (IJI)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess bufferData (ILjava/nio/ByteBuffer;I)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess bufferSubData (IJLjava/nio/ByteBuffer;I)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess bufferStorage (IJI)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess bufferStorage (ILjava/nio/ByteBuffer;I)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess mapBufferRange (IJJII)Ljava/nio/ByteBuffer;
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess unmapBuffer (II)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess createFrameBufferObject ()I
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess bindFrameBufferTextures (IIIII)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess blitFrameBuffers (IIIIIIIIIIII)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess flushMappedBufferRange (IJJI)V
+accessible method com/mojang/blaze3d/opengl/DirectStateAccess copyBufferSubData (IIJJJ)V
+
+# A custom pass records its pipeline in GlCommandEncoder.lastPipeline so the
+# next engine terrain pass cannot skip its own state application. The D3D11
+# pass never runs the GL render-pass path, so the compat layer has to do the
+# same bookkeeping itself. lastProgram mirrors the encoder's program cache:
+# after a chain draw the emulation state is rolled back, so the cache must be
+# cleared too or the next chain draw would skip re-issuing glUseProgram.
+accessible field com/mojang/blaze3d/opengl/GlCommandEncoder lastPipeline Lcom/mojang/blaze3d/pipeline/RenderPipeline;
+accessible field com/mojang/blaze3d/opengl/GlCommandEncoder lastProgram Lcom/mojang/blaze3d/opengl/GlProgram;
+
+# GlStateManager keeps a private cache of GL state and skips issuing a GL call
+# when the requested value matches it. Raw GL calls from renderers and shader
+# layers bypass that cache, so the emulation mirrors every state change back
+# into it. These entries expose the cache and its state records.
+accessible class com/mojang/blaze3d/opengl/GlStateManager$BooleanState
+accessible class com/mojang/blaze3d/opengl/GlStateManager$BlendState
+accessible class com/mojang/blaze3d/opengl/GlStateManager$DepthState
+accessible class com/mojang/blaze3d/opengl/GlStateManager$CullState
+accessible class com/mojang/blaze3d/opengl/GlStateManager$PolygonOffsetState
+accessible class com/mojang/blaze3d/opengl/GlStateManager$ColorLogicState
+accessible class com/mojang/blaze3d/opengl/GlStateManager$ScissorState
+accessible class com/mojang/blaze3d/opengl/GlStateManager$TextureState
+accessible class com/mojang/blaze3d/opengl/GlStateManager$ColorMask
+accessible field com/mojang/blaze3d/opengl/GlStateManager BLEND Lcom/mojang/blaze3d/opengl/GlStateManager$BlendState;
+accessible field com/mojang/blaze3d/opengl/GlStateManager DEPTH Lcom/mojang/blaze3d/opengl/GlStateManager$DepthState;
+accessible field com/mojang/blaze3d/opengl/GlStateManager CULL Lcom/mojang/blaze3d/opengl/GlStateManager$CullState;
+accessible field com/mojang/blaze3d/opengl/GlStateManager POLY_OFFSET Lcom/mojang/blaze3d/opengl/GlStateManager$PolygonOffsetState;
+accessible field com/mojang/blaze3d/opengl/GlStateManager COLOR_LOGIC Lcom/mojang/blaze3d/opengl/GlStateManager$ColorLogicState;
+accessible field com/mojang/blaze3d/opengl/GlStateManager SCISSOR Lcom/mojang/blaze3d/opengl/GlStateManager$ScissorState;
+accessible field com/mojang/blaze3d/opengl/GlStateManager activeTexture I
+accessible field com/mojang/blaze3d/opengl/GlStateManager TEXTURES [Lcom/mojang/blaze3d/opengl/GlStateManager$TextureState;
+accessible field com/mojang/blaze3d/opengl/GlStateManager COLOR_MASK Lcom/mojang/blaze3d/opengl/GlStateManager$ColorMask;
+accessible field com/mojang/blaze3d/opengl/GlStateManager readFbo I
+accessible field com/mojang/blaze3d/opengl/GlStateManager writeFbo I
+accessible field com/mojang/blaze3d/opengl/GlStateManager$BooleanState enabled Z

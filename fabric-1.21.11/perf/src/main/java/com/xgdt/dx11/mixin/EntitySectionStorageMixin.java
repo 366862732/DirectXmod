@@ -38,7 +38,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * two blocks wide and four tall at most), and this keeps the hook independent of
  * vanilla's local variable layout.</p>
  *
- * <p>This is the Lithium approach, reimplemented for 1.21.11's
+ * <p>The same bound computation is reimplemented for 1.21.11's
  * {@code SectionPos} layout.</p>
  */
 @Environment(EnvType.CLIENT)

@@ -28,7 +28,7 @@ public final class PerfState {
     private static final Logger LOGGER = LoggerFactory.getLogger("gl4dx11");
     public static final String DEBUG_PROPERTY = "gl4dx11.perf.debug";
     /**
-     * Validation-only switch: runs the ImmediatelyFast-style layer even when
+     * Validation-only switch: runs the immediate-batch layer even when
      * the D3D11 backend is unavailable (for example on a Linux GL smoke test).
      * The region renderer and other backend-gated features stay disabled.
      */
@@ -46,12 +46,12 @@ public final class PerfState {
     /**
      * Initializes the perf layer once.
      *
-     * <p>The initialized fast path deliberately avoids the monitor: this method
-     * backs {@link #config()}/{@link #active()}/{@link #regionActive()}, which
-     * run per entity query and per render hook, and JDK 21 has no biased
-     * locking, so every uncontended {@code synchronized} was a real CAS on the
-     * hot path. A plain (volatile) read is sufficient — it either sees the
-     * finished state or falls into the guarded block.</p>
+     * <p>The initialized fast path avoids the monitor: this method backs
+     * {@link #config()}/{@link #active()}/{@link #regionActive()}, which run
+     * per entity query and per render hook, and JDK 21 has no biased locking,
+     * so every uncontended {@code synchronized} was a real CAS on the hot
+     * path. A plain volatile read is enough: it either sees the finished state
+     * or falls into the guarded block.</p>
      */
     public static void init() {
         if (initialized) {
@@ -135,7 +135,7 @@ public final class PerfState {
     }
 
     /**
-     * True when the ImmediatelyFast-style layer itself is live.  This adds the
+     * True when the immediate-batch layer itself is live.  This adds the
      * {@code immediateEnabled} umbrella on top of {@link #layerActive()}, so a
      * single config flag can disable every batched-buffer, text, GUI, map and
      * sign feature without touching the region renderer.
@@ -147,9 +147,9 @@ public final class PerfState {
     }
 
     /**
-     * True when the Sodium-style region renderer and its culling helpers may
-     * run.  The {@code regionEnabled} umbrella disables all of them while the
-     * ImmediatelyFast layer, overlay and counters stay live.
+     * True when the region renderer and its culling helpers may run.  The
+     * {@code regionEnabled} umbrella disables all of them while the
+     * immediate-batch layer, overlay and counters stay live.
      */
     public static boolean regionActive() {
         init();

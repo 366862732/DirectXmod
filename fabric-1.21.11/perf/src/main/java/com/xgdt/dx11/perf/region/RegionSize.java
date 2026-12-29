@@ -3,10 +3,10 @@ package com.xgdt.dx11.perf.region;
 /**
  * Region dimensions in chunk sections.
  *
- * <p>The default is Sodium's 8×4×8 shape: wide enough to coalesce a useful
- * number of adjacent sections, shallow enough to avoid wasting memory on the
- * vertical range most worlds actually use.  {@code REGION_4} is kept as a
- * lower-memory benchmark variant.</p>
+ * <p>The default is the 8×4×8 shape: wide enough to coalesce a useful number
+ * of adjacent sections, shallow enough to avoid wasting memory on the vertical
+ * range most worlds actually use.  {@code REGION_4} is kept as a lower-memory
+ * benchmark variant.</p>
  */
 public enum RegionSize {
     REGION_4(4, 4, 4),

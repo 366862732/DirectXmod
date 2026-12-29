@@ -28,7 +28,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * capturing lambda on every query, even for a type that was resolved long
  * ago.</p>
  *
- * <p>Two changes, both from Lithium:</p>
+ * <p>Two changes:</p>
  * <ul>
  *   <li>swap the map for fastutil's reference-keyed open hash map, which avoids
  *       the entry objects and identity boxing of {@code HashMap};</li>

@@ -19,8 +19,9 @@ The project contains two parallel Minecraft version backends and a shared native
 | **DirectXmod** | `fabric/` | D3D12 backend, targets Minecraft 26.2 (Java 25), supports DLSS / XESS / RT Shadows / Voxel LOD |
 | **DirectX11mod** | `fabric-1.21.11/` | D3D11 backend, targets Minecraft 1.21.11 (Java 21), aimed at older hardware at the Intel HD 3000 level |
 | **DirectX11mod-perf** | `fabric-1.21.11/perf/` | Optional performance layer for DirectX11mod, providing region rendering, immediate-mode batching, culling, upload scheduling, and the `/dx11perf` debug overlay |
+| **DirectX11mod-compat** | `fabric-1.21.11/gl-compat/` | Optional OpenGL compatibility layer for DirectX11mod, translating OpenGL calls from other mods onto the D3D11 device |
 | **Native DLL** | `native/` | C++ project, builds `dx12_mc.dll`, hosting the D3D12 device, swapchain, ray-tracing scene, and DLSS/XESS calls |
-| **Native DLL (D3D11)** | `native-dx11/` | C++ project, builds `dx11_mc.dll`, hosting the D3D11 device and swapchain |
+| **Native DLL (D3D11)** | `native-1.21.11/` | C++ project, builds `dx11_mc.dll`, hosting the D3D11 device and swapchain |
 | **DLSS SDK** | `DLSS/` | NVIDIA NGX SDK (includes DLSS / DLSS-Frame-Gen / DLSS-Deep-DLSS headers and libraries) |
 | **Voxy Reference** | `voxy/` | Voxy LOD rendering engine source (as a reference implementation for the voxel LOD design) |
 | **CI Build** | `.github/workflows/manual-build.yml` | GitHub Actions manual trigger: CMake compiles DLL → Gradle builds fabric jar |
@@ -55,6 +56,7 @@ The project contains two parallel Minecraft version backends and a shared native
   - `stb_rect_pack` sprite atlas packing (greatly speeds up resource reloading)
   - Leaf hidden-face culling
   - `/dx11perf` counters + FPS/CPU/GPU debug overlay
+- **OpenGL compatibility layer (optional)**: translates OpenGL calls from other mods and shader packs onto the D3D11 device, including GLSL program compilation
 
 ---
 
@@ -82,6 +84,7 @@ DirectXmod/
 ├── fabric-1.21.11/          # DirectX11mod module (MC 1.21.11)
 │   ├── src/main/java/com/xgdt/dx11/
 │   ├── perf/                # Optional performance layer
+│   ├── gl-compat/           # Optional OpenGL compatibility layer
 │   ├── build.gradle
 │   └── README.md            # DirectX11mod standalone documentation
 │
@@ -98,7 +101,7 @@ DirectXmod/
 │   ├── third_party/xess/         # AMD XESS headers
 │   └── CMakeLists.txt
 │
-├── native-dx11/            # C++ native DLL project (D3D11)
+├── native-1.21.11/          # C++ native DLL project (D3D11)
 │   ├── src/
 │   │   ├── dx11_device.cpp/h
 │   │   ├── dx11_probe.cpp/h
@@ -163,7 +166,7 @@ DirectXmod/
 ### DirectX11mod (fabric-1.21.11/)
 
 ```bat
-cd native-dx11
+cd native-1.21.11
 build.bat
 
 cd ..\fabric-1.21.11
@@ -171,9 +174,10 @@ gradlew.bat build
 ```
 
 Output:
-- `build/libs/DirectX11mod-0.1.0.jar` (core D3D11 engine, required)
-- `perf/build/libs/DirectX11mod-perf-0.1.0.jar` (performance layer, optional)
-- `fabric-api-0.161.1+26.2.jar` (Fabric API is required)
+- `build/libs/gl4dx11-1.7-Beta.jar` (core D3D11 engine, required)
+- `perf/build/libs/gl4dx11-perf-1.7-Beta.jar` (performance layer, optional)
+- `gl-compat/build/libs/gl4dx11-glcompat-1.7-Beta.jar` (OpenGL compatibility layer, optional)
+- `fabric-api-0.161.1+1.21.11.jar` (Fabric API is required)
 
 ### CI (GitHub Actions)
 
@@ -195,7 +199,7 @@ mods/
 └── ...
 ```
 
-In a DirectX11mod setup, you can additionally place `DirectX11mod-perf-0.1.0.jar` to enable the performance layer.
+In a DirectX11mod setup, you can additionally place the `gl4dx11-perf` jar to enable the performance layer or the `gl4dx11-glcompat` jar to enable the OpenGL compatibility layer.
 
 ---
 

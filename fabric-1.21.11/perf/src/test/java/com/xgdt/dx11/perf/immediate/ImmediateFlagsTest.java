@@ -17,6 +17,7 @@ class ImmediateFlagsTest {
         config.fastGuiLayerLookup = true;
         config.mapAtlasGeneration = true;
         config.signTextBuffering = true;
+        config.guiOptimization = true;
 
         ImmediateFlags.apply(true, config);
 
@@ -27,6 +28,7 @@ class ImmediateFlagsTest {
         assertFalse(ImmediateFlags.guiLayerLookup());
         assertFalse(ImmediateFlags.mapAtlas());
         assertFalse(ImmediateFlags.signTextBuffering());
+        assertFalse(ImmediateFlags.guiOptimization());
         assertTrue(ImmediateFlags.fontAtlasSize() == 256);
     }
 
@@ -36,11 +38,17 @@ class ImmediateFlagsTest {
         config.immediateEnabled = true;
         config.immediateBatching = true;
         config.fastTextLookup = false;
+        config.guiOptimization = false;
 
         ImmediateFlags.apply(true, config);
 
         assertTrue(ImmediateFlags.batching());
         assertFalse(ImmediateFlags.fastTextLookup());
+        assertFalse(ImmediateFlags.guiOptimization());
+
+        config.guiOptimization = true;
+        ImmediateFlags.apply(true, config);
+        assertTrue(ImmediateFlags.guiOptimization());
     }
 
     @Test
@@ -52,5 +60,6 @@ class ImmediateFlagsTest {
 
         assertFalse(ImmediateFlags.batching());
         assertFalse(ImmediateFlags.mapAtlas());
+        assertFalse(ImmediateFlags.guiOptimization());
     }
 }

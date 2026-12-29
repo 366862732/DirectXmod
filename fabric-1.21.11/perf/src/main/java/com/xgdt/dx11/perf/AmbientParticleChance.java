@@ -12,9 +12,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * animated section tick even when no particle can possibly pass its chance
  * check.</p>
  *
- * <p>Tracking the maximum probability the same way Lithium does lets the caller
- * draw one random number and skip the whole lookup when it cannot beat the best
- * particle in any biome.  Probabilities are recorded at construction time, so
+ * <p>Tracking the maximum probability lets the caller draw one random number
+ * and skip the whole lookup when it cannot beat the best particle in any
+ * biome.  Probabilities are recorded at construction time, so
  * the value only ever grows: a datapack reload that removes the highest
  * probability leaves a too-high maximum, which makes the shortcut fire less
  * often but never suppresses a particle that could have spawned.</p>

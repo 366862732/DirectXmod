@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "gl4dx11-glcompat",
+  "version": "${version}",
+  "name": "DirectXMod OpenGL compatibility layer (1.21.11)",
+  "description": "Optional compatibility layer for the gl4dx11 D3D11 backend: intercepts OpenGL calls from other mods and translates them onto the D3D11 device, including GLSL program compilation. Delete this jar to restore plain D3D11 behaviour.",
+  "authors": [
+    "xiaozi Graphics Development Team"
+  ],
+  "contact": {},
+  "license": "Apache 2.0",
+  "environment": "client",
+  "accessWidener": "glcompat.accesswidener",
+  "entrypoints": {
+    "preLaunch": [
+      "com.xgdt.dx11.glcompat.GlCompatPreLaunch"
+    ],
+    "client": [
+      "com.xgdt.dx11.glcompat.GlCompatMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "gl4dx11": ">=0.1.0"
+  }
+}

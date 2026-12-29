@@ -202,6 +202,8 @@ jobs:
           name: fabric-1.21.11-output
           path: |
             fabric-1.21.11/build/libs/*.jar
+            fabric-1.21.11/perf/build/libs/*.jar
+            fabric-1.21.11/gl-compat/build/libs/*.jar
             fabric-1.21.11/build/outputs/**/*.aar
             fabric-1.21.11/build/outputs/**/*.apk
           if-no-files-found: warn

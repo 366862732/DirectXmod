@@ -21,8 +21,7 @@ import org.spongepowered.asm.mixin.injection.At;
  * increment for every mob, every tick.</p>
  *
  * <p>{@link Breeze} is the one exception: it plays its ambient sound locally,
- * so it keeps the vanilla behaviour.  This is the same exception Lithium
- * applies.</p>
+ * so it keeps the vanilla behaviour.</p>
  */
 @Environment(EnvType.CLIENT)
 @Mixin(Mob.class)
