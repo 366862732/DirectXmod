@@ -3125,14 +3125,15 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
             default: return  4u; // fallback
         }
     };
-    UINT correctedStride = 0;
+    // Per-slot fallback strides (only used if Java sent stride <= 0).
+    std::unordered_map<int, UINT> fallbackSlotStride;
     for (const PipelineDesc::InputElement& el : desc.inputElements) {
-        DXGI_FORMAT dfmt = toDxgiVertexFormat(el.format);
         UINT sz = ordinalByteSize(el.format);
         UINT end = (UINT)el.offset + sz;
-        if (end > correctedStride) correctedStride = end;
+        UINT& best = fallbackSlotStride[el.binding];
+        if (end > best) best = end;
     }
-    if (correctedStride > 0) {
+    if (!desc.inputElements.empty()) {
         // 重新构建 inputLayout，语义名称从 semanticStore 恢复（避免悬空指针）。
         // 先清空 semanticStore 以便重新填充。
         semanticStore.clear();
@@ -3176,8 +3177,10 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
                 ie.InstanceDataStepRate = 0;
             }
             char buf[128];
+            UINT slotStride = el.stride > 0 ? (UINT)el.stride
+                : fallbackSlotStride[el.binding];
             snprintf(buf, sizeof(buf), "  loc=%d bind=%d fmt=%d off=%d stride=%d step=%d semantic=%s idx=%u\n",
-                el.location, el.binding, el.format, el.offset, correctedStride, el.stepRate,
+                el.location, el.binding, el.format, el.offset, slotStride, el.stepRate,
                 el.semanticName.empty() ? "(fallback TEXCOORD)" : el.semanticName.c_str(),
                 semanticIndex);
             inputDescStr += buf;
@@ -3230,10 +3233,15 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     pipeline->topology = desc.topology;
 
     // 记录 per-slot 修正 stride，供 setVertexBuffer 覆盖 Java 传入的错误值。
-    for (const auto& ie : inputLayout) {
-        int slot = (int)ie.InputSlot;
-        if (!pipeline->vertexStrides.count(slot) || correctedStride > pipeline->vertexStrides[slot])
-            pipeline->vertexStrides[slot] = correctedStride;
+    // Use the real per-slot stride reported by Java (VertexFormat.getVertexSize /
+    // CreateInfo vertexBuffers stride). Shaders may consume only a subset of a
+    // format (e.g. entity_shadow uses Position/Color/UV0 while ENTITY vertices
+    // are 36 bytes); deriving stride from consumed elements corrupts the draw.
+    for (const PipelineDesc::InputElement& el : desc.inputElements) {
+        int slot = (int)el.binding;
+        UINT stride = el.stride > 0 ? (UINT)el.stride : fallbackSlotStride[el.binding];
+        if (!pipeline->vertexStrides.count(slot) || stride > pipeline->vertexStrides[slot])
+            pipeline->vertexStrides[slot] = stride;
     }
 
     auto buildPso = [&](DXGI_FORMAT dsvFormat, bool depthEnable,
