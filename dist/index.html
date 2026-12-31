@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DirectXmod</title>
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <!--
+    可自定义界面：
+    - 可以直接改写 index.html / assets/style.css / assets/app.js。
+    - maven/ 与 data/releases.json 由 rebuild-maven-repo.ps1 自动生成，
+      重新生成 Maven 仓库不会覆盖这里的界面文件。
+  -->
+  <div id="app" data-custom-ui-root>
+    <header class="hero">
+      <div class="badge">DirectX 12 / Fabric</div>
+      <h1>DirectXmod</h1>
+      <p class="subtitle">Minecraft 原生 D3D12 渲染后端 · GitHub Pages Maven 仓库</p>
+    </header>
+
+    <main id="app-content">
+      <section class="panel">
+        <h2>Maven</h2>
+        <p>在 Gradle 中添加仓库并引用对应游戏版本的依赖：</p>
+        <pre><code>repositories {
+    maven { url = uri("https://366862732.github.io/DirectXmod/maven") }
+}
+
+dependencies {
+    modImplementation "com.dx12:gl4dx12:1.7-Beta+26.3"
+}</code></pre>
+        <p class="hint">也可直接下载下方 JAR 放入 <code>mods/</code> 目录。</p>
+      </section>
+
+      <section class="panel">
+        <h2>下载</h2>
+        <div id="releases" class="releases" aria-live="polite">
+          <p class="hint">正在加载版本列表……</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Maven 仓库根路径：<code>/maven/</code></span>
+      <a href="./data/releases.json">releases.json</a>
+    </footer>
+  </div>
+  <script type="module" src="./assets/app.js"></script>
+</body>
+</html>

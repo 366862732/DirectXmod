@@ -1,0 +1,107 @@
+{
+    "generatedAt":  "2026-12-31T12:30:56.3455879Z",
+    "repository":  {
+                       "baseUrl":  "https://366862732.github.io/DirectXmod/maven/",
+                       "groupId":  "com.dx12",
+                       "artifactId":  "gl4dx12"
+                   },
+    "releases":  [
+                     {
+                         "version":  "1.7-Beta+26.2",
+                         "modVersion":  "1.7-Beta",
+                         "gameVersions":  [
+                                              "26.2"
+                                          ],
+                         "groupId":  "com.dx12",
+                         "artifactId":  "gl4dx12",
+                         "maven":  {
+                                       "groupId":  "com.dx12",
+                                       "artifactId":  "gl4dx12",
+                                       "version":  "1.7-Beta+26.2",
+                                       "jarUrl":  "https://366862732.github.io/DirectXmod/maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.jar"
+                                   },
+                         "jar":  {
+                                     "fileName":  "DirectXmod-1.7-Beta-26.2.jar",
+                                     "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.2.jar",
+                                     "url":  "https://366862732.github.io/DirectXmod/1.7-Beta/DirectXmod-1.7-Beta-26.2.jar",
+                                     "mavenPath":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.jar",
+                                     "size":  1240345,
+                                     "sha256":  "738da812eb50cdc5efecbe8746af6005bc851f3f2e038accf1ea886f031b7bd5"
+                                 },
+                         "sources":  {
+                                         "fileName":  "DirectXmod-1.7-Beta-26.2-sources.jar",
+                                         "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.2-sources.jar",
+                                         "url":  "https://366862732.github.io/DirectXmod/1.7-Beta/DirectXmod-1.7-Beta-26.2-sources.jar",
+                                         "mavenPath":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2-sources.jar",
+                                         "size":  1205735,
+                                         "sha256":  "cd9f9b99a9a8824e92382633fc1f32516b22e08df6136d209711e2e7f9553303"
+                                     },
+                         "pomUrl":  "https://366862732.github.io/DirectXmod/maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.pom"
+                     },
+                     {
+                         "version":  "1.7-Beta+26.3",
+                         "modVersion":  "1.7-Beta",
+                         "gameVersions":  [
+                                              "26.3"
+                                          ],
+                         "groupId":  "com.dx12",
+                         "artifactId":  "gl4dx12",
+                         "maven":  {
+                                       "groupId":  "com.dx12",
+                                       "artifactId":  "gl4dx12",
+                                       "version":  "1.7-Beta+26.3",
+                                       "jarUrl":  "https://366862732.github.io/DirectXmod/maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.jar"
+                                   },
+                         "jar":  {
+                                     "fileName":  "DirectXmod-1.7-Beta-26.3.jar",
+                                     "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.3.jar",
+                                     "url":  "https://366862732.github.io/DirectXmod/1.7-Beta/DirectXmod-1.7-Beta-26.3.jar",
+                                     "mavenPath":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.jar",
+                                     "size":  1490191,
+                                     "sha256":  "2f505b29856e39dabcbdc1e88bf7a8da6bae66e9848eec6ddc6d997801cdde8e"
+                                 },
+                         "sources":  {
+                                         "fileName":  "DirectXmod-1.7-Beta-26.3-sources.jar",
+                                         "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.3-sources.jar",
+                                         "url":  "https://366862732.github.io/DirectXmod/1.7-Beta/DirectXmod-1.7-Beta-26.3-sources.jar",
+                                         "mavenPath":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3-sources.jar",
+                                         "size":  1414502,
+                                         "sha256":  "2849a30811f9efaabf4ca98a419f976431ebeffeac9067e16e6b0285968b9c77"
+                                     },
+                         "pomUrl":  "https://366862732.github.io/DirectXmod/maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.pom"
+                     },
+                     {
+                         "version":  "1.7-Beta+26.4",
+                         "modVersion":  "1.7-Beta",
+                         "gameVersions":  [
+                                              "26.4",
+                                              "26.4.1"
+                                          ],
+                         "groupId":  "com.dx12",
+                         "artifactId":  "gl4dx12",
+                         "maven":  {
+                                       "groupId":  "com.dx12",
+                                       "artifactId":  "gl4dx12",
+                                       "version":  "1.7-Beta+26.4",
+                                       "jarUrl":  "https://366862732.github.io/DirectXmod/maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.jar"
+                                   },
+                         "jar":  {
+                                     "fileName":  "DirectXmod-1.7-Beta-26.4~26.4.1.jar",
+                                     "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.4~26.4.1.jar",
+                                     "url":  "https://366862732.github.io/DirectXmod/1.7-Beta/DirectXmod-1.7-Beta-26.4~26.4.1.jar",
+                                     "mavenPath":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.jar",
+                                     "size":  47112003,
+                                     "sha256":  "14e0ef24f64dec7b650865e818598de4b214e5c7bd4cca3cc0e292af9848ab5f"
+                                 },
+                         "sources":  {
+                                         "fileName":  "DirectXmod-1.7-Beta-26.4~26.4.1-sources.jar",
+                                         "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.4~26.4.1-sources.jar",
+                                         "url":  "https://366862732.github.io/DirectXmod/1.7-Beta/DirectXmod-1.7-Beta-26.4~26.4.1-sources.jar",
+                                         "mavenPath":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4-sources.jar",
+                                         "size":  12113285,
+                                         "sha256":  "1af0730c45bcefdacc07fbb54e746ae62b7f9cb7ef206743a387670e84852d90"
+                                     },
+                         "pomUrl":  "https://366862732.github.io/DirectXmod/maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.pom"
+                     }
+                 ]
+}

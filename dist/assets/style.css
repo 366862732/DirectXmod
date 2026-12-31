@@ -1,0 +1,98 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b1016;
+  --panel: #111a24;
+  --border: #233244;
+  --text: #e8f1fa;
+  --muted: #8fa3b8;
+  --accent: #4fc3f7;
+  --accent-strong: #217fa8;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: radial-gradient(1100px 520px at 50% -10%, #17324a 0%, var(--bg) 62%);
+  color: var(--text);
+  font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  line-height: 1.6;
+}
+
+#app {
+  width: min(960px, calc(100% - 32px));
+  margin: 0 auto;
+  padding: 48px 0 32px;
+}
+
+.hero { text-align: center; margin-bottom: 32px; }
+.badge {
+  display: inline-block;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 13px;
+  letter-spacing: .04em;
+}
+.hero h1 { margin: 14px 0 6px; font-size: clamp(32px, 6vw, 52px); }
+.subtitle { margin: 0; color: var(--muted); }
+
+.panel {
+  margin-top: 18px;
+  padding: 20px 22px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+}
+.panel h2 { margin: 0 0 12px; font-size: 20px; }
+.hint { color: var(--muted); font-size: 14px; }
+
+pre {
+  overflow: auto;
+  margin: 12px 0;
+  padding: 14px;
+  background: #080d12;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 13px;
+}
+code { font-family: Consolas, "Cascadia Code", monospace; }
+
+.releases { display: grid; gap: 12px; }
+.release {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .025);
+}
+.release h3 { margin: 0; font-size: 16px; }
+.release .meta { color: var(--muted); font-size: 13px; }
+.release .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.btn {
+  display: inline-block;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+}
+.btn.primary { background: var(--accent-strong); border-color: var(--accent); color: #fff; }
+.btn:hover { filter: brightness(1.12); }
+
+.footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 22px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.footer a { color: var(--accent); text-decoration: none; }
