@@ -756,7 +756,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         roundedRect(graphics, x, y + 2, 24, 24, 8, alphaMul(ACCENT, 0.26f));
         roundedRect(graphics, x + 7, y + 9, 10, 10, 3, ACCENT);
         graphics.text(this.font, "DirectXmod", x + 34, y + 3, TEXT);
-        graphics.text(this.font, "26.2", x + 34, y + 14, TEXT_DIM);
+        graphics.text(this.font, "26.3", x + 34, y + 14, TEXT_DIM);
 
         boolean chinese = this.isChinese();
         int itemX = this.navX + 10;
