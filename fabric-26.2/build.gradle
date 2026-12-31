@@ -59,13 +59,35 @@ dependencies {
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
 
     implementation files('libs/modmenu-20.0.1.jar')
+
+    // Pure-Java D3D12 backend via JNA
+    implementation "net.java.dev.jna:jna:5.17.0"
+
+    testImplementation "org.junit.jupiter:junit-jupiter:5.12.2"
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher"
 }
+
+// 日志里能直接看出游戏加载的是哪一次构建。以前只能靠 jar 大小/哈希猜，
+// 出现过「改了代码、游戏里跑的还是旧 jar」而白分析半天的情况。
+def buildCommit = providers.exec {
+    commandLine 'git', 'rev-parse', '--short', 'HEAD'
+    ignoreExitValue = true
+}.standardOutput.asText.map { it.trim() }.getOrElse('unknown')
+def buildTime = new Date().format('yyyy-MM-dd HH:mm')
 
 processResources {
     inputs.property 'version', project.version
+    inputs.property 'buildCommit', buildCommit
+    inputs.property 'buildTime', buildTime
     filesMatching('fabric.mod.json') {
         expand 'version': project.version
     }
+    filesMatching('dx12-build.properties') {
+        expand 'version': project.version, buildCommit: buildCommit, buildTime: buildTime
+    }
+    // VMProtect 产物只用于本地加壳实验，不进发布 jar（否则体积从 1.4MB 涨到 4MB）。
+    exclude 'dx12_mc.vmp.dll'
+    exclude 'dx12_mc.dll.vmp'
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -76,6 +98,12 @@ java {
     withSourcesJar()
     sourceCompatibility = JavaVersion.VERSION_25
     targetCompatibility = JavaVersion.VERSION_25
+}
+
+// Enable native access for JNA on Java 26+
+tasks.withType(Test).configureEach {
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    useJUnitPlatform()
 }
 
 jar {

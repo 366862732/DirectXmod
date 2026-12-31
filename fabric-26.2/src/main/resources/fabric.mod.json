@@ -7,16 +7,19 @@
   "authors": [
     "xiaozi Graphics Development Team"
   ],
+    "contributors": [
+      "Lelouch"
+  ],
   "contact": {},
-  "license": "MIT",
+  "license": "Apache 2.0",
   "icon": "assets/dx12mod/icon.png",
   "environment": "*",
   "entrypoints": {
     "client": [
-      "com.dx12.Dx12Mod"
+      "com.xgdt.dx12.Dx12Mod"
     ],
     "modmenu": [
-      "com.dx12.ModMenuIntegration"
+      "com.xgdt.dx12.ModMenuIntegration"
     ]
   },
   "depends": {
