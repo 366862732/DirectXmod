@@ -257,7 +257,17 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         // 该 pass 无深度附件，被 P31 的 flipY 判定（usage==13 且带深度）排除，故对这两个
         // 仅用于图集烘制的管线**无条件**注入 gl_Position.y 翻转。
         boolean isAtlasBake = pipelineLocation.contains("animate_sprite");
-        boolean needsYFlip = isAtlasBake || flipY;
+        // DH 3.5.0 Blaze3D 2D 全屏后处理管线（ssao/fog/taa/apply/copy/fade/composite 等）：
+        // 顶点着色器只有单个 vec2 vPosition，并由 gl_Position=vPosition 与
+        // texCoord=vPosition*0.5+0.5 采样 RenderPearl 纹理；GL 风格的 V 轴（v=0 在下）
+        // 在 D3D12（v=0 在上）下会导致整幅画面上下翻转。翻转这些全屏 quad 的
+        // gl_Position.y，使输出目标恢复 D3D12 正向布局，后续同链路 pass 与最终合成
+        // 均保持一致。地形/通用对象等 3D 管线使用投影矩阵（或 gl_VertexIndex），
+        // 不属于单个 vPosition 输入，保持原始，不注入翻转。
+        boolean isDhBlazeFullscreen = pipelineLocation.startsWith("distanthorizons:")
+            && vertexInputNames.size() == 1
+            && "vPosition".equals(vertexInputNames.get(0));
+        boolean needsYFlip = isAtlasBake || flipY || isDhBlazeFullscreen;
         // P28 诊断：打印 pipelineLocation + flipY + needsYFlip，便于追踪注入路径（P29：仅 verbose 输出）
         if (Dx12Native.LOG_VERBOSE) {
             System.err.println("[dx12-java] [P28] " + pipelineLocation + " flipY=" + flipY + " needsYFlip=" + needsYFlip);

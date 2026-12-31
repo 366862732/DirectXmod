@@ -122,6 +122,9 @@ public class Dx12Device implements GpuDeviceBackend {
      * → flipY 管线每帧重编译（spvc + HLSL dump + D3DCompile），是低帧率主因。
      */
     private final Map<FlipYKey, Dx12CompiledRenderPipeline> pipelineCacheFlipY = new HashMap<>();
+    /** 26.3 前端 CreateInfo 管线 -> 该管线的 flipY 变体（GUI 离屏图集/PIP pass 用）。 */
+    private final Map<Dx12CompiledRenderPipeline, Dx12CompiledRenderPipeline> pipelineFlipYVariants =
+        new IdentityHashMap<>();
     private final Map<ShaderCompilationKey, Dx12IntermediaryShaderModule> shaderCache = new HashMap<>();
     @Nullable
     private Dx12ShaderCompiler glslCompiler;
@@ -265,6 +268,35 @@ public class Dx12Device implements GpuDeviceBackend {
             ignored -> this.compilePipeline(pipeline, this.defaultShaderSource, true));
     }
 
+    /**
+     * 26.3 正常渲染路径由前端 PipelineCache 调 {@link #compilePipeline(BackendRenderPipeline.CreateInfo)}
+     * 编译管线，不再经过 {@link #getOrCompilePipeline(RenderPipeline, boolean)}。
+     * GUI 离屏物品图集/PIP pass 需要独立的 flipY 变体，这里以已编译管线为键
+     * 复用已解析的 SPIR-V 模块重新生成该变体（每帧缓存，不重复编译）。
+     */
+    public Dx12CompiledRenderPipeline getOrCompileFlipYVariant(Dx12CompiledRenderPipeline base) {
+        if (base == null || !base.isValid() || base.flipYVariant) {
+            return base;
+        }
+        Dx12CompiledRenderPipeline cached = this.pipelineFlipYVariants.get(base);
+        if (cached != null) {
+            return cached;
+        }
+        Dx12CompiledRenderPipeline variant;
+        BackendRenderPipeline.CreateInfo info = base.createInfo();
+        if (info != null) {
+            variant = this.compileCreateInfoPipeline(info,
+                base.vertexShaderModule(), base.fragmentShaderModule(), true);
+        } else if (base.info() != null) {
+            variant = this.compilePipeline(base.info(), this.defaultShaderSource, true);
+        } else {
+            variant = base;
+        }
+        variant.flipYVariant = true;
+        this.pipelineFlipYVariants.put(base, variant);
+        return variant;
+    }
+
     public CompiledRenderPipeline precompilePipeline(RenderPipeline pipeline,
         @Nullable ShaderSource shaderSource) {
         ShaderSource source = shaderSource == null ? this.defaultShaderSource : shaderSource;
@@ -277,6 +309,8 @@ public class Dx12Device implements GpuDeviceBackend {
         this.pipelineCache.clear();
         this.pipelineCacheFlipY.values().forEach(Dx12CompiledRenderPipeline::close);
         this.pipelineCacheFlipY.clear();
+        this.pipelineFlipYVariants.values().forEach(Dx12CompiledRenderPipeline::close);
+        this.pipelineFlipYVariants.clear();
         this.shaderCache.values().forEach(Dx12IntermediaryShaderModule::close);
         this.shaderCache.clear();
     }
@@ -305,13 +339,14 @@ public class Dx12Device implements GpuDeviceBackend {
         }
         final Dx12IntermediaryShaderModule vertexShader = vertex;
         final Dx12IntermediaryShaderModule fragmentShader = fragment;
-        return () -> this.compileCreateInfoPipeline(info, vertexShader, fragmentShader);
+        return () -> this.compileCreateInfoPipeline(info, vertexShader, fragmentShader, false);
     }
 
     private Dx12CompiledRenderPipeline compileCreateInfoPipeline(
         BackendRenderPipeline.CreateInfo info,
         Dx12IntermediaryShaderModule vertexShader,
-        Dx12IntermediaryShaderModule fragmentShader) {
+        Dx12IntermediaryShaderModule fragmentShader,
+        boolean flipY) {
         try {
             if (vertexShader == Dx12IntermediaryShaderModule.INVALID
                 || fragmentShader == Dx12IntermediaryShaderModule.INVALID) {
@@ -330,8 +365,8 @@ public class Dx12Device implements GpuDeviceBackend {
                     type == Dx12BindGroupEntry.Type.TEXEL_BUFFER ? uniform.gpuFormat() : null));
             }
             Dx12CompiledShader compiled = this.getOrCreateCompiler()
-                .compile(info, vertexShader, fragmentShader, entries, false);
-            ByteBuffer desc = buildNativeDesc(compiled, info, entries, false);
+                .compile(info, vertexShader, fragmentShader, entries, flipY);
+            ByteBuffer desc = buildNativeDesc(compiled, info, entries, flipY);
             long handle = Dx12Native.dx12CreateGraphicsPipeline(desc);
             if (handle == 0) {
                 LOGGER.error("[dx12-java] {} COMPILE FAILED (native): dx12CreateGraphicsPipeline returned 0",

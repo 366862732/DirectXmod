@@ -67,6 +67,10 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private static final int CLOSE_SIZE = 30;
     private static final int SEARCH_HEIGHT = 30;
 
+    // 自适应虚拟画布：逻辑分辨率不足时按比例缩小整套 UI，避免高 GUI 缩放下控件拥挤/溢出。
+    private static final float MIN_VIEW_WIDTH = 720.0f;
+    private static final float MIN_VIEW_HEIGHT = 440.0f;
+
     // ---- 动画时长（150ms-300ms，easeOutCubic）----
     private static final long ANIM_FAST = 160_000_000L;
     private static final long ANIM_NORMAL = 220_000_000L;
@@ -144,6 +148,10 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     private int searchW;
     private int searchH;
 
+    private float uiScale = 1.0f;
+    private int viewWidth;
+    private int viewHeight;
+
     private int closeX;
     private int closeY;
 
@@ -176,6 +184,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     @Override
     protected void init() {
+        this.updateUiScale();
         this.clearWidgets();
         this.scroll = 0;
         this.searchFocused = false;
@@ -604,6 +613,11 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
                                    float a) {
         this.layout();
+        var rootPose = graphics.pose();
+        rootPose.pushMatrix();
+        rootPose.scale(this.uiScale, this.uiScale);
+        int viewMouseX = this.toViewX(mouseX);
+        int viewMouseY = this.toViewY(mouseY);
 
         // 两块玻璃面板：柔和投影 + 半透明渐变遮罩（不再是纯色）。
         this.drawGlassPanel(graphics, this.navX, this.navY, this.navW, this.navH,
@@ -611,17 +625,41 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
         this.drawGlassPanel(graphics, this.contentX, this.contentY, this.contentW,
             this.contentH, PANEL_TOP, PANEL_BOTTOM);
 
-        this.drawTopBar(graphics, mouseX, mouseY);
-        this.drawNav(graphics, mouseX, mouseY);
-        this.drawContent(graphics, mouseX, mouseY);
-        this.drawFooter(graphics, mouseX, mouseY);
+        this.drawTopBar(graphics, viewMouseX, viewMouseY);
+        this.drawNav(graphics, viewMouseX, viewMouseY);
+        this.drawContent(graphics, viewMouseX, viewMouseY);
+        this.drawFooter(graphics, viewMouseX, viewMouseY);
+        rootPose.popMatrix();
+    }
+
+    private void updateUiScale() {
+        if (this.width <= 0 || this.height <= 0) {
+            this.uiScale = 1.0f;
+            this.viewWidth = Math.max(1, this.width);
+            this.viewHeight = Math.max(1, this.height);
+            return;
+        }
+        float sx = this.width / MIN_VIEW_WIDTH;
+        float sy = this.height / MIN_VIEW_HEIGHT;
+        this.uiScale = Math.max(0.1f, Math.min(1.0f, Math.min(sx, sy)));
+        this.viewWidth = Math.max(1, (int) Math.ceil(this.width / this.uiScale));
+        this.viewHeight = Math.max(1, (int) Math.ceil(this.height / this.uiScale));
+    }
+
+    private int toViewX(double x) {
+        return (int) Math.round(x / this.uiScale);
+    }
+
+    private int toViewY(double y) {
+        return (int) Math.round(y / this.uiScale);
     }
 
     private void layout() {
-        this.navW = Math.clamp(this.width / 6, 140, 200);
+        this.updateUiScale();
+        this.navW = Math.clamp(this.viewWidth / 6, 140, 200);
         this.navX = MARGIN;
         this.navY = MARGIN;
-        this.navH = Math.max(60, this.height - 2 * MARGIN);
+        this.navH = Math.max(60, this.viewHeight - 2 * MARGIN);
 
         this.searchX = this.navX + PANEL_PADDING;
         this.searchW = Math.max(60, this.navW - 2 * PANEL_PADDING);
@@ -630,8 +668,8 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
         this.contentX = this.navX + this.navW + PANEL_GAP;
         this.contentY = MARGIN;
-        this.contentW = Math.max(160, this.width - this.contentX - MARGIN);
-        this.contentH = Math.max(80, this.height - 2 * MARGIN);
+        this.contentW = Math.max(160, this.viewWidth - this.contentX - MARGIN);
+        this.contentH = Math.max(80, this.viewHeight - 2 * MARGIN);
         this.listBottom = this.contentY + this.contentH - PANEL_PADDING - BUTTON_HEIGHT - 14;
 
         this.closeX = this.contentX + this.contentW - PANEL_PADDING - CLOSE_SIZE;
@@ -1354,8 +1392,8 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-        double mx = event.x();
-        double my = event.y();
+        double mx = event.x() / this.uiScale;
+        double my = event.y() / this.uiScale;
         if (event.button() != 1) {
             return super.mouseClicked(event, doubleClick);
         }
@@ -1438,7 +1476,7 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
         if (this.draggingRow != null && event.button() == 1) {
-            this.draggingRow.setValueFromMouse(event.x());
+            this.draggingRow.setValueFromMouse(event.x() / this.uiScale);
             return true;
         }
         return super.mouseDragged(event, dx, dy);
@@ -1456,8 +1494,10 @@ public class Dx12VideoSettingsScreen extends VideoSettingsScreen {
 
     @Override
     public boolean mouseScrolled(double x, double y, double scrollX, double scrollY) {
-        if (x >= this.contentX && x < this.contentX + this.contentW
-            && y >= this.contentY && y < this.contentY + this.contentH) {
+        double vx = x / this.uiScale;
+        double vy = y / this.uiScale;
+        if (vx >= this.contentX && vx < this.contentX + this.contentW
+            && vy >= this.contentY && vy < this.contentY + this.contentH) {
             this.scroll = Math.clamp(this.scroll - (int) Math.signum(scrollY) * ROW_PITCH,
                 0, this.maxScroll);
             return true;

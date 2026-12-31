@@ -3119,11 +3119,14 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         }
     };
     UINT correctedStride = 0;
+    UINT correctedStrideBySlot[16] = {};
     for (const PipelineDesc::InputElement& el : desc.inputElements) {
         DXGI_FORMAT dfmt = toDxgiVertexFormat(el.format);
         UINT sz = ordinalByteSize(el.format);
         UINT end = (UINT)el.offset + sz;
         if (end > correctedStride) correctedStride = end;
+        if (el.binding >= 0 && el.binding < 16 && end > correctedStrideBySlot[el.binding])
+            correctedStrideBySlot[el.binding] = end;
     }
     if (correctedStride > 0) {
         // 重新构建 inputLayout，语义名称从 semanticStore 恢复（避免悬空指针）。
@@ -3169,8 +3172,10 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
                 ie.InstanceDataStepRate = 0;
             }
             char buf[128];
+            UINT slotStride = (el.binding >= 0 && el.binding < 16)
+                ? correctedStrideBySlot[el.binding] : correctedStride;
             snprintf(buf, sizeof(buf), "  loc=%d bind=%d fmt=%d off=%d stride=%d step=%d semantic=%s idx=%u\n",
-                el.location, el.binding, el.format, el.offset, correctedStride, el.stepRate,
+                el.location, el.binding, el.format, el.offset, slotStride, el.stepRate,
                 el.semanticName.empty() ? "(fallback TEXCOORD)" : el.semanticName.c_str(),
                 semanticIndex);
             inputDescStr += buf;
@@ -3225,8 +3230,10 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     // 记录 per-slot 修正 stride，供 setVertexBuffer 覆盖 Java 传入的错误值。
     for (const auto& ie : inputLayout) {
         int slot = (int)ie.InputSlot;
-        if (!pipeline->vertexStrides.count(slot) || correctedStride > pipeline->vertexStrides[slot])
-            pipeline->vertexStrides[slot] = correctedStride;
+        UINT slotStride = (slot >= 0 && slot < 16 && correctedStrideBySlot[slot] > 0)
+            ? correctedStrideBySlot[slot] : correctedStride;
+        if (!pipeline->vertexStrides.count(slot) || slotStride > pipeline->vertexStrides[slot])
+            pipeline->vertexStrides[slot] = slotStride;
     }
 
     auto buildPso = [&](DXGI_FORMAT dsvFormat, bool depthEnable,

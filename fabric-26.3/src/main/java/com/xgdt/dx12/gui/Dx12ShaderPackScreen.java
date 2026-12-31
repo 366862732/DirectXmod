@@ -41,6 +41,14 @@ public class Dx12ShaderPackScreen extends Screen {
     private static final int ROW_BG_HOVER = 0xE0000000;
     private static final int FIELD_BORDER = 0x30FFFFFF;
 
+    // 自适应虚拟画布：逻辑分辨率不足时按比例缩小整套 UI，避免高 GUI 缩放下控件拥挤/溢出。
+    private static final float MIN_VIEW_WIDTH = 720.0f;
+    private static final float MIN_VIEW_HEIGHT = 440.0f;
+
+    private float uiScale = 1.0f;
+    private int viewWidth;
+    private int viewHeight;
+
     private final Screen parent;
     private final ShaderPackManager manager = ShaderPackManager.getInstance();
 
@@ -90,6 +98,7 @@ public class Dx12ShaderPackScreen extends Screen {
 
     @Override
     protected void init() {
+        this.updateUiScale();
         try {
             Files.createDirectories(this.manager.directory());
         } catch (Exception ignored) {
@@ -119,9 +128,14 @@ public class Dx12ShaderPackScreen extends Screen {
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY,
                                    float a) {
         this.layout();
+        var rootPose = graphics.pose();
+        rootPose.pushMatrix();
+        rootPose.scale(this.uiScale, this.uiScale);
+        int viewMouseX = this.toViewX(mouseX);
+        int viewMouseY = this.toViewY(mouseY);
 
-        graphics.fill(0, 0, this.width, TOP_BAR_HEIGHT, 0x90000000);
-        graphics.fill(0, TOP_BAR_HEIGHT - 1, this.width, TOP_BAR_HEIGHT, 0x30FFFFFF);
+        graphics.fill(0, 0, this.viewWidth, TOP_BAR_HEIGHT, 0x90000000);
+        graphics.fill(0, TOP_BAR_HEIGHT - 1, this.viewWidth, TOP_BAR_HEIGHT, 0x30FFFFFF);
 
         boolean chinese = this.isChinese();
         graphics.text(this.font, chinese ? "光影包" : "Shader Packs", 10, 10, TEXT);
@@ -130,7 +144,7 @@ public class Dx12ShaderPackScreen extends Screen {
         graphics.text(this.font, backendLabel,
             this.closeX - 10 - this.font.width(backendLabel), 10, ACCENT);
 
-        int color = this.isInside(mouseX, mouseY, this.closeX - 3, this.closeY - 2, 14, 14)
+        int color = this.isInside(viewMouseX, viewMouseY, this.closeX - 3, this.closeY - 2, 14, 14)
             ? TEXT : TEXT_DIM;
         for (int i = 0; i < 8; i++) {
             graphics.fill(this.closeX + i, this.closeY + i, this.closeX + i + 1,
@@ -139,32 +153,56 @@ public class Dx12ShaderPackScreen extends Screen {
                 this.closeY + i + 1, color);
         }
 
-        this.drawPacks(graphics, mouseX, mouseY, chinese);
-        this.drawSettings(graphics, mouseX, mouseY, chinese);
-        this.drawFooter(graphics, mouseX, mouseY, chinese);
+        this.drawPacks(graphics, viewMouseX, viewMouseY, chinese);
+        this.drawSettings(graphics, viewMouseX, viewMouseY, chinese);
+        this.drawFooter(graphics, viewMouseX, viewMouseY, chinese);
+        rootPose.popMatrix();
+    }
+
+    private void updateUiScale() {
+        if (this.width <= 0 || this.height <= 0) {
+            this.uiScale = 1.0f;
+            this.viewWidth = Math.max(1, this.width);
+            this.viewHeight = Math.max(1, this.height);
+            return;
+        }
+        float sx = this.width / MIN_VIEW_WIDTH;
+        float sy = this.height / MIN_VIEW_HEIGHT;
+        this.uiScale = Math.max(0.1f, Math.min(1.0f, Math.min(sx, sy)));
+        this.viewWidth = Math.max(1, (int) Math.ceil(this.width / this.uiScale));
+        this.viewHeight = Math.max(1, (int) Math.ceil(this.height / this.uiScale));
+    }
+
+    private int toViewX(double x) {
+        return (int) Math.round(x / this.uiScale);
+    }
+
+    private int toViewY(double y) {
+        return (int) Math.round(y / this.uiScale);
     }
 
     private void layout() {
-        this.closeX = this.width - 22;
+        this.updateUiScale();
+        this.closeX = this.viewWidth - 22;
         this.closeY = 7;
 
         int footerHeight = 26;
         int contentTop = TOP_BAR_HEIGHT + 6;
-        int contentHeight = Math.max(40, this.height - contentTop - footerHeight);
+        int contentHeight = Math.max(40, this.viewHeight - contentTop - footerHeight);
         this.listX = 8;
         this.listY = contentTop;
-        this.listW = Math.clamp(this.width / 4, 130, 220);
+        this.listW = Math.clamp(this.viewWidth / 4, 130, 220);
         this.listH = contentHeight;
 
         this.settingsX = this.listX + this.listW + 8;
         this.settingsY = contentTop;
-        this.settingsW = Math.max(120, this.width - this.settingsX - 8);
+        this.settingsW = Math.max(120, this.viewWidth - this.settingsX - 8);
         this.settingsH = contentHeight;
 
         int buttonH = 18;
-        int footerY = this.height - 6 - buttonH;
+        int footerY = this.viewHeight - 6 - buttonH;
         this.doneW = this.font.width(CommonComponents.GUI_DONE) + 18;
-        this.doneX = this.width - 8 - this.doneW;
+        this.doneX = this.viewWidth - 8 - this.doneW;
         this.doneY = footerY;
         this.doneH = buttonH;
         this.folderW = this.font.width(this.tr("打开文件夹", "Open Folder")) + 18;
@@ -420,8 +458,8 @@ public class Dx12ShaderPackScreen extends Screen {
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-        double mx = event.x();
-        double my = event.y();
+        double mx = event.x() / this.uiScale;
+        double my = event.y() / this.uiScale;
         if (event.button() != 1) {
             return super.mouseClicked(event, doubleClick);
         }
@@ -515,7 +553,7 @@ public class Dx12ShaderPackScreen extends Screen {
     public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
         if (this.draggingSetting >= 0 && event.button() == 1
             && this.draggingSetting < this.settings.size()) {
-            this.applySlider(this.settings.get(this.draggingSetting), event.x());
+            this.applySlider(this.settings.get(this.draggingSetting), event.x() / this.uiScale);
             return true;
         }
         return super.mouseDragged(event, dx, dy);
@@ -533,13 +571,15 @@ public class Dx12ShaderPackScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double x, double y, double scrollX, double scrollY) {
+        double vx = x / this.uiScale;
+        double vy = y / this.uiScale;
         int delta = (int) Math.signum(scrollY);
-        if (this.isInside(x, y, this.listX, this.listY, this.listW, this.listH)) {
+        if (this.isInside(vx, vy, this.listX, this.listY, this.listW, this.listH)) {
             this.packScroll = Math.clamp(this.packScroll - delta * PACK_ROW_HEIGHT,
                 0, this.packMaxScroll);
             return true;
         }
-        if (this.isInside(x, y, this.settingsX, this.settingsY, this.settingsW,
+        if (this.isInside(vx, vy, this.settingsX, this.settingsY, this.settingsW,
             this.settingsH)) {
             this.settingScroll = Math.clamp(this.settingScroll - delta * SETTING_ROW_HEIGHT,
                 0, this.settingMaxScroll);

@@ -62,6 +62,16 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
     private int pushedDebugGroups = 0;
 
     private @Nullable Dx12CompiledRenderPipeline pipeline;
+    /**
+     * 延迟解析 stride 的顶点缓冲槽位。
+     *
+     * <p>RenderPearl 的 {@code RenderPass.setVertexBuffer} 允许在 {@code setPipeline}
+     * 之前调用（Vulkan 后端直接 {@code vkCmdBindVertexBuffers}，顶点步长在绘制时由
+     * 管线决定；Distant Horizons 的 Blaze3D 渲染器正是先 setVertexBuffer 再
+     * setPipeline）。D3D12 的 {@code IASetVertexBuffers} 必须在绑定时提供 stride，
+     * 因此这里缓存已绑定的顶点缓冲，等管线确定后再下发 native。
+     */
+    private final GpuBufferSlice[] vertexBuffers = new GpuBufferSlice[16];
     private boolean anyDescriptorDirty = false;
     private IndexType indexType = IndexType.INT;
     private @Nullable GpuBufferSlice pushConstantSlice;
@@ -216,6 +226,13 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
         }
         if (!ok) {
             throw new IllegalStateException("dx12SetPipeline failed for " + compiled.name());
+        }
+        // setPipeline 之前绑定的顶点缓冲现在才能按本管线的顶点格式解析 stride。
+        for (int slot = 0; slot < this.vertexBuffers.length; slot++) {
+            GpuBufferSlice vb = this.vertexBuffers[slot];
+            if (vb != null) {
+                applyVertexBuffer(slot, vb, compiled);
+            }
         }
     }
 
@@ -500,13 +517,32 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
         if ((buffer.usage() & USAGE_VERTEX) == 0) {
             throw new IllegalStateException("Vertex buffer at slot " + slot + " doesn't have GpuBuffer.USAGE_VERTEX flag!");
         }
+        if (slot < 0 || slot >= this.vertexBuffers.length) {
+            throw new IllegalArgumentException("Vertex buffer slot out of range: " + slot);
+        }
+        this.vertexBuffers[slot] = vertexBuffer;
         Dx12CompiledRenderPipeline pipeline = this.pipeline;
-        int stride = pipeline != null ? pipeline.vertexStride(slot) : 0;
+        if (pipeline != null) {
+            applyVertexBuffer(slot, vertexBuffer, pipeline);
+        }
+    }
+
+    /**
+     * 把缓存的顶点缓冲按管线步长下发给 D3D12。
+     *
+     * <p>管线未在对应槽位声明顶点格式时（例如只靠 {@code SV_VertexID} 的全屏
+     * blit 管线），绑定顶点缓冲在 Vulkan/OpenGL 下是合法的空操作，D3D12 则
+     * 无需（也无法）为它提供 stride，直接跳过即可。
+     */
+    private void applyVertexBuffer(int slot, GpuBufferSlice vertexBuffer,
+        Dx12CompiledRenderPipeline pipeline) {
+        GpuBuffer buffer = vertexBuffer.buffer();
+        if (buffer.isClosed()) {
+            throw new IllegalStateException("Vertex buffer at slot " + slot + " has been closed!");
+        }
+        int stride = pipeline.vertexStride(slot);
         if (stride == 0) {
-            throw new IllegalStateException(
-                "setVertexBuffer: cannot derive stride for slot " + slot
-                + " (pipeline=" + (pipeline != null ? pipeline.name() : "null")
-                + "), vertexFormatBindings is empty or slot out of range");
+            return;
         }
         // P22 诊断：记录顶点缓冲大小，用于排查 SizeInBytes 不足问题（P29：仅 verbose）
         if (Dx12Native.LOG_VERBOSE) {
@@ -515,7 +551,7 @@ public class Dx12RenderPassBackend implements RenderPassBackend {
             long vbRemaining = bufSize - vbOffset;
             System.err.printf("[dx12-java] setVB slot=%d stride=%d bufSize=%d offset=%d remaining=%d pipeline=%s%n",
                 slot, stride, (int)bufSize, (int)vbOffset, (int)vbRemaining,
-                pipeline != null ? pipeline.name() : "null");
+                pipeline.name());
             System.err.flush();
         }
         if (!Dx12Native.dx12SetVertexBuffer(this.ctx, slot,
