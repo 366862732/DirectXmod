@@ -72,8 +72,9 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
     // is the submitGeneration in which the copy was recorded; the matching fence
     // must only complete after a later submit (the one that includes the copy).
     private final ArrayDeque<Long> dx12$screenshotCopyGenerations = new ArrayDeque<>();
-    private long dx12$lastSubmittedGeneration = -1L;
-    private long dx12$lastSubmittedTarget = -1L;
+    private record SubmittedFence(long generation, long target) {
+    }
+    private final ArrayDeque<SubmittedFence> dx12$submittedFences = new ArrayDeque<>();
     /** P27：图集合成 pass 结束后 dump 图集纹理（定位按钮纹理错乱）。 */
     private static final int MAX_ATLAS_DUMPS = 14;
     private static final java.util.Set<Long> gDumpedAtlas = new java.util.HashSet<>();
@@ -613,26 +614,32 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
             final long copyGeneration = shotCopyGen;
             return new GpuFence() {
                 private boolean completed;
+                private long resolvedTarget = -1L;
 
                 @Override
                 public boolean awaitCompletion(long timeoutMs) {
                     if (this.completed) {
                         return true;
                     }
-                    // The copy is in an open command list; it is not submitted yet
-                    // until submit() advances submitGeneration past copyGeneration.
-                    if (dx12$lastSubmittedGeneration <= copyGeneration) {
-                        return false;
-                    }
-                    long target = dx12$lastSubmittedTarget;
-                    if (target <= 0L) {
-                        return false;
+                    // Pin the exact submit that first follows the copy's generation.
+                    // Do not keep chasing the newest frame's fence: under GPU load that
+                    // would make awaitCompletion(0) miss forever until a hitch occurs.
+                    if (this.resolvedTarget <= 0L) {
+                        for (SubmittedFence f : dx12$submittedFences) {
+                            if (f.generation() > copyGeneration) {
+                                this.resolvedTarget = f.target();
+                                break;
+                            }
+                        }
+                        if (this.resolvedTarget <= 0L) {
+                            return false;
+                        }
                     }
                     long timeoutNs = timeoutMs > Long.MAX_VALUE / 1_000_000L
                         ? Long.MAX_VALUE
                         : timeoutMs * 1_000_000L;
                     this.completed = Dx12Native.dx12WaitForFence(
-                        Dx12CommandEncoderBackend.this.ctx, target, timeoutNs);
+                        Dx12CommandEncoderBackend.this.ctx, this.resolvedTarget, timeoutNs);
                     return this.completed;
                 }
 
@@ -707,8 +714,11 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         long fenceBefore = Dx12Native.dx12GetFenceValue(this.ctx);
         // This submit closes the currently open list (which contains any pending
         // screenshot copy) and advances submitFence to fenceBefore + 1.
-        this.dx12$lastSubmittedGeneration = this.submitGeneration;
-        this.dx12$lastSubmittedTarget = fenceBefore + 1L;
+        this.dx12$submittedFences.addLast(
+            new SubmittedFence(this.submitGeneration, fenceBefore + 1L));
+        while (this.dx12$submittedFences.size() > 256) {
+            this.dx12$submittedFences.removeFirst();
+        }
 
         // 步骤 2：请求渲染线程开始新帧
         boolean asyncStarted = Dx12Native.dx12AsyncRenderBeginFrame(this.ctx);

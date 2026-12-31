@@ -2775,9 +2775,13 @@ D3D12_COMPARISON_FUNC toD3d12Compare(uint8_t c) {
 // MC PrimitiveTopology ordinal -> D3D12_PRIMITIVE_TOPOLOGY_TYPE
 D3D12_PRIMITIVE_TOPOLOGY_TYPE toTopologyType(int t) {
     switch (t) {
-        case 0: case 1: case 2: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;   // LINES/DEBUG_LINES/DEBUG_LINE_STRIP
-        case 3: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;                  // POINTS
-        default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;              // TRIANGLES/STRIP/FAN/QUADS
+        // RenderPearl LINES (0) is MC's screen-space line shader: each line is
+        // expanded into a quad and drawn with generated triangle-list indices
+        // (official Vulkan maps it to VK_TRIANGLE_LIST as well).
+        case 0: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;              // LINES (quad-expanded triangles)
+        case 1: case 2: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;          // DEBUG_LINES/DEBUG_LINE_STRIP
+        case 3: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;                 // POINTS
+        default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;             // TRIANGLES/STRIP/FAN/QUADS
     }
 }
 
@@ -2786,7 +2790,10 @@ D3D12_PRIMITIVE_TOPOLOGY_TYPE toTopologyType(int t) {
 // 否则 GPU 丢弃全部图元（纯 clear 色黑屏根因）。QUADS 无原生支持，回退 TRIANGLELIST。
 D3D12_PRIMITIVE_TOPOLOGY toPrimitiveTopology(int t) {
     switch (t) {
-        case 0: case 1: return D3D_PRIMITIVE_TOPOLOGY_LINELIST;     // LINES/DEBUG_LINES
+        // Match official VulkanConst.toVk: LINES is drawn as indexed triangles
+        // (the line shader expands quads; RenderSystem supplies quad indices).
+        case 0: return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;         // LINES (quad-expanded)
+        case 1: return D3D_PRIMITIVE_TOPOLOGY_LINELIST;             // DEBUG_LINES
         case 2: return D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;            // DEBUG_LINE_STRIP
         case 3: return D3D_PRIMITIVE_TOPOLOGY_POINTLIST;            // POINTS
         case 5: return D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;        // TRIANGLE_STRIP
