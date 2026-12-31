@@ -1,0 +1,401 @@
+{
+    "generatedAt":  "2026-12-31T12:47:32.3504467Z",
+    "files":  [
+                  {
+                      "path":  "1.7-Beta/artifacts/dx12_mc-26.3.dll",
+                      "name":  "dx12_mc-26.3.dll",
+                      "size":  507904,
+                      "modified":  "2026-12-31T02:51:44.0000000Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/dx12_mc-26.3.vmp.dll",
+                      "name":  "dx12_mc-26.3.vmp.dll",
+                      "size":  2852352,
+                      "modified":  "2026-12-31T11:17:51.5873428Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/dx12_mc-26.4.dll",
+                      "name":  "dx12_mc-26.4.dll",
+                      "size":  588800,
+                      "modified":  "2026-12-31T02:52:24.0000000Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/dx12_mc-26.4.vmp.dll",
+                      "name":  "dx12_mc-26.4.vmp.dll",
+                      "size":  3106816,
+                      "modified":  "2026-12-31T11:19:34.4323207Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/dx12-native-26.3.zip",
+                      "name":  "dx12-native-26.3.zip",
+                      "size":  230681,
+                      "modified":  "2026-12-31T10:56:55.3948844Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/dx12-native-26.3-lib.zip",
+                      "name":  "dx12-native-26.3-lib.zip",
+                      "size":  12676,
+                      "modified":  "2026-12-31T10:57:04.3992335Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/dx12-native-26.4.zip",
+                      "name":  "dx12-native-26.4.zip",
+                      "size":  265642,
+                      "modified":  "2026-12-31T10:57:26.8511717Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/dx12-native-26.4-lib.zip",
+                      "name":  "dx12-native-26.4-lib.zip",
+                      "size":  13636,
+                      "modified":  "2026-12-31T10:57:28.5752527Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/gl4dx12-26.3.zip",
+                      "name":  "gl4dx12-26.3.zip",
+                      "size":  2875841,
+                      "modified":  "2026-12-31T10:57:10.5887011Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/artifacts/gl4dx12-26.4.zip",
+                      "name":  "gl4dx12-26.4.zip",
+                      "size":  59050916,
+                      "modified":  "2026-12-31T10:58:47.7033173Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.2.jar",
+                      "name":  "DirectXmod-1.7-Beta-26.2.jar",
+                      "size":  1240345,
+                      "modified":  "2026-12-26T06:13:44.3450879Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.2-sources.jar",
+                      "name":  "DirectXmod-1.7-Beta-26.2-sources.jar",
+                      "size":  1205735,
+                      "modified":  "2026-12-26T06:13:44.3425245Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.3.jar",
+                      "name":  "DirectXmod-1.7-Beta-26.3.jar",
+                      "size":  1490191,
+                      "modified":  "2026-12-31T02:53:10.0000000Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.3-sources.jar",
+                      "name":  "DirectXmod-1.7-Beta-26.3-sources.jar",
+                      "size":  1414502,
+                      "modified":  "2026-12-31T02:53:10.0000000Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.4~26.4.1.jar",
+                      "name":  "DirectXmod-1.7-Beta-26.4~26.4.1.jar",
+                      "size":  47112003,
+                      "modified":  "2026-12-31T02:54:34.0000000Z"
+                  },
+                  {
+                      "path":  "1.7-Beta/DirectXmod-1.7-Beta-26.4~26.4.1-sources.jar",
+                      "name":  "DirectXmod-1.7-Beta-26.4~26.4.1-sources.jar",
+                      "size":  12113285,
+                      "modified":  "2026-12-31T02:54:36.0000000Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.jar",
+                      "name":  "gl4dx12-1.7-Beta+26.2.jar",
+                      "size":  1240345,
+                      "modified":  "2026-12-26T06:13:44.3450879Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.jar.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.2.jar.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:32.2679016Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.jar.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.2.jar.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:32.2768275Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.jar.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.2.jar.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:32.2841390Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.jar.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.2.jar.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:32.2917255Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.pom",
+                      "name":  "gl4dx12-1.7-Beta+26.2.pom",
+                      "size":  524,
+                      "modified":  "2026-12-31T12:47:32.3286379Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.pom.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.2.pom.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:32.3312597Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.pom.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.2.pom.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:32.3332787Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.pom.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.2.pom.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:32.3363062Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2.pom.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.2.pom.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:32.3378729Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2-sources.jar",
+                      "name":  "gl4dx12-1.7-Beta+26.2-sources.jar",
+                      "size":  1205735,
+                      "modified":  "2026-12-26T06:13:44.3425245Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2-sources.jar.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.2-sources.jar.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:32.3024851Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2-sources.jar.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.2-sources.jar.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:32.3107636Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2-sources.jar.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.2-sources.jar.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:32.3175716Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.2/gl4dx12-1.7-Beta+26.2-sources.jar.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.2-sources.jar.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:32.3256150Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.jar",
+                      "name":  "gl4dx12-1.7-Beta+26.3.jar",
+                      "size":  1490191,
+                      "modified":  "2026-12-31T02:53:10.0000000Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.jar.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.3.jar.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:32.1497409Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.jar.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.3.jar.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:32.1578529Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.jar.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.3.jar.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:32.1660998Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.jar.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.3.jar.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:32.1767787Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.pom",
+                      "name":  "gl4dx12-1.7-Beta+26.3.pom",
+                      "size":  524,
+                      "modified":  "2026-12-31T12:47:32.2384098Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.pom.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.3.pom.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:32.2409147Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.pom.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.3.pom.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:32.2429370Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.pom.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.3.pom.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:32.2444529Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3.pom.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.3.pom.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:32.2464610Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3-sources.jar",
+                      "name":  "gl4dx12-1.7-Beta+26.3-sources.jar",
+                      "size":  1414502,
+                      "modified":  "2026-12-31T02:53:10.0000000Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3-sources.jar.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.3-sources.jar.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:32.1909014Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3-sources.jar.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.3-sources.jar.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:32.1993249Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3-sources.jar.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.3-sources.jar.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:32.2066842Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.3/gl4dx12-1.7-Beta+26.3-sources.jar.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.3-sources.jar.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:32.2364162Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.jar",
+                      "name":  "gl4dx12-1.7-Beta+26.4.jar",
+                      "size":  47112003,
+                      "modified":  "2026-12-31T02:54:34.0000000Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.jar.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.4.jar.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:31.0631306Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.jar.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.4.jar.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:31.2553685Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.jar.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.4.jar.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:31.3987298Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.jar.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.4.jar.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:31.6501498Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.pom",
+                      "name":  "gl4dx12-1.7-Beta+26.4.pom",
+                      "size":  533,
+                      "modified":  "2026-12-31T12:47:31.9145640Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.pom.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.4.pom.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:31.9180570Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.pom.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.4.pom.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:31.9215686Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.pom.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.4.pom.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:31.9245588Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4.pom.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.4.pom.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:31.9277280Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4-sources.jar",
+                      "name":  "gl4dx12-1.7-Beta+26.4-sources.jar",
+                      "size":  12113285,
+                      "modified":  "2026-12-31T02:54:36.0000000Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4-sources.jar.md5",
+                      "name":  "gl4dx12-1.7-Beta+26.4-sources.jar.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:31.7180483Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4-sources.jar.sha1",
+                      "name":  "gl4dx12-1.7-Beta+26.4-sources.jar.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:31.7745307Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4-sources.jar.sha256",
+                      "name":  "gl4dx12-1.7-Beta+26.4-sources.jar.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:31.8132552Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/1.7-Beta+26.4/gl4dx12-1.7-Beta+26.4-sources.jar.sha512",
+                      "name":  "gl4dx12-1.7-Beta+26.4-sources.jar.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:31.8776422Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/maven-metadata.xml",
+                      "name":  "maven-metadata.xml",
+                      "size":  423,
+                      "modified":  "2026-12-31T12:47:32.3748659Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/maven-metadata.xml.md5",
+                      "name":  "maven-metadata.xml.md5",
+                      "size":  32,
+                      "modified":  "2026-12-31T12:47:32.3780451Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/maven-metadata.xml.sha1",
+                      "name":  "maven-metadata.xml.sha1",
+                      "size":  40,
+                      "modified":  "2026-12-31T12:47:32.3795485Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/maven-metadata.xml.sha256",
+                      "name":  "maven-metadata.xml.sha256",
+                      "size":  64,
+                      "modified":  "2026-12-31T12:47:32.3826009Z"
+                  },
+                  {
+                      "path":  "maven/com/dx12/gl4dx12/maven-metadata.xml.sha512",
+                      "name":  "maven-metadata.xml.sha512",
+                      "size":  128,
+                      "modified":  "2026-12-31T12:47:32.3841056Z"
+                  }
+              ]
+}

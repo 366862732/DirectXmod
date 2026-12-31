@@ -91,3 +91,8 @@ blaze3d/
 !fabric-1.21.11/gl-compat/src/test/java/com/mojang/blaze3d/**
 /Eclipse-Shader-Unstable/
 /Eclipse-Shader-Unstable/
+
+# GitHub Pages publishing files under dist/
+!dist/rebuild-maven-repo.ps1
+!dist/licenses/*.txt
+!dist/assets/facion.png

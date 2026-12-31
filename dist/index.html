@@ -3,50 +3,184 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DirectXmod</title>
+  <title>DirectXmod Repository</title>
+  <meta name="description" content="DirectXmod Minecraft 原生 DirectX 12 渲染后端 Maven 仓库">
+  <link rel="icon" type="image/png" href="./assets/facion.png">
+  <script>
+    // 尽早应用主题，避免页面闪烁（与 assets/app.js 共用 theme-mode 存储键）
+    (function () {
+      try {
+        var mode = localStorage.getItem('theme-mode') || 'auto';
+        var dark = mode === 'dark' || (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        if (dark) document.documentElement.classList.add('dark');
+      } catch (error) {}
+    })();
+  </script>
   <link rel="stylesheet" href="./assets/style.css">
 </head>
 <body>
   <!--
-    可自定义界面：
-    - 可以直接改写 index.html / assets/style.css / assets/app.js。
-    - maven/ 与 data/releases.json 由 rebuild-maven-repo.ps1 自动生成，
-      重新生成 Maven 仓库不会覆盖这里的界面文件。
+    可自定义界面（重新生成 Maven 仓库不会覆盖以下文件）：
+      - index.html          页面结构
+      - assets/config.js    标题、简介、链接、Logo、Maven 坐标
+      - assets/style.css    颜色变量与样式
+      - assets/app.js       文件浏览器、代码片段、主题切换逻辑
+      - assets/facion.png   Logo 图片
+    主界面布局参考 Reposilite 前端（Apache-2.0），详见 THIRD-PARTY-NOTICES.md。
   -->
-  <div id="app" data-custom-ui-root>
-    <header class="hero">
-      <div class="badge">DirectX 12 / Fabric</div>
-      <h1>DirectXmod</h1>
-      <p class="subtitle">Minecraft 原生 D3D12 渲染后端 · GitHub Pages Maven 仓库</p>
-    </header>
+  <div class="site-shell">
+    <header class="site-header">
+      <div class="container header-row">
+        <a class="site-title" id="site-title" href="#/">DirectXmod Repository</a>
+        <nav class="header-actions" aria-label="链接与显示设置">
+          <a class="pill-button" id="top-action" href="https://github.com/366862732/DirectXmod" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <button class="pill-icon-button theme-toggle" id="theme-toggle" type="button" aria-label="切换主题" title="切换主题">
+            <span class="theme-letter" id="theme-auto" aria-hidden="true">A</span>
+            <svg id="theme-sun" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+              <path d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"/>
+            </svg>
+            <svg id="theme-moon" class="icon theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+              <path d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"/>
+            </svg>
+          </button>
+        </nav>
+      </div>
 
-    <main id="app-content">
-      <section class="panel">
-        <h2>Maven</h2>
-        <p>在 Gradle 中添加仓库并引用对应游戏版本的依赖：</p>
-        <pre><code>repositories {
-    maven { url = uri("https://366862732.github.io/DirectXmod/maven") }
-}
-
-dependencies {
-    modImplementation "com.dx12:gl4dx12:1.7-Beta+26.3"
-}</code></pre>
-        <p class="hint">也可直接下载下方 JAR 放入 <code>mods/</code> 目录。</p>
-      </section>
-
-      <section class="panel">
-        <h2>下载</h2>
-        <div id="releases" class="releases" aria-live="polite">
-          <p class="hint">正在加载版本列表……</p>
+      <section class="container hero" aria-label="项目信息">
+        <div class="hero-logo-wrap">
+          <img class="hero-logo" id="hero-logo" src="./assets/facion.png" alt="DirectXmod logo" width="140" height="140">
+        </div>
+        <div class="hero-copy">
+          <div class="hero-description" id="hero-description">Minecraft 原生 DirectX 12 渲染后端 · 支持 1.21.11 / 26.2 / 26.3 / 26.4 / 26.4.1</div>
+          <div class="hero-link-row">
+            <svg class="icon globe-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.055 11H5a2 2 0 012 2v1a2 2 0 002 2 2 2 0 012 2v2.945M8 3.935V5.5A2.5 2.5 0 0010.5 8h.5a2 2 0 012 2 2 2 0 104 0 2 2 0 012-2h1.064M15 20.488V18a2 2 0 012-2h3.064M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
+            </svg>
+            <a class="hero-link" id="hero-link" href="https://github.com/366862732/DirectXmod" target="_blank" rel="noopener noreferrer">github.com/366862732/DirectXmod</a>
+          </div>
         </div>
       </section>
+    </header>
+
+    <main class="main-content" id="main-content">
+      <div class="container">
+        <div class="tabs" role="tablist" aria-label="Main views">
+          <button class="tab is-active" id="tab-overview" type="button" role="tab" aria-selected="true" aria-controls="overview-panel">Overview</button>
+        </div>
+
+        <div id="overview-panel" role="tabpanel" aria-labelledby="tab-overview">
+          <div class="overview-layout">
+            <aside class="snippets-aside" aria-label="Repository snippets">
+              <section class="snippet-card" id="snippet-card" aria-labelledby="snippet-card-title">
+                <div class="snippet-header">
+                  <h2 id="snippet-card-title">Repository details</h2>
+                </div>
+
+                <div class="snippet-tabs" id="snippet-tabs" role="tablist" aria-label="Snippet format"></div>
+
+                <div class="snippet-mobile" id="snippet-mobile">
+                  <button class="snippet-mobile-toggle" id="snippet-mobile-toggle" type="button" aria-expanded="false" aria-controls="snippet-mobile-options">
+                    <span id="snippet-mobile-label">Maven</span>
+                    <svg class="icon snippet-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M19 9l-7 7-7-7"/>
+                    </svg>
+                  </button>
+                  <ul class="snippet-mobile-options" id="snippet-mobile-options" hidden></ul>
+                </div>
+
+                <hr class="snippet-divider">
+
+                <div class="snippet-body">
+                  <div class="snippet-editor-wrap">
+                    <button class="copy-button" id="copy-button" type="button" aria-label="Copy snippet" title="Copy snippet">
+                      <span class="copy-status" id="copy-status" role="status" hidden></span>
+                      <svg class="icon" id="copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/>
+                      </svg>
+                      <svg class="icon copied-icon" id="copied-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                        <path d="M5 13l4 4L19 7"/>
+                      </svg>
+                    </button>
+                    <pre class="snippet-code" id="snippet-code" tabindex="0"><code></code></pre>
+                  </div>
+                  <div class="snippet-links" id="snippet-links" hidden></div>
+                </div>
+              </section>
+            </aside>
+
+            <div class="browser-column">
+              <div class="browser-toolbar">
+                <nav class="breadcrumb" aria-label="Breadcrumb">
+                  <h1 class="breadcrumb-heading" id="breadcrumb"></h1>
+                </nav>
+                <div class="browser-controls">
+                  <button class="round-icon-button" id="view-toggle" type="button" aria-label="Compact file view" aria-pressed="false" title="Use compact file view">
+                    <svg class="icon" id="icon-view-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4 6h16M4 10h16M4 14h16M4 18h16"/>
+                    </svg>
+                    <svg class="icon" id="icon-view-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                      <path d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z"/>
+                    </svg>
+                  </button>
+                  <button class="round-icon-button" id="adjustments-open" type="button" aria-label="Open file browser adjustments" title="File browser adjustments">
+                    <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <section class="browser-list" id="browser-list" aria-label="Directory contents">
+                <ul class="file-list" id="file-list" aria-busy="true"></ul>
+                <div class="browser-status" id="browser-status" role="status" hidden></div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
     </main>
 
-    <footer class="footer">
-      <span>Maven 仓库根路径：<code>/maven/</code></span>
-      <a href="./data/releases.json">releases.json</a>
+    <footer class="site-footer"> 
+      <div class="container footer-inner">
+        <span class="footer-attribution">
+          <a href="https://github.com/366862732/DirectXmod" target="_blank" rel="noopener noreferrer">DirectXmod</a>
+          <svg class="footer-heart" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z"/>
+          </svg>
+          <span class="sr-only">loves</span>
+          <a href="https://github.com/dzikoysk/reposilite" target="_blank" rel="noopener noreferrer">Reposilite UI</a>
+        </span>
+        <span aria-hidden="true">·</span>
+        <a href="./data/releases.json">releases.json</a>
+        <span aria-hidden="true">·</span>
+        <a href="https://github.com/366862732/DirectXmod" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
     </footer>
   </div>
+
+  <dialog class="adjustments-dialog" id="adjustments-dialog" aria-labelledby="adjustments-title">
+    <div class="adjustments-panel">
+      <button class="dialog-close" id="adjustments-close" type="button" aria-label="Close file browser adjustments" title="Close">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 18L18 6M6 6l12 12"/>
+        </svg>
+      </button>
+      <h2 id="adjustments-title">File browser adjustments</h2>
+      <hr>
+      <div class="toggle-row">
+        <label for="reverse-order" id="reverse-order-label">Sort files from newest to oldest</label>
+        <input class="toggle-input" id="reverse-order" type="checkbox" role="switch" aria-labelledby="reverse-order-label">
+      </div>
+      <div class="toggle-row">
+        <label for="show-hash-files" id="show-hash-files-label">
+          Display utility files such as
+          <code class="inline-code">.asc/.md5/.sha1/.sha256/.sha512</code>
+        </label>
+        <input class="toggle-input" id="show-hash-files" type="checkbox" role="switch" aria-labelledby="show-hash-files-label">
+      </div>
+    </div>
+  </dialog>
+
   <script type="module" src="./assets/app.js"></script>
 </body>
 </html>
