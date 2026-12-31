@@ -27,8 +27,8 @@ import org.spongepowered.asm.mixin.injection.At;
  * though the list is empty for most biomes and most of the time no entry can
  * pass its probability check.</p>
  *
- * <p>This follows Lithium's approach: draw one random number and skip the
- * lookup when it cannot beat the highest probability recorded in any biome.  A
+ * <p>Draw one random number and skip the lookup when it cannot beat the
+ * highest probability recorded in any biome.  A
  * false result from the wrapped call means "not a full collision shape", which
  * is the branch that enters the particle loop, so returning {@code true}
  * short-circuits the loop exactly like a full block would.  The RNG draw moves

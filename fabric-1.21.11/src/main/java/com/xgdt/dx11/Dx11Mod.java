@@ -4,14 +4,16 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormatElement;
 import com.xgdt.dx11.config.Dx11Config;
+import com.xgdt.dx11.dx11.GlCompatService;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Entry point for the additive Minecraft 1.21.11 / D3D11 backend.
  *
- * <p>This module is deliberately independent from the 26.2 / D3D12 module. It
+ * <p>This module is independent from the 26.2 / D3D12 module. It
  * activates automatically on Windows when the D3D11 probe succeeds; otherwise
  * the game uses the vanilla OpenGL path.</p>
  */
@@ -21,6 +23,16 @@ public final class Dx11Mod implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        LOGGER.info("[dx11] build {}", BuildInfo.ID);
+        // Optional rendering diagnostics. They read back full render targets,
+        // so they are opt-in; output is written only when a probe fires and is
+        // never read by the renderer.
+        if (GlCompatService.probesEnabled()) {
+            java.nio.file.Path probeDirectory =
+                FabricLoader.getInstance().getGameDir().resolve("glcompat-probes");
+            GlCompatService.setProbeDirectory(probeDirectory);
+            LOGGER.info("[dx11] rendering probes enabled; output -> {}", probeDirectory);
+        }
         if (!Dx11Config.isWindows()) {
             LOGGER.info("[dx11] Not running on Windows; D3D11 backend disabled.");
             return;
@@ -48,9 +60,8 @@ public final class Dx11Mod implements ClientModInitializer {
     }
 
     /**
-     * Phase 0 verification: log the exact runtime vertex layout used by the
-     * terrain path.  The region renderer's rebasing and compact-format work
-     * depend on this, so it is recorded in the baseline document.
+     * Logs the runtime vertex layout used by the terrain path. The region
+     * renderer's rebasing and compact-format paths depend on this layout.
      */
     private static void logVertexFormat(String label, VertexFormat format) {
         LOGGER.info("[dx11] {} stride={} elements={}", label, format.getVertexSize(), format.getElements().size());

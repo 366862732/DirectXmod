@@ -83,6 +83,12 @@ _foxycheck/
 photon/
 photon_移植报告.md
 blaze3d/
+# The gl-compat layer mirrors Minecraft's blaze3d package name for its
+# compatibility devices; keep those sources visible to git.
+!fabric-1.21.11/gl-compat/src/main/java/com/mojang/blaze3d/
+!fabric-1.21.11/gl-compat/src/main/java/com/mojang/blaze3d/**
+!fabric-1.21.11/gl-compat/src/test/java/com/mojang/blaze3d/
+!fabric-1.21.11/gl-compat/src/test/java/com/mojang/blaze3d/**
 /Eclipse-Shader-Unstable/
 dist/
 /Eclipse-Shader-Unstable/

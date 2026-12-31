@@ -1,5 +1,6 @@
 #include "dx11_probe.h"
 
+#include "dx11_build.h"
 #include "dx11_common.h"
 
 #include <cstdio>
@@ -322,6 +323,7 @@ std::string runProbe() {
     std::ostringstream result;
     result << "OK adapter=\"" << narrow(adapterDesc.Description) << "\""
            << " build=\"" << __DATE__ << " " << __TIME__ << "\""
+           << " id=\"" << DX11_NATIVE_BUILD_ID << "\""
            << " vendor=0x" << hex16(adapterDesc.VendorId)
            << " device=0x" << hex16(adapterDesc.DeviceId)
            << " vram=" << (adapterDesc.DedicatedVideoMemory / (1024ull * 1024ull)) << "MB"

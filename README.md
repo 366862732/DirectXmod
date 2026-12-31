@@ -21,6 +21,7 @@ Lelouch | izaart95-jpg (DirectX11)
 | **DirectXmod (26.2)** | `fabric-26.2/` | D3D12 后端，面向 Minecraft 26.2（Java 25） |
 | **DirectX11mod** | `fabric-1.21.11/` | D3D11 后端，面向 Minecraft 1.21.11，面向 Intel HD 3000 级别旧硬件 |
 | **DirectX11mod-perf** | `fabric-1.21.11/perf/` | DirectX11mod 的可选性能层，提供区域渲染、即时模式批处理、裁剪、上传调度及 `/dx11perf` 调试覆盖层 |
+| **DirectX11mod-compat** | `fabric-1.21.11/gl-compat/` | DirectX11mod 的可选 OpenGL 兼容层，把其他模组的 OpenGL 调用转译到 D3D11 设备 |
 | **原生 DLL (D3D12)** | `native-26.4/`、`native-26.3/`、`native-26.2/` | C++ 工程，编译对应版本的 `dx12_mc.dll` |
 | **原生 DLL (D3D11)** | `native-1.21.11/` | C++ 工程，编译 `dx11_mc.dll`，承载 D3D11 设备与交换链 |
 | **DLSS SDK** | `DLSS/` | NVIDIA NGX SDK（含 DLSS / DLSS-Frame-Gen / DLSS-Deep-DLSS 头文件与库） |
@@ -57,6 +58,7 @@ Lelouch | izaart95-jpg (DirectX11)
   - `stb_rect_pack` 精灵图集拼接（大幅加速资源重载）
   - 树叶隐藏面裁剪
   - `/dx11perf` 计数器 + FPS/CPU/GPU 调试覆盖层
+- **OpenGL 兼容层（可选）**：把其他模组与光影包的 OpenGL 调用转译到 D3D11 设备（含 GLSL 编译）
 
 ---
 
@@ -70,6 +72,7 @@ DirectXmod/
 ├── fabric-1.21.11/          # DirectX11mod 模块（MC 1.21.11）
 │   ├── src/main/java/com/xgdt/dx11/
 │   ├── perf/                # 可选性能层
+│   ├── gl-compat/           # 可选 OpenGL 兼容层
 │   ├── build.gradle
 │   └── README.md            # DirectX11mod 独立文档
 │
@@ -150,6 +153,7 @@ gradlew.bat build
 产物：
 - `build/libs/*.jar`（核心 D3D11 引擎，必须）
 - `perf/build/libs/*.jar`（性能层，可选）
+- `gl-compat/build/libs/*.jar`（OpenGL 兼容层，可选）
 - `fabric-api-0.161.1+26.2.jar`（Fabric API是必须的）
 
 ### CI（GitHub Actions）
@@ -171,7 +175,7 @@ mods/
 └── ...
 ```
 
-DirectX11mod 场景下可额外放入 `fabric-1.21.11/perf` 构建出的性能层 jar 启用性能层。
+DirectX11mod 场景下可额外放入 `fabric-1.21.11/perf` 构建出的性能层 jar 启用性能层，或 `fabric-1.21.11/gl-compat` 构建出的兼容层 jar 启用 OpenGL 兼容。
 
 ---
 

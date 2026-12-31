@@ -24,7 +24,7 @@ import org.slf4j.LoggerFactory;
  * Immediate-mode command encoder.  D3D11 has no command lists on feature level
  * 10.x; every call executes on the device's immediate context.
  */
-final class Dx11CommandEncoder implements CommandEncoder {
+final class Dx11CommandEncoder implements CommandEncoder, Dx11CompatRenderPassFactory {
     private static final Logger LOGGER = LoggerFactory.getLogger("gl4dx11");
 
     private final Dx11Device device;
@@ -32,6 +32,10 @@ final class Dx11CommandEncoder implements CommandEncoder {
     private long presentCount;
     private long passCount;
     private long clearCount;
+    /** Depth textures whose clear has already been logged (native handles). */
+    private final java.util.Set<Long> loggedDepthClears = new java.util.HashSet<>();
+    /** Failed texture-copy requests already logged, to bound log spam. */
+    private final java.util.Set<String> loggedCopyFailures = new java.util.HashSet<>();
 
     Dx11CommandEncoder(Dx11Device device) {
         this.device = device;
@@ -57,21 +61,86 @@ final class Dx11CommandEncoder implements CommandEncoder {
             throw new IllegalStateException("Depth texture is closed");
         }
         final long pass = ++this.passCount;
+        String passLabel = passLabel(label);
         if (this.debugLogging && pass <= 20) {
             LOGGER.info("[dx11] render pass #{} '{}' {}x{} colorClear={} depth={}",
-                pass, label.get(), colorView.getWidth(0), colorView.getHeight(0),
+                pass, passLabel, colorView.getWidth(0), colorView.getHeight(0),
                 clearColor.isPresent(), depthView != null);
         }
-        long handle = Dx11Native.nativeCreateRenderPass(
-            this.device.nativeHandle(),
-            ((Dx11TextureView) colorView).handle(),
-            depthView == null ? 0L : ((Dx11TextureView) depthView).handle(),
-            clearColor.isPresent(),
-            clearColor.orElse(0),
-            depthView != null && clearDepth.isPresent(),
-            clearDepth.orElse(0.0));
+        // Render passes are created lazily.  A shader-pack pass that only
+        // issues custom GL draws never needs an outer native pass; opening
+        // one used to bind targets, unbind SRVs, timestamp an empty interval
+        // and tear it all down again around the inner compat pass.  The
+        // requested clears are applied immediately through the attachment
+        // views (no context-state change), preserving clear ordering before
+        // any custom or native draw in this pass.
+        final long colorHandle = ((Dx11TextureView) colorView).handle();
+        final long depthHandle = depthView == null ? 0L : ((Dx11TextureView) depthView).handle();
+        final boolean hasClearColor = clearColor.isPresent();
+        final boolean hasClearDepth = depthView != null && clearDepth.isPresent();
+        if (hasClearColor || hasClearDepth) {
+            Dx11Native.nativeClearRenderPassViews(
+                this.device.nativeHandle(),
+                colorHandle,
+                hasClearColor,
+                clearColor.orElse(0),
+                depthHandle,
+                hasClearDepth,
+                clearDepth.orElse(0.0));
+        }
         Dx11Metrics.onRenderPass();
-        return new Dx11RenderPass(this.device, handle);
+        // Opening an engine pass resets the GL viewport to the full target.
+        // This is a Java-side semantic hook and must run at open time, even
+        // when the native pass is not materialized yet.
+        GlCompatService.noteRenderPassOpened(colorView.getWidth(0), colorView.getHeight(0));
+        return new Dx11RenderPass(
+            this.device, 0L, new GpuTextureView[] {colorView}, depthView, passLabel);
+    }
+
+    @Override
+    public RenderPass createCompatRenderPass(
+        Supplier<String> label,
+        GpuTextureView[] colorViews,
+        @Nullable GpuTextureView depthView) {
+        if (colorViews == null) {
+            colorViews = new GpuTextureView[0];
+        }
+        if (colorViews.length > 8) {
+            throw new IllegalArgumentException(
+                "D3D11 supports at most 8 render targets, got " + colorViews.length);
+        }
+        boolean anyColor = false;
+        long[] handles = new long[colorViews.length];
+        for (int i = 0; i < colorViews.length; ++i) {
+            GpuTextureView view = colorViews[i];
+            if (view == null) {
+                continue;
+            }
+            if (view.isClosed()) {
+                throw new IllegalStateException("Color texture is closed");
+            }
+            handles[i] = ((Dx11TextureView) view).handle();
+            anyColor = true;
+        }
+        if (!anyColor && depthView == null) {
+            throw new IllegalArgumentException("A render pass needs a color or depth attachment");
+        }
+        if (depthView != null && depthView.isClosed()) {
+            throw new IllegalStateException("Depth texture is closed");
+        }
+        final long pass = ++this.passCount;
+        final String compatLabel = passLabel(label);
+        if (this.debugLogging && pass <= 20) {
+            LOGGER.info("[dx11] compat render pass #{} '{}' targets={} depth={}",
+                pass, compatLabel, colorViews.length, depthView != null);
+        }
+        long handle = Dx11Native.nativeCreateRenderPassMulti(
+            this.device.nativeHandle(),
+            handles,
+            depthView == null ? 0L : ((Dx11TextureView) depthView).handle(),
+            compatLabel);
+        Dx11Metrics.onRenderPass();
+        return new Dx11RenderPass(this.device, handle, colorViews, depthView, compatLabel);
     }
 
     @Override
@@ -80,6 +149,9 @@ final class Dx11CommandEncoder implements CommandEncoder {
         this.logClear("clearColorTexture", texture, color);
         Dx11Native.nativeClearColorTexture(
             this.device.nativeHandle(), ((Dx11Texture) texture).handle(), color);
+        // The native clear binds the texture as a render target and can drop
+        // its SRV binding, so every open pass must reinstall its own state.
+        Dx11RenderPass.noteSharedContextChange();
     }
 
     @Override
@@ -88,12 +160,14 @@ final class Dx11CommandEncoder implements CommandEncoder {
         this.check(colorTexture, "clearColorAndDepthTextures");
         this.check(depthTexture, "clearColorAndDepthTextures");
         this.logClear("clearColorAndDepthTextures", colorTexture, color);
-        Dx11Native.nativeClearColorAndDepthTexture(
+        boolean ok = Dx11Native.nativeClearColorAndDepthTexture(
             this.device.nativeHandle(),
             ((Dx11Texture) colorTexture).handle(),
             color,
             ((Dx11Texture) depthTexture).handle(),
             depth);
+        Dx11RenderPass.noteSharedContextChange();
+        this.logDepthClear(depthTexture, depth, ok);
     }
 
     @Override
@@ -109,7 +183,7 @@ final class Dx11CommandEncoder implements CommandEncoder {
         this.check(colorTexture, "clearColorAndDepthTextures");
         this.check(depthTexture, "clearColorAndDepthTextures");
         this.logClear("clearColorAndDepthTexturesRegion", colorTexture, color);
-        Dx11Native.nativeClearColorAndDepthTextureRegion(
+        boolean ok = Dx11Native.nativeClearColorAndDepthTextureRegion(
             this.device.nativeHandle(),
             ((Dx11Texture) colorTexture).handle(),
             color,
@@ -119,14 +193,53 @@ final class Dx11CommandEncoder implements CommandEncoder {
             y,
             width,
             height);
+        Dx11RenderPass.noteSharedContextChange();
+        this.logDepthClear(depthTexture, depth, ok);
     }
 
     @Override
     public void clearDepthTexture(GpuTexture texture, double depth) {
         this.check(texture, "clearDepthTexture");
         this.logClear("clearDepthTexture", texture);
-        Dx11Native.nativeClearDepthTexture(
+        boolean ok = Dx11Native.nativeClearDepthTexture(
             this.device.nativeHandle(), ((Dx11Texture) texture).handle(), depth);
+        Dx11RenderPass.noteSharedContextChange();
+        this.logDepthClear(texture, depth, ok);
+    }
+
+    /**
+     * Resolves a render-pass label for the native per-pass GPU profiler.  A
+     * supplier may return null (vanilla's optional labels are not guaranteed),
+     * and JNI would turn that into a NullPointerException, so normalize here.
+     */
+    private static String passLabel(Supplier<String> label) {
+        if (label == null) {
+            return "";
+        }
+        String text = label.get();
+        return text == null ? "" : text;
+    }
+
+    /**
+     * One line per distinct depth texture. A silent native failure leaves the
+     * depth attachment at whatever the driver had, so the value and the
+     * native result are both logged: a {@code 0.0} depth readback can then be
+     * attributed to the clear or to the readback instead of being guessed.
+     */
+    private void logDepthClear(GpuTexture texture, double depth, boolean ok) {
+        long handle = ((Dx11Texture) texture).handle();
+        if (!ok) {
+            LOGGER.warn(
+                "[dx11] depth clear FAILED '{}' {}x{} value={}",
+                texture.getLabel(), texture.getWidth(0), texture.getHeight(0), depth);
+            return;
+        }
+        if (this.loggedDepthClears.size() >= 8 || !this.loggedDepthClears.add(handle)) {
+            return;
+        }
+        LOGGER.info(
+            "[dx11] depth clear '{}' {}x{} value={} ok=true",
+            texture.getLabel(), texture.getWidth(0), texture.getHeight(0), depth);
     }
 
     @Override
@@ -136,8 +249,11 @@ final class Dx11CommandEncoder implements CommandEncoder {
             throw new IllegalArgumentException(
                 "Cannot write more data than the slice allows");
         }
+        // GL client memory may be heap-backed; native code needs a real
+        // pointer, not the array base offset that memAddress returns.
+        ByteBuffer direct = NativeBuffers.direct(data);
         Dx11Native.nativeWriteToBuffer(
-            buffer.handle(), slice.offset(), MemoryUtil.memAddress(data), data.remaining());
+            buffer.handle(), slice.offset(), MemoryUtil.memAddress(direct), data.remaining());
         buffer.markWritten();
         Dx11Metrics.onUpload(data.remaining());
     }
@@ -219,6 +335,7 @@ final class Dx11CommandEncoder implements CommandEncoder {
         if (width * height * components > data.remaining()) {
             throw new IllegalArgumentException("Copy would overrun the source buffer");
         }
+        ByteBuffer direct = NativeBuffers.direct(data);
         boolean ok = Dx11Native.nativeWriteToTexture(
             ((Dx11Texture) texture).handle(),
             mipLevel,
@@ -227,10 +344,91 @@ final class Dx11CommandEncoder implements CommandEncoder {
             y,
             width,
             height,
-            MemoryUtil.memAddress(data),
+            MemoryUtil.memAddress(direct),
             width * components);
         if (!ok) {
             LOGGER.warn("[dx11] writeToTexture(ByteBuffer) failed for {}", texture.getLabel());
+        }
+    }
+
+    /**
+     * Upload rows with an explicit source stride. The {@link NativeImage.Format}
+     * overload can only express 1/2/3/4 component strides, which is wrong for
+     * 16-bit, half-float, RG and 128-bit device formats; callers that convert
+     * pixels themselves pass the real bytes-per-row here.
+     */
+    void writeToTexture(
+        GpuTexture texture,
+        ByteBuffer data,
+        int sourceRowStride,
+        int mipLevel,
+        int depthOrLayer,
+        int x,
+        int y,
+        int width,
+        int height) {
+        this.check(texture, "writeToTexture");
+        if (sourceRowStride <= 0) {
+            throw new IllegalArgumentException("Source row stride must be positive");
+        }
+        if ((long) sourceRowStride * height > data.remaining()) {
+            throw new IllegalArgumentException("Copy would overrun the source buffer");
+        }
+        ByteBuffer direct = NativeBuffers.direct(data);
+        boolean ok = Dx11Native.nativeWriteToTexture(
+            ((Dx11Texture) texture).handle(),
+            mipLevel,
+            depthOrLayer,
+            x,
+            y,
+            width,
+            height,
+            MemoryUtil.memAddress(direct),
+            sourceRowStride);
+        if (!ok) {
+            LOGGER.warn("[dx11] writeToTexture(ByteBuffer) failed for {}", texture.getLabel());
+        }
+    }
+
+    /**
+     * Uploads a contiguous box of a volume texture. The source may be a single
+     * depth slice or a whole sub-volume; {@code sourceRowStride} and
+     * {@code sourceDepthPitch} describe the caller's layout exactly.
+     */
+    void writeToTexture3D(
+        GpuTexture texture,
+        ByteBuffer data,
+        int sourceRowStride,
+        int sourceDepthPitch,
+        int mipLevel,
+        int x,
+        int y,
+        int z,
+        int width,
+        int height,
+        int depth) {
+        this.check(texture, "writeToTexture3D");
+        if (sourceRowStride <= 0 || sourceDepthPitch <= 0) {
+            throw new IllegalArgumentException("Source pitches must be positive");
+        }
+        if ((long) sourceDepthPitch * depth > data.remaining()) {
+            throw new IllegalArgumentException("Copy would overrun the source buffer");
+        }
+        ByteBuffer direct = NativeBuffers.direct(data);
+        boolean ok = Dx11Native.nativeWriteToTexture3D(
+            ((Dx11Texture) texture).handle(),
+            mipLevel,
+            x,
+            y,
+            z,
+            width,
+            height,
+            depth,
+            MemoryUtil.memAddress(direct),
+            sourceRowStride,
+            sourceDepthPitch);
+        if (!ok) {
+            LOGGER.warn("[dx11] writeToTexture3D failed for {}", texture.getLabel());
         }
     }
 
@@ -264,13 +462,37 @@ final class Dx11CommandEncoder implements CommandEncoder {
         int y,
         int width,
         int height) {
+        this.copyTextureToBufferRegion(
+            texture, buffer, bufferOffset, mipLevel, 0, x, y, width, height);
+        callback.run();
+    }
+
+    /**
+     * Copies a 2D region of one mip level from an array layer or volume slice
+     * into a tightly packed buffer. Returns false on native failure.
+     */
+    boolean copyTextureToBufferRegion(
+        GpuTexture texture,
+        GpuBuffer buffer,
+        long bufferOffset,
+        int mipLevel,
+        int layer,
+        int x,
+        int y,
+        int width,
+        int height) {
+        if (!(texture instanceof Dx11Texture dx11Texture)
+            || !(buffer instanceof Dx11Buffer destinationBuffer)) {
+            LOGGER.warn("[dx11] copyTextureToBuffer requires D3D11 resources");
+            return false;
+        }
         this.check(texture, "copyTextureToBuffer");
-        Dx11Buffer destinationBuffer = (Dx11Buffer) buffer;
         boolean ok = Dx11Native.nativeCopyTextureToBuffer(
-            ((Dx11Texture) texture).handle(),
+            dx11Texture.handle(),
             destinationBuffer.handle(),
             bufferOffset,
             mipLevel,
+            layer,
             x,
             y,
             width,
@@ -278,9 +500,11 @@ final class Dx11CommandEncoder implements CommandEncoder {
         if (ok) {
             destinationBuffer.markWritten();
         } else {
-            LOGGER.warn("[dx11] copyTextureToBuffer failed for {}", texture.getLabel());
+            LOGGER.warn(
+                "[dx11] copyTextureToBuffer failed for {} (mip={}, layer={}, {}x{} at {}, {})",
+                texture.getLabel(), mipLevel, layer, width, height, x, y);
         }
-        callback.run();
+        return ok;
     }
 
     @Override
@@ -307,7 +531,23 @@ final class Dx11CommandEncoder implements CommandEncoder {
             width,
             height);
         if (!ok) {
-            LOGGER.warn("[dx11] copyTextureToTexture failed");
+            // A failed copy produces no error on its own, and the most likely
+            // failure here is a depth copy that D3D11 only accepts as a whole
+            // subresource. Log the geometry once per distinct request so the
+            // log shows which swap pass could not be satisfied.
+            String key = source.getLabel() + "->" + destination.getLabel() + "@"
+                + sourceX + "," + sourceY + "," + destinationX + "," + destinationY
+                + "," + width + "x" + height;
+            if (this.loggedCopyFailures.size() < 8 && this.loggedCopyFailures.add(key)) {
+                LOGGER.warn(
+                    "[dx11] copyTextureToTexture failed '{}' -> '{}' mip={} src=({},{}) dst=({},{}) "
+                        + "size={}x{} srcSize={}x{} dstSize={}x{} srcFmt={} dstFmt={}",
+                    source.getLabel(), destination.getLabel(), mipLevel,
+                    sourceX, sourceY, destinationX, destinationY, width, height,
+                    source.getWidth(mipLevel), source.getHeight(mipLevel),
+                    destination.getWidth(mipLevel), destination.getHeight(mipLevel),
+                    source.getFormat(), destination.getFormat());
+            }
         }
     }
 
@@ -316,7 +556,9 @@ final class Dx11CommandEncoder implements CommandEncoder {
         if (textureView.isClosed()) {
             throw new IllegalStateException("Cannot present a closed texture view");
         }
+        Dx11State.noteMainTarget(textureView);
         final long present = ++this.presentCount;
+        GlCompatService.notePresented(textureView, present);
         if (this.debugLogging && present <= 5) {
             LOGGER.info("[dx11] presentTexture #{} '{}' {}x{} mips={}",
                 present, textureView.texture().getLabel(),

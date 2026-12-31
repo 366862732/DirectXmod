@@ -25,7 +25,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(RenderSystem.class)
 public class RenderSystemPerfMixin {
     /**
-     * Frame boundary for the ImmediatelyFast-style buffer pool.  A feature
+     * Frame boundary for the immediate-batch buffer pool.  A feature
      * renderer that throws between borrow and release would otherwise leave a
      * native segment pinned for the session.
      */

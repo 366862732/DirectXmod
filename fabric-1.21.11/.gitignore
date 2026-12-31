@@ -1,0 +1,11 @@
+# gradle
+.gradle/
+build/
+
+# runtime artifacts from `gradlew run` / game launches (incl. core dumps)
+run/
+logs/
+latest.log
+core
+hs_err_pid*
+replay_pid*

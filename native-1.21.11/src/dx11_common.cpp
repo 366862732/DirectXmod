@@ -125,6 +125,9 @@ std::string hresultToString(HRESULT hr) {
         case DXGI_ERROR_DEVICE_REMOVED:
             result += " (DXGI_ERROR_DEVICE_REMOVED)";
             break;
+        case DXGI_ERROR_DEVICE_HUNG:
+            result += " (DXGI_ERROR_DEVICE_HUNG)";
+            break;
         case DXGI_ERROR_DEVICE_RESET:
             result += " (DXGI_ERROR_DEVICE_RESET)";
             break;

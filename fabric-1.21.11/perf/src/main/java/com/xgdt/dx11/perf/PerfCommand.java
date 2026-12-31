@@ -10,9 +10,8 @@ import java.util.Locale;
 /**
  * Local {@code /dx11perf} command implementation.
  *
- * <p>The command is intercepted before it reaches the server.  It deliberately
- * returns plain text so it can be unit-tested and so the mixin owns the chat
- * formatting.</p>
+ * <p>The command is intercepted before it reaches the server. It returns plain
+ * text so it can be unit-tested; the mixin owns the chat formatting.</p>
  */
 public final class PerfCommand {
     public static final String NAME = "dx11perf";
@@ -106,7 +105,10 @@ public final class PerfCommand {
                     || flag.equals("fastentityqueries")
                     || flag.equals("entityqueries")
                     || flag.equals("faststitcher")
-                    || flag.equals("stitcher"));
+                    || flag.equals("stitcher")
+                    || flag.equals("guioptimization")
+                    || flag.equals("guiopt")
+                    || flag.equals("gui"));
             }
             default -> false;
         };
@@ -139,6 +141,7 @@ public final class PerfCommand {
             + " cullLeafFaces=" + config.cullLeafFaces
             + " leafCullDepth=" + config.leafCullDepth
             + " fastStitcher=" + config.fastStitcher
+            + " guiOptimization=" + config.guiOptimization
             + "\n" + snapshot.format()
             + "\n" + RegionManager.describe()
             + "\n" + com.xgdt.dx11.terrain.CompactTerrainFormat.describe()
@@ -215,9 +218,9 @@ public final class PerfCommand {
     }
 
     /**
-     * Switches every optimization feature in one operation.  Disabling the
-     * performance mode deliberately leaves {@code enabled} alone so the
-     * overlay and counters stay live for vanilla-vs-performance comparisons.
+     * Switches every optimization feature in one operation. Disabling the
+     * performance mode leaves {@code enabled} alone so the overlay and
+     * counters stay live for vanilla-vs-performance comparisons.
      */
     static String applyPerformanceMode(PerfConfig config, boolean enabled) {
         if (enabled) {
@@ -247,6 +250,7 @@ public final class PerfCommand {
         config.fastGuiLayerLookup = enabled;
         config.mapAtlasGeneration = enabled;
         config.signTextBuffering = enabled;
+        config.guiOptimization = enabled;
         return "DX11 performancemode=" + enabled
             + (enabled
                 ? " - all region and immediate features enabled"
@@ -279,7 +283,8 @@ public final class PerfCommand {
             && config.fontAtlasResizing
             && config.fastGuiLayerLookup
             && config.mapAtlasGeneration
-            && config.signTextBuffering;
+            && config.signTextBuffering
+            && config.guiOptimization;
     }
 
     private static Boolean parseBoolean(String raw) {
@@ -317,7 +322,7 @@ public final class PerfCommand {
                 config.debugLog = !config.debugLog;
                 yield config.debugLog;
             }
-            case "regionenabled", "sodium", "renderer" -> {
+            case "regionenabled", "regions", "renderer" -> {
                 config.regionEnabled = !config.regionEnabled;
                 yield config.regionEnabled;
             }
@@ -417,6 +422,10 @@ public final class PerfCommand {
                 config.signTextBuffering = !config.signTextBuffering;
                 yield config.signTextBuffering;
             }
+            case "guioptimization", "guiopt", "gui" -> {
+                config.guiOptimization = !config.guiOptimization;
+                yield config.guiOptimization;
+            }
             default -> null;
         };
         if (value == null) {
@@ -460,7 +469,7 @@ public final class PerfCommand {
                                             (off keeps the overlay and counters live)
               /dx11perf toggle            - enable/disable the perf layer
               /dx11perf toggle <flag>     - immediateEnabled (or immediate/if),
-                                            regionEnabled (or sodium/renderer),
+                                            regionEnabled (or regions/renderer),
                                             debugHud, debugOverlay, debugLog, regionUpload, regionDraws,
                                             uploadBudget, compactVertices,
                                             compactVerticesForce, translucentRegion,
@@ -474,7 +483,7 @@ public final class PerfCommand {
                                             immediateBatching, fastTextLookup,
                                             skipTextSorting, fontAtlasResizing,
                                             fastGuiLayerLookup, mapAtlasGeneration,
-                                            signTextBuffering
+                                            signTextBuffering, guiOptimization (or guiopt/gui)
               /dx11perf regionSize <REGION_4|REGION_8>
             The perf layer is experimental and requires the D3D11 backend.""";
     }

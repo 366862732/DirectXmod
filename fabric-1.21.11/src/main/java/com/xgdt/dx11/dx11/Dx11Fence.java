@@ -7,7 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** {@link GpuFence} backed by a native {@code D3D11_QUERY_EVENT}. */
-final class Dx11Fence implements GpuFence, Dx11Resource {
+public final class Dx11Fence implements GpuFence, Dx11Resource {
     private static final Logger LOGGER = LoggerFactory.getLogger("gl4dx11");
 
     /**
@@ -48,6 +48,14 @@ final class Dx11Fence implements GpuFence, Dx11Resource {
             throw new IllegalStateException("Could not create D3D11 fence");
         }
         device.register(this);
+    }
+
+    /** Non-blocking poll, used for glGetSynciv(GL_SYNC_STATUS). */
+    public boolean isCompleted() {
+        if (this.closed) {
+            return true;
+        }
+        return Dx11Native.nativeFenceCompleted(this.handle);
     }
 
     @Override

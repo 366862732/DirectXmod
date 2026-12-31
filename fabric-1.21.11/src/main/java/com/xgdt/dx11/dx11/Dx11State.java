@@ -2,6 +2,7 @@ package com.xgdt.dx11.dx11;
 
 import com.mojang.blaze3d.shaders.ShaderSource;
 import com.mojang.blaze3d.systems.GpuDevice;
+import com.mojang.blaze3d.textures.GpuTextureView;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,6 +21,14 @@ public final class Dx11State {
 
     private static volatile @Nullable Dx11Device device;
     private static volatile @Nullable Boolean pendingVsync;
+    // The ShaderSource vanilla handed to initRenderer. The GL compatibility
+    // layer delegates unknown shader ids to it, so modded pipeline compiles and
+    // vanilla pipeline compiles keep sharing one source.
+    private static volatile @Nullable ShaderSource shaderSource;
+    // The main render target of the current frame, recorded by
+    // presentTexture. GL "framebuffer 0" from the compatibility layer draws
+    // into it so mod GL output lands in the game's frame.
+    private static volatile @Nullable GpuTextureView mainTarget;
 
     private Dx11State() {
     }
@@ -27,6 +36,19 @@ public final class Dx11State {
     public static boolean isActive() {
         Dx11Device current = device;
         return current != null && !current.isClosed();
+    }
+
+    /**
+     * The live backend device, or null before initialization / after close.
+     *
+     * <p>Independent of {@code RenderSystem.getDevice()}: once the
+     * compatibility layer substitutes its {@code GlDevice} facade, the
+     * render-system accessor returns the facade, while core code that needs
+     * the actual D3D11 implementation has to keep using this one.</p>
+     */
+    public static @Nullable GpuDevice activeDevice() {
+        Dx11Device current = device;
+        return current != null && !current.isClosed() ? current : null;
     }
 
     /**
@@ -40,12 +62,35 @@ public final class Dx11State {
         }
         Dx11Device created = Dx11Device.create(windowHandle, shaderSource);
         device = created;
+        Dx11State.shaderSource = shaderSource;
         Boolean vsync = pendingVsync;
         if (vsync != null) {
             created.setVsync(vsync);
         }
         LOGGER.info("[dx11] Device ready: {}", created.getImplementationInformation());
         return created;
+    }
+
+    /**
+     * The vanilla {@code ShaderSource} captured at device init, or null before
+     * initialization. Used by {@code GlCompatService} to resolve vanilla
+     * shaders after the compatibility layer injects its own sources.
+     */
+    public static @Nullable ShaderSource vanillaShaderSource() {
+        return shaderSource;
+    }
+
+    /** Records the target presented this frame; queried for GL framebuffer 0. */
+    public static void noteMainTarget(GpuTextureView view) {
+        mainTarget = view;
+    }
+
+    /**
+     * The game's main render target for the current frame, or null before the
+     * first present. GL framebuffer 0 from the compatibility layer maps here.
+     */
+    public static @Nullable GpuTextureView currentMainTarget() {
+        return mainTarget;
     }
 
     public static void flipFrame(long windowHandle) {

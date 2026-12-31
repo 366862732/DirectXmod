@@ -36,6 +36,7 @@
     "immediate.GuiGraphicsMapMixin",
     "immediate.GuiRenderStateMixin",
     "immediate.GuiRenderStateNodeMixin",
+    "immediate.GuiRendererUploadMixin",
     "immediate.MapInstanceMixin",
     "immediate.MapRenderStateMixin",
     "immediate.MapRendererMixin",
