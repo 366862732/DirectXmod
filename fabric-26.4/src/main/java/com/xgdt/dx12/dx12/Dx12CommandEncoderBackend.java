@@ -13,6 +13,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -67,6 +68,12 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
      * 主线程基本不再阻塞。
      */
     private boolean pendingSubmit = false;
+    // Screenshot copies recorded since the last createFence() pairing. Each entry
+    // is the submitGeneration in which the copy was recorded; the matching fence
+    // must only complete after a later submit (the one that includes the copy).
+    private final ArrayDeque<Long> dx12$screenshotCopyGenerations = new ArrayDeque<>();
+    private long dx12$lastSubmittedGeneration = -1L;
+    private long dx12$lastSubmittedTarget = -1L;
     /** P27：图集合成 pass 结束后 dump 图集纹理（定位按钮纹理错乱）。 */
     private static final int MAX_ATLAS_DUMPS = 14;
     private static final java.util.Set<Long> gDumpedAtlas = new java.util.HashSet<>();
@@ -557,69 +564,27 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         Runnable callback, int mipLevel, int x, int y, int width, int height) {
         // P33：确保命令列表已打开
         this.ensureListOpen();
+        // 26.4 Screenshot：GPU 只做一次 top-down 拷贝（不碰 READBACK heap 的 CPU 写入，
+        // 也不拆成逐行拷贝）。MC 的截图回调按 GL 习惯用 height-1-y 读取行，
+        // 因此无回调路径在 map 时由 Dx12GpuBuffer 在 CPU 侧把行顺序翻转一次
+        // （读出到独立堆缓冲区，不写 READBACK heap）。
         Dx12Native.dx12CopyTextureToBuffer(this.ctx, textureHandle(source), mipLevel, 0,
             x, y, width, height, bufferHandle(destination), offset);
-        // 延迟到「下一帧开头、且拷贝所在的列表已经 submit 之后」再执行。
-        // 见 {@link #flushDeferredCallbacks()}。
-        int blockSize = source.getFormat().blockSize();
         if (callback == null) {
-            // 26.4 原版 Screenshot/存档图标改走无回调重载：先 copyTextureToBuffer，
-            // 再自行 RenderSystem.queueFencedTask(runnable) 读回并写 NativeImage。
-            // 那条路径默认 GL 的自底向上行序（setPixelABGR(..., height-y-1, ...)），
-            // 而 D3D12 读回是自顶向下；这里在拷贝后、原版回调前排队一个同样等 fence
-            // 的行翻转任务（FIFO），否则截图/存档缩略图会上下颠倒。
-            try {
-                RenderSystem.queueFencedTask(() ->
-                    flipReadbackRows(destination, offset, width, height, blockSize));
-            } catch (Throwable t) {
-                System.err.println("[dx12-java] queue screenshot row flip failed: " + t);
-            }
+            long rowBytes = (long) width * source.getFormat().blockSize();
+            Dx12GpuBuffer.markFlipOnMap(bufferHandle(destination), rowBytes, height);
+            // RenderSystem.queueFencedTask() calls createFence() immediately after
+            // the screenshot copy; pair that fence with this copy's generation so
+            // it can never be satisfied by an earlier already-completed submit.
+            this.dx12$screenshotCopyGenerations.addLast(this.submitGeneration);
             return;
         }
-        // D3D12 的 CopyTextureRegion 输出是「自顶向下」的行序（第 0 行 = 屏幕顶部），
-        // 而 MC 的截图代码沿用 GL 习惯会再翻一次 Y（setPixelABGR(..., height-y-1, ...)），
-        // 结果截图上下颠倒。这里在回调前把读回缓冲的行序翻成自底向上，抵消那次翻转。
+        // 延迟到「下一帧开头、且拷贝所在的列表已经 submit 之后」再执行。
+        // 见 {@link #flushDeferredCallbacks()}。
         Runnable deferred = () -> {
-            flipReadbackRows(destination, offset, width, height, blockSize);
             callback.run();
         };
         this.pendingCallbacks.add(new PendingCallback(this.submitGeneration, deferred));
-    }
-
-    /**
-     * 把 READBACK buffer 里的图像按行首尾对调（top-down → bottom-up）。
-     *
-     * <p>只在读回回调执行前调用：此时 GPU 拷贝已完成、fence 也已等过，映射是安全的。
-     * 行距是紧凑的 {@code width * blockSize}（native 的 copyTextureToBuffer 就是这么拷的）。
-     */
-    private static void flipReadbackRows(GpuBuffer buffer, long offset,
-                                         int width, int height, int blockSize) {
-        if (width <= 0 || height <= 1 || blockSize <= 0) {
-            return;
-        }
-        long rowBytes = (long) width * blockSize;
-        long total = rowBytes * height;
-        if (rowBytes <= 0 || total <= 0 || total > Integer.MAX_VALUE) {
-            return;
-        }
-        try (GpuBufferSlice.MappedView view = buffer.map(offset, total, true, false)) {
-            ByteBuffer data = view.data();
-            int row = (int) rowBytes;
-            byte[] first = new byte[row];
-            byte[] last = new byte[row];
-            for (int top = 0, bottom = height - 1; top < bottom; top++, bottom--) {
-                data.position(top * row);
-                data.get(first, 0, row);
-                data.position(bottom * row);
-                data.get(last, 0, row);
-                data.position(top * row);
-                data.put(last, 0, row);
-                data.position(bottom * row);
-                data.put(first, 0, row);
-            }
-        } catch (Throwable t) {
-            System.err.println("[dx12-java] screenshot row flip failed: " + t);
-        }
     }
 
     @Override
@@ -643,6 +608,40 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
         // StagedVertexBuffer endFrame / MappableRingBuffer rotate）也随下一次提交
         // 完成。D3D12 侧用设备级队列 fence 复现该语义：目标 = 当前 queueFenceValue
         // + 1，任何 ctx 的下一次 submit 都会推进它（见 dx12WaitForFence）。
+        Long shotCopyGen = this.dx12$screenshotCopyGenerations.pollFirst();
+        if (shotCopyGen != null) {
+            final long copyGeneration = shotCopyGen;
+            return new GpuFence() {
+                private boolean completed;
+
+                @Override
+                public boolean awaitCompletion(long timeoutMs) {
+                    if (this.completed) {
+                        return true;
+                    }
+                    // The copy is in an open command list; it is not submitted yet
+                    // until submit() advances submitGeneration past copyGeneration.
+                    if (dx12$lastSubmittedGeneration <= copyGeneration) {
+                        return false;
+                    }
+                    long target = dx12$lastSubmittedTarget;
+                    if (target <= 0L) {
+                        return false;
+                    }
+                    long timeoutNs = timeoutMs > Long.MAX_VALUE / 1_000_000L
+                        ? Long.MAX_VALUE
+                        : timeoutMs * 1_000_000L;
+                    this.completed = Dx12Native.dx12WaitForFence(
+                        Dx12CommandEncoderBackend.this.ctx, target, timeoutNs);
+                    return this.completed;
+                }
+
+                @Override
+                public void close() {
+                    this.completed = true;
+                }
+            };
+        }
         long fenceValue = Dx12Native.dx12GetFenceValue(this.ctx);
         long target = fenceValue + 1;
         return new GpuFence() {
@@ -706,6 +705,10 @@ public class Dx12CommandEncoderBackend implements CommandEncoderBackend {
 
         // P15 诊断：记录提交前的 fence 值
         long fenceBefore = Dx12Native.dx12GetFenceValue(this.ctx);
+        // This submit closes the currently open list (which contains any pending
+        // screenshot copy) and advances submitFence to fenceBefore + 1.
+        this.dx12$lastSubmittedGeneration = this.submitGeneration;
+        this.dx12$lastSubmittedTarget = fenceBefore + 1L;
 
         // 步骤 2：请求渲染线程开始新帧
         boolean asyncStarted = Dx12Native.dx12AsyncRenderBeginFrame(this.ctx);

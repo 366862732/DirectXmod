@@ -5,6 +5,8 @@ import com.mojang.renderpearl.backend.common.BaseGpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 
@@ -18,6 +20,19 @@ import net.fabricmc.api.Environment;
  */
 @Environment(EnvType.CLIENT)
 public class Dx12GpuBuffer extends BaseGpuBuffer {
+    /** Screenshot readback buffers that need their rows reversed when mapped. */
+    private record FlipSpec(long rowBytes, int height) {
+    }
+
+    private static final Map<Long, FlipSpec> FLIP_ON_MAP = new ConcurrentHashMap<>();
+
+    /** Called by the encoder for 26.4 screenshot copies (MC reads rows bottom-up). */
+    public static void markFlipOnMap(long handle, long rowBytes, int height) {
+        if (handle != 0L && rowBytes > 0L && height > 1) {
+            FLIP_ON_MAP.put(handle, new FlipSpec(rowBytes, height));
+        }
+    }
+
     private final long handle;
     private boolean closed;
 
@@ -39,16 +54,33 @@ public class Dx12GpuBuffer extends BaseGpuBuffer {
         if (length > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Mapping buffer slice larger than 2GB is not supported");
         }
+        FlipSpec flipSpec = (read && !write && offset == 0L && length == this.size())
+            ? FLIP_ON_MAP.remove(this.handle) : null;
         ByteBuffer data = Dx12Native.dx12MapBuffer(this.handle, offset, length, read, write);
         if (data == null) {
             throw new IllegalStateException("dx12MapBuffer returned null");
         }
-        // P26 fix：NewDirectByteBuffer 默认 BIG_ENDIAN，而 D3D12 期望小端字节序。
-        // MC 的 DynamicUniformStorage.writeUniform 通过 Std140Builder.putFloat 写入
-        // 该 buffer，若不加显式小端，UBO 内容会以 BIG_ENDIAN 写入（日志 rbBuf[ubo]
-        // 读到 hex=[3F 80 00 00] 即大端 1.0f），HLSL 按小端读取后矩阵全垃圾，
-        // 顶点被变换到裁剪区外 → colorTex 全黑。这里统一强制 LITTLE_ENDIAN。
         data.order(ByteOrder.LITTLE_ENDIAN);
+        if (flipSpec != null && flipSpec.rowBytes() > 0L && flipSpec.height() > 1
+            && flipSpec.rowBytes() * flipSpec.height() == length
+            && length <= Integer.MAX_VALUE) {
+            int rowBytes = (int) flipSpec.rowBytes();
+            int height = flipSpec.height();
+            ByteBuffer flipped = ByteBuffer.allocateDirect((int) length)
+                .order(ByteOrder.LITTLE_ENDIAN);
+            byte[] row = new byte[rowBytes];
+            for (int y = 0; y < height; y++) {
+                int srcRow = height - 1 - y;
+                data.position(srcRow * rowBytes);
+                data.get(row, 0, rowBytes);
+                flipped.position(y * rowBytes);
+                flipped.put(row, 0, rowBytes);
+            }
+            flipped.position(0);
+            flipped.limit((int) length);
+            Dx12Native.dx12UnmapBuffer(this.handle);
+            return new GpuBufferSlice.MappedView(this.slice(offset, length), flipped, () -> { });
+        }
         return new GpuBufferSlice.MappedView(this.slice(offset, length), data,
             () -> Dx12Native.dx12UnmapBuffer(this.handle));
     }
@@ -59,6 +91,7 @@ public class Dx12GpuBuffer extends BaseGpuBuffer {
             return;
         }
         this.closed = true;
+        FLIP_ON_MAP.remove(this.handle);
         Dx12Native.dx12DestroyResource(this.handle);
     }
 

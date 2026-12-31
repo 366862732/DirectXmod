@@ -36,6 +36,7 @@
         "FrameGraphBuilderProfMixin",
         "KonkreteRenderUtilsMixin",
         "DhMinecraftRenderWrapperMixin",
+        "DhQuadTreeFixMixin",
         "GuiSetScreenMixin",
         "OptionsListRowMixin",
         "OptionsListHeaderMixin",

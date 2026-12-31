@@ -807,6 +807,10 @@ bool ensureDevice(std::string& errorOut) {
         errorOut = "CreateFence(queue) failed";
         return false;
     }
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gCtx.submitFence)))) {
+        errorOut = "CreateFence(submit) failed";
+        return false;
+    }
 
     // 描述符堆
     if (!createHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -2040,6 +2044,11 @@ UINT64 submitCommandList(CommandContext* ctx, std::string& err) {
         if (FAILED(gCtx.queue->Signal(gCtx.queueFence.Get(), qv))) {
             err = "submitCommandList: Signal(queue) failed"; return 0;
         }
+        UINT64 sv = (UINT64)InterlockedIncrement64(
+            reinterpret_cast<volatile LONG64*>(&gCtx.submitFenceValue));
+        if (FAILED(gCtx.queue->Signal(gCtx.submitFence.Get(), sv))) {
+            err = "submitCommandList: Signal(submit) failed"; return 0;
+        }
         // P33 async：记录本次 submit 的 queue fence 值，供 beginCommandListWithWait
         // 等待。下一帧 begin 时传入此值，确保 GPU 完成当前帧后才 Reset allocator。
         ctx->lastSubmitQueueFence = qv;
@@ -2160,6 +2169,51 @@ bool waitForQueueFenceValue(UINT64 value, UINT64 timeoutNs, std::string& err) {
 
 UINT64 currentQueueFenceValue() {
     return gCtx.queueFenceValue;
+}
+
+UINT64 currentSubmitFenceValue() {
+    return (UINT64)InterlockedCompareExchange64(
+        reinterpret_cast<volatile LONG64*>(&gCtx.submitFenceValue), 0, 0);
+}
+
+bool waitForSubmitFenceValue(UINT64 value, UINT64 timeoutNs, std::string& err) {
+    if (!gCtx.submitFence) {
+        err = "waitForSubmitFenceValue: submit fence not initialized";
+        return false;
+    }
+    if (gCtx.submitFence->GetCompletedValue() >= value) return true;
+    if (timeoutNs == 0) {
+        err = "waitForSubmitFenceValue: timed out after 0ns";
+        return false;
+    }
+    static thread_local HANDLE t_submitFenceEvent = nullptr;
+    if (!t_submitFenceEvent) {
+        t_submitFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!t_submitFenceEvent) {
+            err = "waitForSubmitFenceValue: CreateEvent failed";
+            return false;
+        }
+    }
+    UINT64 ms64 = (timeoutNs + 999999ULL) / 1000000ULL;
+    DWORD ms = ms64 > 0xFFFFFFF0ULL ? 0xFFFFFFF0ULL : (DWORD)ms64;
+    for (;;) {
+        HRESULT hr = gCtx.submitFence->SetEventOnCompletion(value, t_submitFenceEvent);
+        if (FAILED(hr)) {
+            err = "waitForSubmitFenceValue: SetEventOnCompletion " + hrText(hr);
+            return false;
+        }
+        DWORD wr = WaitForSingleObject(t_submitFenceEvent, ms);
+        if (gCtx.submitFence->GetCompletedValue() >= value) {
+            return true;
+        }
+        if (wr != WAIT_OBJECT_0) {
+            err = "waitForSubmitFenceValue: timed out after " + std::to_string(timeoutNs) + "ns";
+            dbgLog("waitSFence: TIMEOUT value=%llu completed=%llu",
+                (unsigned long long)value,
+                (unsigned long long)gCtx.submitFence->GetCompletedValue());
+            return false;
+        }
+    }
 }
 
 // 读回单个 timestamp 的通用实现：录制 EndQuery + ResolveQueryData 到 READBACK
@@ -2666,11 +2720,16 @@ bool copyTextureToBuffer(CommandContext* ctx, Dx12Object* srcTex, int mip, int l
         ctx->commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, &srcBox);
     } else {
         // 逐行拷贝：目标 buffer 紧凑布局，RowPitch=rowBytes（每行 1 像素高）。
+        // flipY 时把源第 row 行写到 buffer 第 h-1-row 行（GPU 侧完成上下翻转，
+        // 避免 CPU 写 D3D12 READBACK heap——该 heap 仅保证 CPU 可读，CPU 写入
+        // 会导致截图行错位/花屏）。MC 的截图读回仍按 GL 习惯做一次 Y 翻转，
+        // 两者配合得到正向图像。
         for (int row = 0; row < h; ++row) {
+            int dstRow = row;
             D3D12_TEXTURE_COPY_LOCATION dst{};
             dst.pResource = dstBuf->resource.Get();
             dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            dst.PlacedFootprint.Offset = (UINT64)dstOffset + (UINT64)row * rowBytes;
+            dst.PlacedFootprint.Offset = (UINT64)dstOffset + (UINT64)dstRow * rowBytes;
             dst.PlacedFootprint.Footprint.Format = srcTex->dxgiFormat;
             dst.PlacedFootprint.Footprint.Width = (UINT)w;
             dst.PlacedFootprint.Footprint.Height = 1;
@@ -3640,14 +3699,15 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
             default: return  4u; // fallback
         }
     };
-    UINT correctedStride = 0;
+    // Per-slot fallback strides (only used if Java sent stride <= 0).
+    std::unordered_map<int, UINT> fallbackSlotStride;
     for (const PipelineDesc::InputElement& el : desc.inputElements) {
-        DXGI_FORMAT dfmt = toDxgiVertexFormat(el.format);
         UINT sz = ordinalByteSize(el.format);
         UINT end = (UINT)el.offset + sz;
-        if (end > correctedStride) correctedStride = end;
+        UINT& best = fallbackSlotStride[el.binding];
+        if (end > best) best = end;
     }
-    if (correctedStride > 0) {
+    if (!desc.inputElements.empty()) {
         // 重新构建 inputLayout，语义名称从 semanticStore 恢复（避免悬空指针）。
         // 先清空 semanticStore 以便重新填充。
         semanticStore.clear();
@@ -3691,8 +3751,10 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
                 ie.InstanceDataStepRate = 0;
             }
             char buf[128];
+            UINT shownStride = el.stride > 0 ? (UINT)el.stride
+                : fallbackSlotStride[el.binding];
             snprintf(buf, sizeof(buf), "  loc=%d bind=%d fmt=%d off=%d stride=%d step=%d semantic=%s idx=%u\n",
-                el.location, el.binding, el.format, el.offset, correctedStride, el.stepRate,
+                el.location, el.binding, el.format, el.offset, shownStride, el.stepRate,
                 el.semanticName.empty() ? "(fallback TEXCOORD)" : el.semanticName.c_str(),
                 semanticIndex);
             inputDescStr += buf;
@@ -3764,10 +3826,17 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         if (b.type == 8) ++pipeline->dynamicSamplerCount;
     }
     // 记录 per-slot 修正 stride，供 setVertexBuffer 覆盖 Java 传入的错误值。
-    for (const auto& ie : inputLayout) {
-        int slot = (int)ie.InputSlot;
-        if (!pipeline->vertexStrides.count(slot) || correctedStride > pipeline->vertexStrides[slot])
-            pipeline->vertexStrides[slot] = correctedStride;
+    // Use the real per-slot stride reported by Java (VertexFormat.getVertexSize /
+    // CreateInfo vertexBuffers stride).  Shaders may consume only a subset of a vertex
+    // format (e.g. entity_shadow uses Position/Color/UV0 while ENTITY vertices are
+    // 36 bytes); deriving stride from only the consumed elements reduces it to 24 and
+    // corrupts those draws.  Fall back to max(offset+size) per slot only when the
+    // reported stride is missing/non-positive.
+    for (const PipelineDesc::InputElement& el : desc.inputElements) {
+        int slot = (int)el.binding;
+        UINT stride = el.stride > 0 ? (UINT)el.stride : fallbackSlotStride[el.binding];
+        if (!pipeline->vertexStrides.count(slot) || stride > pipeline->vertexStrides[slot])
+            pipeline->vertexStrides[slot] = stride;
     }
     // Iris optional explicit per-slot stride overrides (0 is valid for zero buffer).
     for (const auto& ov : desc.strideOverrides) {
@@ -4699,13 +4768,86 @@ bool drawIndexedInstanced(CommandContext* ctx, UINT indexCount, UINT instanceCou
     return true;
 }
 
+// MC PrimitiveTopology.QUADS（ordinal 7）在 D3D12 没有原生拓扑，使用共享
+// 32 位索引缓冲把每 4 个顶点展开成两个三角形（0,1,2, 0,2,3）。
+static bool ensureQuadIndexBuffer(UINT vertexCount, std::string& err) {
+    UINT quads = vertexCount / 4;
+    if (quads == 0) return true;
+    if (gCtx.quadIb && gCtx.quadIbVertexCapacity >= vertexCount) return true;
+
+    UINT newCapVertices = 65536;
+    while (newCapVertices < vertexCount) {
+        if (newCapVertices > 0x40000000u) { err = "ensureQuadIndexBuffer: too many vertices"; return false; }
+        newCapVertices *= 2;
+    }
+    newCapVertices = (newCapVertices / 4) * 4;
+    UINT quadCount = newCapVertices / 4;
+    UINT indexCount = quadCount * 6;
+    UINT64 bytes = (UINT64)indexCount * sizeof(UINT);
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ComPtr<ID3D12Resource> res;
+    HRESULT hr = gCtx.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&res));
+    if (FAILED(hr)) {
+        err = "ensureQuadIndexBuffer: CreateCommittedResource failed " + hrText(hr);
+        return false;
+    }
+    void* mapped = nullptr;
+    hr = res->Map(0, nullptr, &mapped);
+    if (FAILED(hr) || !mapped) {
+        err = "ensureQuadIndexBuffer: Map failed " + hrText(hr);
+        return false;
+    }
+    UINT* idx = static_cast<UINT*>(mapped);
+    for (UINT q = 0; q < quadCount; ++q) {
+        UINT b = q * 4;
+        UINT o = q * 6;
+        idx[o + 0] = b + 0;
+        idx[o + 1] = b + 1;
+        idx[o + 2] = b + 2;
+        idx[o + 3] = b + 0;
+        idx[o + 4] = b + 2;
+        idx[o + 5] = b + 3;
+    }
+    res->Unmap(0, nullptr);
+    gCtx.quadIb = res;
+    gCtx.quadIbVertexCapacity = newCapVertices;
+    return true;
+}
+
 bool drawInstanced(CommandContext* ctx, UINT vertexCount, UINT instanceCount,
     UINT firstVertex, UINT startInstanceLocation, std::string& err) {
     if (!ctx || !ctx->listOpen) { err = "draw: no open command list"; return false; }
     if (!ctx->inRenderPass) { err = "draw: no open render pass"; return false; }
     if (ctx->currentPipeline && ctx->currentPipeline->suppressDraw) return true;
-    DBG_LOG_DEBUG("draw: vertexCount=%u instance=%u firstVertex=%u",
-        vertexCount, instanceCount, firstVertex);
+    DBG_LOG_DEBUG("draw: vertexCount=%u instance=%u firstVertex=%u topology=%d",
+        vertexCount, instanceCount, firstVertex,
+        ctx->currentPipeline ? ctx->currentPipeline->topology : -1);
+    if (ctx->currentPipeline && ctx->currentPipeline->topology == 7 && vertexCount >= 4) {
+        if (!ensureQuadIndexBuffer(vertexCount, err)) return false;
+        D3D12_INDEX_BUFFER_VIEW ibv{};
+        ibv.BufferLocation = gCtx.quadIb->GetGPUVirtualAddress();
+        ibv.SizeInBytes = gCtx.quadIbVertexCapacity / 4 * 6 * sizeof(UINT);
+        ibv.Format = DXGI_FORMAT_R32_UINT;
+        ctx->commandList->IASetIndexBuffer(&ibv);
+        UINT indexCount = (vertexCount / 4) * 6;
+        // vertexCount 对应的索引模式从 0 开始；firstVertex 通过 BaseVertexLocation 叠加。
+        ctx->commandList->DrawIndexedInstanced(indexCount, instanceCount,
+            0, (INT)firstVertex, startInstanceLocation);
+        return true;
+    }
     ctx->commandList->DrawInstanced(vertexCount, instanceCount, firstVertex, startInstanceLocation);
     return true;
 }

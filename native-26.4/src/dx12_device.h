@@ -21,6 +21,7 @@
 #include <dcomp.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -134,11 +135,23 @@ struct DeviceContext {
     HANDLE queueFenceEvent = nullptr;   // waitForQueueFenceValue 用（每调用新建 event，不共享）
     UINT64 queueFenceValue = 0;         // 每次 ExecuteCommandLists 后递增
 
+    // 仅由“命令列表提交”(submitCommandList) 推进的 fence/counter，专供 createFence
+    // token 与读回等待使用。queueFenceValue 还会被 Present 完成信号、诊断读回和
+    // deviceWaitIdle 推进；若共用，createFence token 可能在它对应的命令列表真正
+    // 提交前就被 Present/诊断信号提前满足，导致 F2 截图等读回任务读到尚未写入的
+    // READBACK buffer（截图错乱/花屏）。
+    ComPtr<ID3D12Fence> submitFence;
+    UINT64 submitFenceValue = 0;        // 每次 submitCommandList Execute 后递增
+
     // 诊断（调试层）：设备移除时 GetDeviceRemovedReason + InfoQueue 消息定位根因
     ComPtr<ID3D12InfoQueue> infoQueue;
 
     // P22: blit 全屏四边形管线（懒初始化，device 级单例）
     std::unique_ptr<BlitPipeline> blitPipeline;
+
+    // MC PrimitiveTopology.QUADS（实体阴影等非索引绘制）通过共享索引缓冲展开为三角形。
+    ComPtr<ID3D12Resource> quadIb;
+    UINT quadIbVertexCapacity = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -445,9 +458,11 @@ UINT currentDrawFrameSlot(CommandContext* ctx);
 // 当前全局队列 fence 值（Java 侧 createFence 记录用：目标 = 当前值 + 1，
 // 下一次任意 ctx 的提交完成后达成——官方语义"共享 encoder 的下一次 submit"）。
 UINT64 currentQueueFenceValue();
-// 等待全局队列 fence 达到 value（createFence token 的 awaitCompletion 用；
-// 等待对象是设备级 queueFence，而非 per-ctx fence）。
+// 等待全局队列 fence 达到 value（Present/设备空闲/诊断用；等待对象是 queueFence）。
 bool waitForQueueFenceValue(UINT64 value, UINT64 timeoutNs, std::string& err);
+// 仅随 submitCommandList 推进的提交 fence（createFence token / 读回等待用）。
+UINT64 currentSubmitFenceValue();
+bool waitForSubmitFenceValue(UINT64 value, UINT64 timeoutNs, std::string& err);
 
 // 立即读 GPU 时间戳（等价官方 getTimestampNow：临时 query + 提交 + 读回）。
 long long getTimestampNow(CommandContext* ctx, std::string& err);
