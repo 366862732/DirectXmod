@@ -33,7 +33,7 @@ function Write-Checksums([string]$Path) {
     }
 }
 
-$stemRegex = [regex]'^DirectXmod-(?<mod>.+)-(?<game>[0-9]+(?:\.[0-9]+)*(?:~[0-9.]+)?)(?<src>-sources)?\.jar$'
+$stemRegex = [regex]'^DirectXmod-(?<mod>.+)-(?<game>[0-9]+(?:\.[0-9]+)*(?:~[0-9.]+)?)(?:-(?<variant>perf|glcompat))?(?<src>-sources)?\.jar$'
 $entries = @{}
 
 foreach ($file in Get-ChildItem -Path $SourceDir -File -Filter '*.jar') {
@@ -47,21 +47,23 @@ foreach ($file in Get-ChildItem -Path $SourceDir -File -Filter '*.jar') {
     $gameToken = $m.Groups['game'].Value
     $gameVersions = @($gameToken -split '~')
     $primaryGame = $gameVersions[0]
+    $variant = if ($m.Groups['variant'].Success) { $m.Groups['variant'].Value } else { $null }
     $isSources = $m.Groups['src'].Success
-    $key = "$modVersion|$gameToken"
+    $key = "$modVersion|$gameToken|$variant"
 
     if (-not $entries.ContainsKey($key)) {
         if ($primaryGame.StartsWith('1.21')) {
             $groupId = 'com.xgdt'
-            $artifactId = 'gl4dx11'
+            $artifactId = if ($variant) { "gl4dx11-$variant" } else { 'gl4dx11' }
         } else {
             $groupId = 'com.dx12'
-            $artifactId = 'gl4dx12'
+            $artifactId = if ($variant) { "gl4dx12-$variant" } else { 'gl4dx12' }
         }
         $entries[$key] = [ordered]@{
             modVersion     = $modVersion
             gameToken      = $gameToken
             gameVersions   = $gameVersions
+            variant        = $variant
             mavenVersion   = "$modVersion+$primaryGame"
             groupId        = $groupId
             artifactId     = $artifactId
@@ -119,6 +121,7 @@ foreach ($entry in $entries.Values) {
     }
 
     $gameLabel = $entry.gameVersions -join ' / '
+    $variantLabel = if ($entry.variant) { " ($($entry.variant) layer)" } else { '' }
     $pom = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0"
@@ -130,7 +133,7 @@ foreach ($entry in $entries.Values) {
   <version>$($entry.mavenVersion)</version>
   <packaging>jar</packaging>
   <name>DirectXmod</name>
-  <description>DirectXmod for Minecraft $gameLabel</description>
+  <description>DirectXmod for Minecraft $gameLabel$variantLabel</description>
 </project>
 "@
     Write-TextFile $pomTarget $pom
@@ -157,6 +160,7 @@ foreach ($entry in $entries.Values) {
         version       = $entry.mavenVersion
         modVersion    = $entry.modVersion
         gameVersions  = $entry.gameVersions
+        variant       = $entry.variant
         groupId       = $entry.groupId
         artifactId    = $entry.artifactId
         maven         = [ordered]@{
