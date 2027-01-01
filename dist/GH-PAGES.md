@@ -54,7 +54,7 @@ python -m http.server 8000 --directory .\dist
 powershell -NoProfile -ExecutionPolicy Bypass -File .\dist\rebuild-maven-repo.ps1
 ```
 
-脚本会扫描 `dist\1.7-Beta\DirectXmod-<modVersion>-<gameVersion>[-sources].jar`，
+脚本会扫描 `dist\1.7-Beta\DirectXmod-<modVersion>-<gameVersion>[-perf|-glcompat][-sources].jar`，
 重建：
 
 - `maven/com/dx12/gl4dx12/<version>/...`（及 `com.xgdt:gl4dx11`）
