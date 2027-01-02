@@ -82,18 +82,18 @@ jobs:
           submodules: false
           fetch-depth: 1
 
-      - name: Set up JDK 25
+      - name: Set up JDK 27
         uses: actions/setup-java@v4
         with:
           distribution: zulu
-          java-version: '25'
+          java-version: '27'
 
       # 26.4's LWJGL version format needs Loom >= 1.19.x;
       # Loom 1.20 needs Gradle 9.9, so use Gradle 9.8.1 + Loom 1.19.7 here.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '9.8.1'
+          gradle-version: '9.9.4'
 
       - name: Download DLL
         uses: actions/download-artifact@v4
