@@ -136,7 +136,7 @@ DirectXmod/
 2. **编译 fabric jar**：
    ```bat
    cd fabric-26.4
-   gradlew.bat build
+   gradlew build -x test
    ```
    产物：`fabric-26.4/build/libs/*.jar`（其他版本在对应的 `fabric-<版本>/build/libs/`）。
 

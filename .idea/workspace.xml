@@ -11,11 +11,10 @@
     <list default="true" id="c9c16bad-2504-41fa-a75b-2b082b3bb1eb" name="更改" comment="修正Github Actions工作流">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/DLSS/NVIDIAImageScaling" beforeDir="false" />
-      <change beforePath="$PROJECT_DIR$/fabric-26.4/gradle/wrapper/gradle-wrapper.properties" beforeDir="false" afterPath="$PROJECT_DIR$/fabric-26.4/gradle/wrapper/gradle-wrapper.properties" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/fabric-26.4/src/main/java/com/xgdt/dx12/iris/Dx12GraphicsPipeline.java" beforeDir="false" afterPath="$PROJECT_DIR$/fabric-26.4/src/main/java/com/xgdt/dx12/iris/Dx12GraphicsPipeline.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/fabric-26.4/src/main/java/com/xgdt/dx12/iris/Dx12GraphicsShader.java" beforeDir="false" afterPath="$PROJECT_DIR$/fabric-26.4/src/main/java/com/xgdt/dx12/iris/Dx12GraphicsShader.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/fabric-26.4/src/main/java/com/xgdt/dx12/iris/Dx12RenderBackend.java" beforeDir="false" afterPath="$PROJECT_DIR$/fabric-26.4/src/main/java/com/xgdt/dx12/iris/Dx12RenderBackend.java" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/fabric-26.4/src/main/java/com/xgdt/dx12/iris/Dx12WorldCommands.java" beforeDir="false" afterPath="$PROJECT_DIR$/fabric-26.4/src/main/java/com/xgdt/dx12/iris/Dx12WorldCommands.java" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/README.en.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.en.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/fabric-26.4/build.gradle" beforeDir="false" afterPath="$PROJECT_DIR$/fabric-26.4/build.gradle" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/fabric-26.4/gradle.properties" beforeDir="false" afterPath="$PROJECT_DIR$/fabric-26.4/gradle.properties" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -90,61 +89,61 @@
   </component>
   <component name="NextEditCompletionFeaturesState">
     <decayedCancelled>
-      <entry key="MS100" value="1.0039607928717058" />
-      <entry key="MS500" value="1.3793441312355808" />
-      <entry key="S2" value="2.833261130216272" />
-      <entry key="S5" value="4.468508764123102" />
-      <entry key="S10" value="6.094711585935406" />
-      <entry key="S30" value="8.654715187133432" />
-      <entry key="S60" value="10.789456571871153" />
-      <entry key="M2" value="14.197538703102339" />
-      <entry key="M5" value="22.948733463378247" />
-      <entry key="M10" value="33.467688639616284" />
-      <entry key="M15" value="42.052005165249746" />
-      <entry key="M30" value="59.37999311553355" />
-      <entry key="H1" value="74.93261637324855" />
-      <entry key="H2" value="85.62725939490153" />
-      <entry key="H4" value="91.93641543588795" />
-      <entry key="D1" value="97.76628295707337" />
-      <entry key="W1" value="98.8223158016719" />
+      <entry key="MS100" value="1.0454366411662597" />
+      <entry key="MS500" value="1.5388665725218353" />
+      <entry key="S2" value="1.85678195476857" />
+      <entry key="S5" value="1.9400452280747729" />
+      <entry key="S10" value="1.9726518405930689" />
+      <entry key="S30" value="2.6053737556820704" />
+      <entry key="S60" value="4.857992608781747" />
+      <entry key="M2" value="10.772288139425319" />
+      <entry key="M5" value="27.50590510492256" />
+      <entry key="M10" value="45.583994933517516" />
+      <entry key="M15" value="58.06067144021251" />
+      <entry key="M30" value="81.15084607126336" />
+      <entry key="H1" value="101.391465512265" />
+      <entry key="H2" value="115.36573904167956" />
+      <entry key="H4" value="123.66043335451027" />
+      <entry key="D1" value="131.3645316541464" />
+      <entry key="W1" value="132.76434168393968" />
     </decayedCancelled>
     <decayedSelected>
-      <entry key="MS100" value="2.0345443198786015E-18" />
-      <entry key="MS500" value="2.8952990708275067E-4" />
-      <entry key="S2" value="0.13044377472546037" />
-      <entry key="S5" value="0.44276110765098176" />
-      <entry key="S10" value="0.6657557612840432" />
-      <entry key="S30" value="0.9437723313130498" />
-      <entry key="S60" value="1.2114373545070671" />
-      <entry key="M2" value="1.627479333748039" />
-      <entry key="M5" value="2.4564439065344494" />
-      <entry key="M10" value="3.1987850814059082" />
-      <entry key="M15" value="3.726511731981968" />
-      <entry key="M30" value="4.74073286158115" />
-      <entry key="H1" value="5.63282249209991" />
-      <entry key="H2" value="6.241837377406606" />
-      <entry key="H4" value="6.599940559531209" />
-      <entry key="D1" value="6.9301871870580305" />
-      <entry key="W1" value="6.989946851193484" />
+      <entry key="MS100" value="0.0" />
+      <entry key="MS500" value="8.644221865633004E-254" />
+      <entry key="S2" value="5.422274206971865E-64" />
+      <entry key="S5" value="4.9393831134748735E-26" />
+      <entry key="S10" value="2.2236506465843018E-13" />
+      <entry key="S30" value="6.548137377389335E-5" />
+      <entry key="S60" value="0.010090814708547651" />
+      <entry key="M2" value="0.14853476647708533" />
+      <entry key="M5" value="0.9428267708570978" />
+      <entry key="M10" value="1.9817441686252328" />
+      <entry key="M15" value="2.7081799026598197" />
+      <entry key="M30" value="4.041410753448054" />
+      <entry key="H1" value="5.200796011619617" />
+      <entry key="H2" value="5.997694308310654" />
+      <entry key="H4" value="6.469578142491912" />
+      <entry key="D1" value="6.907182881980704" />
+      <entry key="W1" value="6.986627458357649" />
     </decayedSelected>
     <decayedShown>
-      <entry key="MS100" value="0.003960805303440431" />
-      <entry key="MS500" value="0.4055372370096975" />
-      <entry key="S2" value="2.302297712115111" />
-      <entry key="S5" value="4.473278700985774" />
-      <entry key="S10" value="6.470054280044796" />
-      <entry key="S30" value="9.471775516492526" />
-      <entry key="S60" value="11.927586994249094" />
-      <entry key="M2" value="15.780829677984064" />
-      <entry key="M5" value="25.38081199724263" />
-      <entry key="M10" value="36.65085235630163" />
-      <entry key="M15" value="45.76619723670406" />
-      <entry key="M30" value="64.11251827090986" />
-      <entry key="H1" value="80.56036543672549" />
-      <entry key="H2" value="91.8662170348258" />
-      <entry key="H4" value="98.53481346735911" />
-      <entry key="D1" value="104.6961971037372" />
-      <entry key="W1" value="105.81222323234226" />
+      <entry key="MS100" value="0.05788435004124232" />
+      <entry key="MS500" value="0.7710569944375821" />
+      <entry key="S2" value="1.540787850196198" />
+      <entry key="S5" value="1.7984225765105848" />
+      <entry key="S10" value="1.8990255330452954" />
+      <entry key="S30" value="2.5801957551849566" />
+      <entry key="S60" value="4.854694523752008" />
+      <entry key="M2" value="10.910265624519456" />
+      <entry key="M5" value="28.436652933029944" />
+      <entry key="M10" value="47.55465590292448" />
+      <entry key="M15" value="60.75894912356357" />
+      <entry key="M30" value="85.18477823099411" />
+      <entry key="H1" value="106.58733442738783" />
+      <entry key="H2" value="121.36054433471554" />
+      <entry key="H4" value="130.12843834534223" />
+      <entry key="D1" value="138.2714322012208" />
+      <entry key="W1" value="139.75092828276257" />
     </decayedShown>
   </component>
   <component name="ProblemsViewState">
@@ -199,7 +198,7 @@
     "project.structure.side.proportion": "0.2",
     "python.packages.toolwindow.project.migrated.to.right.top.v2": "true",
     "rider.solution.caches.last.open.build": "IU-263.9005.84",
-    "rider.solution.caches.last.open.time": "1798891738020",
+    "rider.solution.caches.last.open.time": "1798892859629",
     "settings.editor.selected.configurable": "reference.settingsdialog.project.gradle",
     "to.speed.mode.migration.done": "true",
     "vue.rearranger.settings.migration": "true",

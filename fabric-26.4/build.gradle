@@ -1,5 +1,5 @@
 plugins {
-    id 'net.fabricmc.fabric-loom' version '1.19.7'
+    id 'net.fabricmc.fabric-loom' version '1.21.0-alpha.8'
     id 'maven-publish'
 }
 

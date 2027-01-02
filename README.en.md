@@ -158,8 +158,8 @@ DirectXmod/
 
 2. **Build the fabric jar**:
    ```bat
-   cd fabric
-   gradlew.bat build
+   cd fabric-26.4
+   gradlew build -x test
    ```
    Output: `fabric/build/libs/DirectXmod-0.1.0.jar`
 
