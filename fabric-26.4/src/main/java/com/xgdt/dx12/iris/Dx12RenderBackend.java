@@ -235,6 +235,12 @@ public final class Dx12RenderBackend implements RenderBackend {
         } catch (Exception e) {
             throw new IllegalStateException("Iris DX12 shader compile failed: " + name, e);
         }
+        if ("1".equals(System.getenv("DX12_LOG_IRIS"))) {
+            System.err.println("[iris-dx12] createGraphicsShader '" + name + "' vs="
+                + (compiled.vertexHlsl() == null ? 0 : compiled.vertexHlsl().length()) + " fs="
+                + (compiled.fragmentHlsl() == null ? 0 : compiled.fragmentHlsl().length())
+                + " slots=" + compiled.plan().slots().size());
+        }
         return new Dx12GraphicsShader(this, name, source, resources, uniforms, compiled);
     }
 
@@ -249,6 +255,11 @@ public final class Dx12RenderBackend implements RenderBackend {
             compiled = this.shaderCompiler.compileCompute(name, source);
         } catch (Exception e) {
             throw new IllegalStateException("Iris DX12 compute shader compile failed: " + name, e);
+        }
+        if ("1".equals(System.getenv("DX12_LOG_IRIS"))) {
+            System.err.println("[iris-dx12] createComputePipeline '" + name + "' local="
+                + compiled.localX() + "x" + compiled.localY() + "x" + compiled.localZ()
+                + " slots=" + compiled.plan().slots().size());
         }
         return new Dx12ComputePipeline(this, name, source, resources, uniforms, compiled);
     }

@@ -22,6 +22,10 @@ import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import net.irisshaders.iris.backend.GraphicsPipeline;
 import net.irisshaders.iris.backend.IrisRenderPass;
@@ -38,6 +42,20 @@ import org.slf4j.LoggerFactory;
  */
 public final class Dx12WorldCommands implements WorldPassCommands {
     private static final Logger LOGGER = LoggerFactory.getLogger("gl4dx12/iris");
+    private static final boolean DEBUG_IRIS = "1".equals(System.getenv("DX12_LOG_IRIS"));
+    private static final Map<String, AtomicInteger> PASS_LOGGED = new ConcurrentHashMap<>();
+    private static final Map<String, AtomicInteger> BIND_LOGGED = new ConcurrentHashMap<>();
+    private static final Map<String, AtomicInteger> DRAW_LOGGED = new ConcurrentHashMap<>();
+    private static final Map<String, long[]> LAST_PASS_HANDLES = new ConcurrentHashMap<>();
+    private static final AtomicInteger DEBUG_DUMPS = new AtomicInteger();
+
+    private static void logLimited(Map<String, AtomicInteger> map, String key, String message) {
+        AtomicInteger count = map.computeIfAbsent(key, k -> new AtomicInteger());
+        int n = count.incrementAndGet();
+        if (n <= 3) {
+            System.err.println("[iris-dx12] " + message);
+        }
+    }
 
     private static final int USAGE_VERTEX = 0x20;
     private static final int USAGE_INDEX = 0x40;
@@ -120,6 +138,51 @@ public final class Dx12WorldCommands implements WorldPassCommands {
         }
         RenderArea requested = descriptor.renderArea();
         RenderArea a = requested != null ? requested : deriveArea(colors, depth);
+        if (DEBUG_IRIS) {
+            String label = null;
+            try {
+                label = descriptor.label() == null ? null : descriptor.label().get();
+            } catch (Throwable ignored) {
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("pass '").append(label).append("' colors=").append(colors.size());
+            for (GpuTextureView v : colors) {
+                long h = (v != null && v.texture() instanceof Dx12GpuTexture t) ? t.handle() : 0L;
+                sb.append('[').append(v == null ? "null"
+                    : v.texture().getFormat() + "@" + v.getWidth(0) + "x" + v.getHeight(0)
+                        + "#" + Long.toHexString(h))
+                    .append(clearFlags[colors.indexOf(v)] != 0 ? "*" : "").append(']');
+            }
+            sb.append(" depth=").append(depth == null ? "no"
+                : depth.texture().getFormat() + "@" + depth.getWidth(0) + "x" + depth.getHeight(0)
+                    + (depthClearFlag != 0 ? "*" : ""));
+            sb.append(" area=").append(a.x()).append(',').append(a.y()).append(' ')
+                .append(a.width()).append('x').append(a.height());
+            logLimited(PASS_LOGGED, String.valueOf(label), sb.toString());
+            long[] handles = new long[colors.size()];
+            for (int i = 0; i < colors.size(); i++) {
+                GpuTextureView v = colors.get(i);
+                handles[i] = (v != null && v.texture() instanceof Dx12GpuTexture t) ? t.handle() : 0L;
+            }
+            if ("Sky".equals(String.valueOf(label)) && DEBUG_DUMPS.incrementAndGet() == 4) {
+                readDebugTarget("composite4_7", LAST_PASS_HANDLES.get("composite4"), 1);
+                readDebugTarget("composite11_7", LAST_PASS_HANDLES.get("composite11"), 0);
+                readDebugTarget("composite12_7", LAST_PASS_HANDLES.get("composite12"), 0);
+                readDebugTarget("final_out", LAST_PASS_HANDLES.get("final"), 0);
+                long[] skyPrev = LAST_PASS_HANDLES.get("Sky");
+                if (skyPrev != null) {
+                    readDebugTarget("sky0", skyPrev, 0);
+                    readDebugTarget("sky1", skyPrev, 1);
+                    readDebugTarget("sky2", skyPrev, 2);
+                    readDebugTarget("sky3", skyPrev, 3);
+                    readDebugTarget("sky4", skyPrev, 4);
+                    readDebugTarget("sky5", skyPrev, 5);
+                    readDebugTarget("sky6", skyPrev, 6);
+                    readDebugTarget("sky7", skyPrev, 7);
+                }
+            }
+            LAST_PASS_HANDLES.put(String.valueOf(label), handles);
+        }
         beginNative(colors, depth, a, clearFlags, clearColors, depthClearFlag, depthClearValue);
     }
 
@@ -129,6 +192,23 @@ public final class Dx12WorldCommands implements WorldPassCommands {
             return new RenderArea(0, 0, 1, 1);
         }
         return new RenderArea(0, 0, v.getWidth(0), v.getHeight(0));
+    }
+
+    private static void readDebugTarget(String tag, long[] handles, int index) {
+        if (handles == null || index >= handles.length || handles[index] == 0L) {
+            System.err.println("[iris-dx12] read " + tag + ": no handle");
+            return;
+        }
+        int[] px = Dx12Native.dx12ReadbackTexturePixels(handles[index]);
+        String summary = "null";
+        if (px != null && px.length >= 36) {
+            int c = (1 * 3 + 1) * 4;
+            summary = "center=(" + px[c] + "," + px[c + 1] + "," + px[c + 2] + ","
+                + px[c + 3] + ") tl=(" + px[0] + "," + px[1] + "," + px[2] + ") br=("
+                + px[32] + "," + px[33] + "," + px[34] + ")";
+        }
+        System.err.println("[iris-dx12] read " + tag + " handle=0x"
+            + Long.toHexString(handles[index]) + " " + summary);
     }
 
     private void beginNative(List<GpuTextureView> colors, GpuTextureView depth, RenderArea a,
@@ -236,6 +316,11 @@ public final class Dx12WorldCommands implements WorldPassCommands {
             return;
         }
         this.currentPipeline = p;
+        if (DEBUG_IRIS) {
+            logLimited(BIND_LOGGED, p.name(), "bind '" + p.name() + "' valid=" + p.isValid()
+                + " pending=" + p.isPending() + " zero=" + p.isResolvedZero()
+                + " closed=" + p.isClosedForDebug());
+        }
         if (!p.isValid()) {
             this.bound = null;
             this.skipDraw = true;
@@ -389,7 +474,13 @@ public final class Dx12WorldCommands implements WorldPassCommands {
 
     @Override
     public void draw(int count, int instances, int first, int firstInstance) {
-        if (!prepareDraw()) {
+        boolean ready = prepareDraw();
+        if (DEBUG_IRIS) {
+            String n = this.currentPipeline == null ? "?" : this.currentPipeline.name();
+            logLimited(DRAW_LOGGED, n + "/draw", "draw '" + n + "' count=" + count
+                + " ready=" + ready + " skip=" + this.skipDraw + " bound=" + (this.bound != null));
+        }
+        if (!ready) {
             return;
         }
         if (!Dx12Native.dx12Draw(this.ctx, count, instances, first, firstInstance)) {
@@ -400,7 +491,14 @@ public final class Dx12WorldCommands implements WorldPassCommands {
     @Override
     public void drawIndexed(int count, int instances, int first, int offset,
         int firstInstance) {
-        if (!prepareDraw()) {
+        boolean ready = prepareDraw();
+        if (DEBUG_IRIS) {
+            String n = this.currentPipeline == null ? "?" : this.currentPipeline.name();
+            logLimited(DRAW_LOGGED, n + "/drawIndexed", "drawIndexed '" + n + "' count="
+                + count + " ready=" + ready + " skip=" + this.skipDraw
+                + " bound=" + (this.bound != null));
+        }
+        if (!ready) {
             return;
         }
         if (!Dx12Native.dx12DrawIndexed(this.ctx, count, instances, first, offset,

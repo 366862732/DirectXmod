@@ -60,6 +60,18 @@ final class Dx12GraphicsPipeline implements GraphicsPipeline {
         return !this.closed && this.resolveIfDone() != 0L;
     }
 
+    boolean isPending() {
+        return !this.pendingHandle.isDone();
+    }
+
+    boolean isResolvedZero() {
+        return this.pendingHandle.isDone() && this.resolveIfDone() == 0L;
+    }
+
+    boolean isClosedForDebug() {
+        return this.closed;
+    }
+
     boolean hasDepth() {
         return this.hasDepth;
     }

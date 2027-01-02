@@ -91,6 +91,12 @@ final class Dx12GraphicsShader implements GraphicsShader {
                 .fallbackVertexBinding(state.vertexFormats())
             : -1;
         boolean hasDepth = state.depthState() != null;
+        if ("1".equals(System.getenv("DX12_LOG_IRIS"))) {
+            System.err.println("[iris-dx12] createPipeline '" + this.name + "' colors="
+                + fb.colorAttachmentCount() + " written=" + written + " outputLoc="
+                + state.outputLocations() + " blends=" + state.blendModes() + " depth="
+                + hasDepth + " vanilla=" + (state.vanillaPipeline() != null));
+        }
 
         if (!background) {
             long handle = 0L;
@@ -131,6 +137,11 @@ final class Dx12GraphicsShader implements GraphicsShader {
                 }
                 future.complete(0L);
                 return;
+            }
+            if ("1".equals(System.getenv("DX12_LOG_IRIS"))) {
+                System.err.println("[iris-dx12] async pipeline '" + this.name + "' handle="
+                    + Long.toHexString(handle) + " closed=" + this.closed + " cancelled="
+                    + future.isCancelled());
             }
             if (!future.complete(handle) && handle != 0L) {
                 Dx12Native.dx12DestroyPipeline(handle);
