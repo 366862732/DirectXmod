@@ -43,6 +43,8 @@ void logFail(const char* what, const std::string& err) {
     std::fprintf(stderr, "[dx12] %s: %s\n", what, err.c_str());
 }
 
+thread_local std::string gLastComputePipelineError;
+
 const uint8_t* readBuffer(JNIEnv* env, jobject buf, jsize& outLen) {
     if (!buf) return nullptr;
     jlong cap = env->GetDirectBufferCapacity(buf);
@@ -155,6 +157,7 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GenerateMipmaps(
 
 JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateComputePipelineEx(
     JNIEnv* env, jclass, jobject desc) {
+    gLastComputePipelineError.clear();
     jsize total = 0;
     const uint8_t* p = readBuffer(env, desc, total);
     if (!p) {
@@ -184,10 +187,16 @@ JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12CreateComputePipe
     std::string err;
     Dx12ComputePipelineEx* pipeline = createIrisComputePipeline(d, err);
     if (!pipeline) {
+        gLastComputePipelineError = err;
         throwJava(env, "dx12CreateComputePipelineEx: " + err);
         return 0;
     }
     return reinterpret_cast<jlong>(pipeline);
+}
+
+JNIEXPORT jstring JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetLastComputePipelineError(
+    JNIEnv* env, jclass) {
+    return env->NewStringUTF(gLastComputePipelineError.c_str());
 }
 
 JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DestroyComputePipelineEx(

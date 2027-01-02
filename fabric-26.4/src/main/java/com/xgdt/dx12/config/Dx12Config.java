@@ -45,6 +45,10 @@ public class Dx12Config {
     private static final String KEY_LOD_NEAR = "lod_near_detail";
     /** 是否优先使用 DX12 后端：0 = 尊重原版 graphics backend 设置。 */
     private static final String KEY_PREFER_DX12 = "prefer_dx12";
+    /** 着色器磁盘缓存开关：1 = 开启（默认），0 = 关闭。 */
+    private static final String KEY_SHADER_CACHE = "shader_cache";
+    /** 着色器缓存目录；留空 = {game_dir}/config/gl4dx12/shader-cache。 */
+    private static final String KEY_SHADER_CACHE_DIR = "shader_cache_dir";
 
     /** LOD 距离滑块的下限（区块）。 */
     public static final int LOD_DISTANCE_MIN = 32;
@@ -112,6 +116,10 @@ public class Dx12Config {
      * 设成 0 则完全尊重原版设置。
      */
     private int preferDx12 = 1;
+    /** 着色器磁盘缓存（Java HLSL + native DXBC/DXIL）开关。 */
+    private int shaderCache = 1;
+    /** 着色器缓存目录；空字符串使用默认 config/gl4dx12/shader-cache。 */
+    private String shaderCacheDir = "";
 
     private Dx12Config() {
         configPath = Path.of(System.getProperty("user.dir"), FILE_NAME);
@@ -295,6 +303,24 @@ public class Dx12Config {
         save();
     }
 
+    public boolean isShaderCacheEnabled() { return shaderCache == 1; }
+
+    public int getShaderCache() { return shaderCache; }
+
+    public void setShaderCache(int enabled) {
+        this.shaderCache = enabled == 1 ? 1 : 0;
+        props.setProperty(KEY_SHADER_CACHE, String.valueOf(this.shaderCache));
+        save();
+    }
+
+    public String getShaderCacheDir() { return shaderCacheDir; }
+
+    public void setShaderCacheDir(String dir) {
+        this.shaderCacheDir = dir == null ? "" : dir.trim();
+        props.setProperty(KEY_SHADER_CACHE_DIR, this.shaderCacheDir);
+        save();
+    }
+
     /** 近圈 1 方块精度的半径（方块）。 */
     public int getLodNearDetail() { return lodNearDetail; }
 
@@ -418,15 +444,17 @@ public class Dx12Config {
                 prof = parseInt(props.getProperty(KEY_PROF, "0"), 0) == 1 ? 1 : 0;
                 hzb = parseInt(props.getProperty(KEY_HZB, "1"), 1) == 1 ? 1 : 0;
                 preferDx12 = parseInt(props.getProperty(KEY_PREFER_DX12, "1"), 1) == 1 ? 1 : 0;
+                shaderCache = parseInt(props.getProperty(KEY_SHADER_CACHE, "1"), 1) == 1 ? 1 : 0;
+                shaderCacheDir = props.getProperty(KEY_SHADER_CACHE_DIR, "").trim();
                 lodNearDetail = Math.max(384, Math.min(1024,
                     parseInt(props.getProperty(KEY_LOD_NEAR, "768"), 768)));
                 com.xgdt.dx12.dx12.Dx12RenderProf.ENABLED =
                     com.xgdt.dx12.dx12.Dx12Native.PROF || prof == 1;
-                LOGGER.info("[dx12-wm] Config loaded: aa_mode={} render_scale={} upscale_mode={} frame_gen={} frame_gen_frames={} ngx={} dlss_sr={} dlss_quality={} dlss_fg={} dlss_fg_frames={} xess_sr={} xess_quality={} lod={} lod_distance={} lod_quality={} lod_cache={} hzb={}",
+                LOGGER.info("[dx12-wm] Config loaded: aa_mode={} render_scale={} upscale_mode={} frame_gen={} frame_gen_frames={} ngx={} dlss_sr={} dlss_quality={} dlss_fg={} dlss_fg_frames={} xess_sr={} xess_quality={} lod={} lod_distance={} lod_quality={} lod_cache={} hzb={} shader_cache={}",
                     aaMode, renderScale, upscaleMode, frameGen, frameGenFrames,
                     ngxAppId.isEmpty() && ngxProjectId.isEmpty() ? "builtin" : "configured",
                     dlssSr, dlssQuality, dlssFg, dlssFgFrames, xessSr, xessQuality,
-                    lodEnabled, lodDistance, lodQuality, lodCache, hzb);
+                    lodEnabled, lodDistance, lodQuality, lodCache, hzb, shaderCache);
                 LOGGER.info("[dx12-wm] LOD 近圈精度半径={} 方块", lodNearDetail);
             } else {
                 LOGGER.info("[dx12-wm] No config file found, using defaults");
@@ -451,6 +479,12 @@ public class Dx12Config {
                 props.setProperty(KEY_LOD_DISTANCE, String.valueOf(lodDistance));
                 props.setProperty(KEY_LOD_QUALITY, String.valueOf(lodQuality));
                 props.setProperty(KEY_LOD_CACHE, String.valueOf(lodCache));
+                props.setProperty(KEY_PROF, String.valueOf(prof));
+                props.setProperty(KEY_HZB, String.valueOf(hzb));
+                props.setProperty(KEY_LOD_NEAR, String.valueOf(lodNearDetail));
+                props.setProperty(KEY_PREFER_DX12, String.valueOf(preferDx12));
+                props.setProperty(KEY_SHADER_CACHE, String.valueOf(shaderCache));
+                props.setProperty(KEY_SHADER_CACHE_DIR, shaderCacheDir);
                 save(); // save defaults
             }
         } catch (Exception e) {
@@ -459,13 +493,26 @@ public class Dx12Config {
     }
 
     private void save() {
+        Path tmp = null;
         try {
             Files.createDirectories(configPath.getParent());
-            try (var os = Files.newOutputStream(configPath)) {
+            tmp = Files.createTempFile(configPath.getParent(), "gl4dx12.", ".tmp");
+            try (var os = Files.newOutputStream(tmp)) {
                 props.store(os, "GL4DX12 Mod Configuration");
             }
+            try {
+                Files.move(tmp, configPath, StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, configPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+            tmp = null;
         } catch (Exception e) {
             LOGGER.warn("[dx12-wm] Failed to save config: {}", e.getMessage());
+        } finally {
+            if (tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (IOException ignored) { }
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 package com.xgdt.dx12.iris;
 
 import com.mojang.renderpearl.util.ShaderCompileException;
+import com.xgdt.dx12.dx12.Dx12ShaderCache;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
@@ -157,6 +158,54 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
 
     CompiledGraphics compileGraphics(String name, PatchedShader patched) throws ShaderCompileException {
         Plan plan = buildPlan(patched);
+        Dx12ShaderCache.KeyBuilder kb = Dx12ShaderCache.key("iris-hlsl-graphics")
+            .add(name);
+        for (PatchShaderType type : PatchShaderType.values()) {
+            kb.add(type.name()).add(patched.sources().get(type));
+        }
+        addPlanToKey(kb, plan);
+        kb.addBoolean(System.getenv("DX12_DUMP_IRIS_HLSL") != null);
+        String cacheKey = kb.build();
+        if (System.getenv("DX12_DUMP_IRIS_HLSL") != null) {
+            return compileGraphicsUncached(name, patched, plan);
+        }
+        try {
+            return Dx12ShaderCache.getOrCompute(cacheKey, new Dx12ShaderCache.Codec<>() {
+                @Override
+                public byte[] encode(CompiledGraphics value) throws Exception {
+                    return Dx12ShaderCache.encodeStrings(value.vertexHlsl(),
+                        value.geometryHlsl(), value.fragmentHlsl());
+                }
+
+                @Override
+                public CompiledGraphics decode(byte[] payload) throws Exception {
+                    String[] values = Dx12ShaderCache.decodeStrings(payload, 3);
+                    return new CompiledGraphics(values[0], values[1], values[2], plan);
+                }
+
+                @Override
+                public CompiledGraphics compute() throws Exception {
+                    return compileGraphicsUncached(name, patched, plan);
+                }
+            });
+        } catch (ShaderCompileException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ShaderCompileException("Iris shader cache/compile failed: " + e);
+        }
+    }
+
+    private static void addPlanToKey(Dx12ShaderCache.KeyBuilder kb, Plan plan) {
+        kb.addInt(plan.srvCount()).addInt(plan.uavCount()).addInt(plan.slots().size());
+        for (Slot slot : plan.slots()) {
+            kb.add(slot.kind().name()).add(slot.name()).add(slot.type())
+                .addInt(slot.reg()).addInt(slot.nativeType())
+                .addBoolean(slot.texelBuffer()).addBoolean(slot.writes());
+        }
+    }
+
+    private CompiledGraphics compileGraphicsUncached(String name, PatchedShader patched, Plan plan)
+        throws ShaderCompileException {
         Map<PatchShaderType, String> sources = patched.sources();
         String vsSource = sources.get(PatchShaderType.VERTEX);
         String gsSource = sources.get(PatchShaderType.GEOMETRY);
@@ -266,6 +315,45 @@ final class Dx12IrisShaderCompiler implements AutoCloseable {
         if (source == null) {
             throw new ShaderCompileException("Iris compute shader " + name + " has no compute stage");
         }
+        Dx12ShaderCache.KeyBuilder kb = Dx12ShaderCache.key("iris-hlsl-compute")
+            .add(name).add(source);
+        addPlanToKey(kb, plan);
+        kb.addBoolean(System.getenv("DX12_DUMP_IRIS_HLSL") != null);
+        String cacheKey = kb.build();
+        if (System.getenv("DX12_DUMP_IRIS_HLSL") != null) {
+            return compileComputeUncached(name, patched, plan, source);
+        }
+        try {
+            return Dx12ShaderCache.getOrCompute(cacheKey, new Dx12ShaderCache.Codec<>() {
+                @Override
+                public byte[] encode(CompiledCompute value) throws Exception {
+                    return Dx12ShaderCache.encodeIntsAndStrings(
+                        new int[] { value.localX(), value.localY(), value.localZ() },
+                        value.computeHlsl());
+                }
+
+                @Override
+                public CompiledCompute decode(byte[] payload) throws Exception {
+                    Dx12ShaderCache.IntsAndStrings data =
+                        Dx12ShaderCache.decodeIntsAndStrings(payload);
+                    return new CompiledCompute(data.strings()[0], plan,
+                        data.ints()[0], data.ints()[1], data.ints()[2]);
+                }
+
+                @Override
+                public CompiledCompute compute() throws Exception {
+                    return compileComputeUncached(name, patched, plan, source);
+                }
+            });
+        } catch (ShaderCompileException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ShaderCompileException("Iris compute shader cache/compile failed: " + e);
+        }
+    }
+
+    private CompiledCompute compileComputeUncached(String name, PatchedShader patched, Plan plan,
+        String source) throws ShaderCompileException {
         int[] local = new int[] { 1, 1, 1 };
         ByteBuffer spirv = compileSpirv(name + "_compute",
             rewriteIntegerSamplerReads(source), Shaderc.shaderc_compute_shader);

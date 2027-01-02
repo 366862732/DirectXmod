@@ -1,5 +1,6 @@
 package com.xgdt.dx12.mixin;
 
+import com.xgdt.dx12.dx12.Dx12Native;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import org.spongepowered.asm.mixin.Mixin;
@@ -19,6 +20,7 @@ public class ClientPacketListenerLoginDebugMixin {
 
     @Inject(method = "handleLogin", at = @At("HEAD"), remap = false)
     private void dx12_handleLoginDebug(ClientboundLoginPacket packet, CallbackInfo ci) {
+        if (!Dx12Native.LOG_VERBOSE) return;
         System.err.println("[dx12-debug] ClientPacketListener.handleLogin() called — login packet received");
         System.err.flush();
     }

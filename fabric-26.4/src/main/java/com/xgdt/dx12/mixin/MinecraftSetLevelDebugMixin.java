@@ -1,5 +1,6 @@
 package com.xgdt.dx12.mixin;
 
+import com.xgdt.dx12.dx12.Dx12Native;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import org.spongepowered.asm.mixin.Mixin;
@@ -22,6 +23,7 @@ public class MinecraftSetLevelDebugMixin {
 
     @Inject(method = "setLevel", at = @At("HEAD"), remap = false)
     private void dx12_setLevelDebug(ClientLevel level, CallbackInfo ci) {
+        if (!Dx12Native.LOG_VERBOSE) return;
         System.err.println("[dx12-debug] Minecraft.setLevel() called: level=" + (level != null ? "non-null" : "NULL"));
         System.err.flush();
     }

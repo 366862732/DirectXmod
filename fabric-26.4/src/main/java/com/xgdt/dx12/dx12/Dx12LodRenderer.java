@@ -24,8 +24,10 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.lang.reflect.Method;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.culling.Frustum;
@@ -1670,6 +1672,9 @@ public final class Dx12LodRenderer {
 
     /** 首次真正进入 LOD 渲染时打一条日志，便于确认该功能在正式整合包里确实在跑。 */
     private boolean activeLogged;
+    private boolean irisSkipLogged;
+    private static volatile boolean irisLookupDone;
+    private static volatile Method irisPackInUseQuickMethod;
 
     private long lastDiagnosticNanos;
 
@@ -1734,8 +1739,49 @@ public final class Dx12LodRenderer {
         return INSTANCE;
     }
 
+    /**
+     * Iris shader packs (e.g. Sundial) own the main target/depth pipeline and
+     * their DH shaders; the legacy gl4dx12 voxel-LOD pass is not compatible
+     * with that pipeline and would overwrite near terrain. Skip it while an
+     * Iris shader pack is active (Iris off/Blaze3D keeps the voxel LOD).
+     */
+    private static boolean irisShaderPackActive() {
+        if (!irisLookupDone) {
+            synchronized (Dx12LodRenderer.class) {
+                if (!irisLookupDone) {
+                    Method method = null;
+                    if (FabricLoader.getInstance().isModLoaded("iris")) {
+                        try {
+                            Class<?> iris = Class.forName("net.irisshaders.iris.Iris");
+                            method = iris.getMethod("isPackInUseQuick");
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    irisPackInUseQuickMethod = method;
+                    irisLookupDone = true;
+                }
+            }
+        }
+        Method method = irisPackInUseQuickMethod;
+        if (method == null) {
+            return false;
+        }
+        try {
+            return Boolean.TRUE.equals(method.invoke(null));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public void renderFrame() {
         if (!Dx12Config.getInstance().isLodActive() || !Dx12Device.isInitialized()) {
+            return;
+        }
+        if (irisShaderPackActive()) {
+            if (!this.irisSkipLogged) {
+                this.irisSkipLogged = true;
+                LOGGER.info("[lod] Iris shaderpack active; skipping gl4dx12 voxel LOD (Iris/DH owns far terrain)");
+            }
             return;
         }
         Minecraft minecraft = Minecraft.getInstance();

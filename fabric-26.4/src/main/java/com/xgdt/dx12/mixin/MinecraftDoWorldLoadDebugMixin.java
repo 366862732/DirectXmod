@@ -1,5 +1,6 @@
 package com.xgdt.dx12.mixin;
 
+import com.xgdt.dx12.dx12.Dx12Native;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -22,6 +23,7 @@ public class MinecraftDoWorldLoadDebugMixin {
             net.minecraft.server.WorldStem worldStem,
             java.util.Optional<net.minecraft.world.level.gamerules.GameRules> gameRules,
             boolean newWorld, CallbackInfo ci) {
+        if (!Dx12Native.LOG_VERBOSE) return;
         System.err.println("[dx12-debug] Minecraft.doWorldLoad() ENTERED — world loading started");
         System.err.flush();
     }

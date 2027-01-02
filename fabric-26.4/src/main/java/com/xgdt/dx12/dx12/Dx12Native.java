@@ -658,6 +658,18 @@ public final class Dx12Native {
     /** Destroy a compute pipeline created by {@link #dx12CreateComputePipelineEx}. */
     public static native void dx12DestroyComputePipelineEx(long pipeline);
 
+    /** Last error from dx12CreateComputePipelineEx on the calling thread. */
+    public static native String dx12GetLastComputePipelineError();
+
+    /**
+     * Configure the native shader bytecode disk cache directory. An empty
+     * string disables disk caching.
+     */
+    public static native void dx12SetShaderCacheDir(String directory);
+
+    /** Native shader cache runtime statistics summary. */
+    public static native String dx12GetShaderCacheStats();
+
     /** Dispatch a generic compute pipeline with extended bindings. */
     public static native boolean dx12IrisComputeDispatch(long ctx, long pipeline,
         int[] types, long[] buffers, long[] offsets, long[] lengths,

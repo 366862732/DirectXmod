@@ -60,6 +60,11 @@ void dbgLogDebug(const char* fmt, ...);
 // 设置日志级别（0=ERR 1=WARN 2=INFO 3=DEBUG）
 void setLogLevel(int level);
 
+// Persistent shader bytecode cache directory (empty disables disk caching)
+// and runtime hit/miss/dedup statistics.
+void setShaderCacheDir(const std::string& dir);
+std::string shaderCacheStats();
+
 // 高频调试宏：默认静默，DX12_LOG_VERBOSE=1 或编译时 DX12_DEBUG_VERBOSE 宏开启
 #ifdef DX12_DEBUG_VERBOSE
 #define DBG_LOG_DEBUG(...) dbgLogDebug(__VA_ARGS__)

@@ -1,6 +1,7 @@
 package com.xgdt.dx12.mixin;
 
 import com.xgdt.dx12.dx12.Dx12Device;
+import com.xgdt.dx12.dx12.Dx12Native;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
 import net.minecraft.client.renderer.chunk.SectionMesh;
@@ -25,6 +26,7 @@ public class SectionRenderDispatcherGetSliceDebugMixin {
     @Inject(method = "getRenderSectionSlice", at = @At("TAIL"), remap = false)
     private void dx12_getSliceDebug(SectionMesh sectionMesh, ChunkSectionLayer layer,
             CallbackInfoReturnable<SectionRenderDispatcher.RenderSectionBufferSlice> cir) {
+        if (!Dx12Native.LOG_VERBOSE) return;
         dx12_sliceCheckCount++;
         SectionRenderDispatcher.RenderSectionBufferSlice slice = cir.getReturnValue();
         if (slice == null) {

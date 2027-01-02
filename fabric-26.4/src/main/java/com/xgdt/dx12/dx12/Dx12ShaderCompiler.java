@@ -211,6 +211,71 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         Dx12IntermediaryShaderModule vertex, Dx12IntermediaryShaderModule fragment,
         List<String> vertexInputNames, List<Dx12BindGroupEntry> entries, boolean flipY)
         throws ShaderCompileException {
+        final List<String> semanticNames = new ArrayList<>();
+        for (int i = 0; i < vertex.inputs().size(); ++i) {
+            semanticNames.add(i == 0 ? "POSITION" : ("TEXCOORD" + (i - 1)));
+        }
+        // Disk cache key covers every input that can change the emitted HLSL:
+        // pre-rebind SPIR-V, binding layout, pipeline name, flipY and diagnostics.
+        Dx12ShaderCache.KeyBuilder kb = Dx12ShaderCache.key("vanilla-hlsl")
+            .add(pipelineLocation)
+            .addBoolean(flipY)
+            .addByteBuffer(vertex.spirvBytes())
+            .addByteBuffer(fragment.spirvBytes())
+            .addInt(vertexInputNames.size());
+        for (String name : vertexInputNames) kb.add(name);
+        kb.addInt(entries.size());
+        for (Dx12BindGroupEntry entry : entries) {
+            kb.addInt(entry.type().ordinal());
+            kb.add(entry.name());
+            kb.add(entry.texelBufferFormat() == null ? null : entry.texelBufferFormat().name());
+        }
+        kb.addBoolean(DIAG_GREEN)
+            .addBoolean(DIAG_WHITE)
+            .addBoolean(DIAG_GRAY >= 0.0f)
+            .addInt(Float.floatToRawIntBits(DIAG_GRAY))
+            .add(DIAG_GRAY_SRC)
+            .addBoolean(DIAG_WHITE_LIGHT)
+            .addBoolean(DIAG_UV2_VIZ)
+            .addBoolean(DIAG_LIGHTMAP_VIZ)
+            .addBoolean(DIAG_DUMP_SHADER);
+        String cacheKey = kb.build();
+        if (DIAG_DUMP_SHADER) {
+            // Dump mode has a one-time file side effect; keep it on the compile path.
+            return compileModulesUncached(pipelineLocation, vertex, fragment,
+                vertexInputNames, entries, flipY);
+        }
+        try {
+            return Dx12ShaderCache.getOrCompute(cacheKey, new Dx12ShaderCache.Codec<>() {
+                @Override
+                public byte[] encode(Dx12CompiledShader value) throws Exception {
+                    return Dx12ShaderCache.encodeStrings(value.vertexHlsl(), value.fragmentHlsl());
+                }
+
+                @Override
+                public Dx12CompiledShader decode(byte[] payload) throws Exception {
+                    String[] values = Dx12ShaderCache.decodeStrings(payload, 2);
+                    return new Dx12CompiledShader(values[0], values[1], entries,
+                        vertexInputNames, semanticNames);
+                }
+
+                @Override
+                public Dx12CompiledShader compute() throws Exception {
+                    return compileModulesUncached(pipelineLocation, vertex, fragment,
+                        vertexInputNames, entries, flipY);
+                }
+            });
+        } catch (ShaderCompileException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ShaderCompileException("shader cache/compile failed: " + e);
+        }
+    }
+
+    private Dx12CompiledShader compileModulesUncached(String pipelineLocation,
+        Dx12IntermediaryShaderModule vertex, Dx12IntermediaryShaderModule fragment,
+        List<String> vertexInputNames, List<Dx12BindGroupEntry> entries, boolean flipY)
+        throws ShaderCompileException {
         List<String> vertexOutputNames = new ArrayList<>();
         for (Dx12IntermediaryShaderModule.SpvVariable variable : vertex.outputs()) {
             vertexOutputNames.add(variable.name());
@@ -276,12 +341,13 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         if (needsYFlip) {
             String before = vertexHlsl;
             vertexHlsl = injectVertexYFlip(vertexHlsl);
-            if (!before.equals(vertexHlsl)) {
-                System.err.println("[dx12-java] [P28] inject Y-flip into " + pipelineLocation + " vertex HLSL");
-                System.err.flush();
-            } else {
-                System.err.println("[dx12-java] [P28] WARN: no gl_Position assignment found in " + pipelineLocation
-                    + " vertex HLSL, Y-flip NOT injected");
+            if (Dx12Native.LOG_VERBOSE) {
+                if (!before.equals(vertexHlsl)) {
+                    System.err.println("[dx12-java] [P28] inject Y-flip into " + pipelineLocation + " vertex HLSL");
+                } else {
+                    System.err.println("[dx12-java] [P28] WARN: no gl_Position assignment found in " + pipelineLocation
+                        + " vertex HLSL, Y-flip NOT injected");
+                }
                 System.err.flush();
             }
         }
@@ -289,28 +355,34 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             // P6 诊断：强制输出纯绿/纯白，区分"管线问题"vs"数据问题"
             // 屏幕变绿/白 => 管线通路正常，问题在纹理数据；仍红 => 管线根本问题。
             String loc = pipelineLocation;
-            System.err.println("[dx12-java] [DIAG] " + loc
-                + " frag before= " + fragmentHlsl.length() + " bytes");
-            String oldLenStr = String.valueOf(fragmentHlsl.length());
+            if (Dx12Native.LOG_VERBOSE) {
+                System.err.println("[dx12-java] [DIAG] " + loc
+                    + " frag before= " + fragmentHlsl.length() + " bytes");
+            }
+            int oldLen = fragmentHlsl.length();
             fragmentHlsl = DIAG_GREEN
                 ? stripFragMainAndReplace(fragmentHlsl)
                 : stripFragMainAndWhite(fragmentHlsl);
-            System.err.println("[dx12-java] [DIAG] " + loc
-                + " frag after= " + fragmentHlsl.length() + " bytes"
-                + " changed=" + (fragmentHlsl.length() != Integer.parseInt(oldLenStr)));
-            String head = fragmentHlsl.length() > 120
-                ? fragmentHlsl.substring(0, 120) + "..."
-                : fragmentHlsl;
-            System.err.println("[dx12-java] [DIAG] " + loc + " frag head=" + head);
-            System.err.println("[dx12-java] [DIAG] " + loc
-                + " frag forced " + (DIAG_GREEN ? "GREEN" : "WHITE") + " (all pipelines)");
+            if (Dx12Native.LOG_VERBOSE) {
+                System.err.println("[dx12-java] [DIAG] " + loc
+                    + " frag after= " + fragmentHlsl.length() + " bytes"
+                    + " changed=" + (fragmentHlsl.length() != oldLen));
+                String head = fragmentHlsl.length() > 120
+                    ? fragmentHlsl.substring(0, 120) + "..."
+                    : fragmentHlsl;
+                System.err.println("[dx12-java] [DIAG] " + loc + " frag head=" + head);
+                System.err.println("[dx12-java] [DIAG] " + loc
+                    + " frag forced " + (DIAG_GREEN ? "GREEN" : "WHITE") + " (all pipelines)");
+            }
         }
         // 中灰诊断：只覆盖地形管线（solid/cutout/translucent_terrain），保留 GUI/天空
         // 不受影响，便于同帧对比。用于区分"光照乘积变暗"vs"主世界合成/呈现链压暗"。
         if (DIAG_GRAY >= 0.0f && pipelineLocation.contains("terrain")) {
             fragmentHlsl = stripFragMainAndGray(fragmentHlsl, DIAG_GRAY);
-            System.err.println("[dx12-java] [DIAG] " + pipelineLocation
-                + " frag forced gray=" + DIAG_GRAY + " (terrain only, via " + DIAG_GRAY_SRC + ")");
+            if (Dx12Native.LOG_VERBOSE) {
+                System.err.println("[dx12-java] [DIAG] " + pipelineLocation
+                    + " frag forced gray=" + DIAG_GRAY + " (terrain only, via " + DIAG_GRAY_SRC + ")");
+            }
         }
         // Fix LIGHTMAP-VFLIP（正式修复，替代已确认的 lmflip 探针）：16×16 readback 证明
         // 光贴图内容亮暗渐变正确，但 sky=15 亮行写在与 terrain 采样端相反的一侧，导致白天
@@ -324,13 +396,15 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             String repl = needle + "\n    texCoord.y = 1.0f - texCoord.y;";
             if (fragmentHlsl.contains(needle)) {
                 fragmentHlsl = fragmentHlsl.replace(needle, repl);
-                System.err.println("[dx12-java] [FIX] " + pipelineLocation
-                    + " lightmap frag texCoord.y mirrored (LIGHTMAP-VFLIP)");
-            } else {
+                if (Dx12Native.LOG_VERBOSE) {
+                    System.err.println("[dx12-java] [FIX] " + pipelineLocation
+                        + " lightmap frag texCoord.y mirrored (LIGHTMAP-VFLIP)");
+                }
+            } else if (Dx12Native.LOG_VERBOSE) {
                 System.err.println("[dx12-java] [FIX] WARN: frag_main needle not found for "
                     + pipelineLocation);
             }
-            System.err.flush();
+            if (Dx12Native.LOG_VERBOSE) System.err.flush();
         }
         // 白光照探针：只把 Lightmap 更新 pass 的输出白化（fragment=1.0），使 terrain 随后
         // 采样到的光照项恒为 1.0；地形管线本身不注入，保留真实纹理与基色做对比。
@@ -338,10 +412,12 @@ public class Dx12ShaderCompiler implements AutoCloseable {
         // "lightmap" 的管线（pipeline/lightmap），不影响 GUI/天空。
         if (DIAG_WHITE_LIGHT && pipelineLocation.contains("lightmap")) {
             fragmentHlsl = stripFragMainAndWhite(fragmentHlsl);
-            System.err.println("[dx12-java] [DIAG] " + pipelineLocation
-                + " frag forced WHITE on lightmap pass (light=1.0 probe, via "
-                + DIAG_WHITE_LIGHT_SRC + ")");
-            System.err.flush();
+            if (Dx12Native.LOG_VERBOSE) {
+                System.err.println("[dx12-java] [DIAG] " + pipelineLocation
+                    + " frag forced WHITE on lightmap pass (light=1.0 probe, via "
+                    + DIAG_WHITE_LIGHT_SRC + ")");
+                System.err.flush();
+            }
         }
         // UV2 可视化探针：把 terrain VS 里的"光照乘积"一行替换为直接发射 UV2 自身数值
         //   vertexColor = float4(UV2/240, 1, 0)
@@ -355,13 +431,15 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             String uv2Repl = "vertexColor = float4((float2(UV2) / 240.0f), 1.0f, 0.0f);";
             if (vertexHlsl.contains(uv2Needle)) {
                 vertexHlsl = vertexHlsl.replace(uv2Needle, uv2Repl);
-                System.err.println("[dx12-java] [DIAG] " + pipelineLocation
-                    + " UV2-viz injected (vertexColor=UV2/240) via " + UV2_VIZ_FLAG_NAME);
-            } else {
+                if (Dx12Native.LOG_VERBOSE) {
+                    System.err.println("[dx12-java] [DIAG] " + pipelineLocation
+                        + " UV2-viz injected (vertexColor=UV2/240) via " + UV2_VIZ_FLAG_NAME);
+                }
+            } else if (Dx12Native.LOG_VERBOSE) {
                 System.err.println("[dx12-java] [DIAG] WARN: UV2-viz needle not found in "
                     + pipelineLocation + " vertex HLSL");
             }
-            System.err.flush();
+            if (Dx12Native.LOG_VERBOSE) System.err.flush();
         }
         // Lightmap 可视化探针：直接输出 terrain 对 Sampler2 的原始采样值，用于确认
         // 地形 draw 时真正读到的那张 16×16 光贴图内容是否正常（uv2viz 已证明 UV2 正确）。
@@ -370,13 +448,15 @@ public class Dx12ShaderCompiler implements AutoCloseable {
             String lmRepl = "vertexColor = float4(sample_lightmap(Sampler2, _Sampler2_sampler, param_2).rgb, 1.0f);";
             if (vertexHlsl.contains(lmNeedle)) {
                 vertexHlsl = vertexHlsl.replace(lmNeedle, lmRepl);
-                System.err.println("[dx12-java] [DIAG] " + pipelineLocation
-                    + " lightmap-viz injected (vertexColor=sample_lightmap) via " + LIGHTMAP_VIZ_FLAG_NAME);
-            } else {
+                if (Dx12Native.LOG_VERBOSE) {
+                    System.err.println("[dx12-java] [DIAG] " + pipelineLocation
+                        + " lightmap-viz injected (vertexColor=sample_lightmap) via " + LIGHTMAP_VIZ_FLAG_NAME);
+                }
+            } else if (Dx12Native.LOG_VERBOSE) {
                 System.err.println("[dx12-java] [DIAG] WARN: lightmap-viz needle not found in "
                     + pipelineLocation + " vertex HLSL");
             }
-            System.err.flush();
+            if (Dx12Native.LOG_VERBOSE) System.err.flush();
         }
         // 诊断 dump：把 terrain + lightmap 管线最终 HLSL 落盘（每管线一次）。terrain 用于查
         // UV2/光照采样换算；lightmap 用于查 LightmapInfo UBO 的 cbuffer 布局/寄存器是否与
@@ -387,9 +467,13 @@ public class Dx12ShaderCompiler implements AutoCloseable {
                 try {
                     java.nio.file.Files.writeString(java.nio.file.Path.of(tag + "_frag.hlsl"), fragmentHlsl);
                     java.nio.file.Files.writeString(java.nio.file.Path.of(tag + "_vert.hlsl"), vertexHlsl);
-                    System.err.println("[dx12-java] [DIAG] dumped HLSL for " + pipelineLocation);
+                    if (Dx12Native.LOG_VERBOSE) {
+                        System.err.println("[dx12-java] [DIAG] dumped HLSL for " + pipelineLocation);
+                    }
                 } catch (java.io.IOException e) {
-                    System.err.println("[dx12-java] [DIAG] dump failed for " + pipelineLocation + ": " + e);
+                    if (Dx12Native.LOG_VERBOSE) {
+                        System.err.println("[dx12-java] [DIAG] dump failed for " + pipelineLocation + ": " + e);
+                    }
                 }
             }
         }

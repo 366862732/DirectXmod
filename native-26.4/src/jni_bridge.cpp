@@ -152,4 +152,22 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12DestroyHiddenWindo
     dx12mc::destroyHiddenWindow(static_cast<uintptr_t>(hwnd));
 }
 
+JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12SetShaderCacheDir(
+    JNIEnv* env, jclass, jstring dir) {
+    std::string utf8;
+    if (dir) {
+        const char* chars = env->GetStringUTFChars(dir, nullptr);
+        if (chars) {
+            utf8 = chars;
+            env->ReleaseStringUTFChars(dir, chars);
+        }
+    }
+    dx12mc::setShaderCacheDir(utf8);
+}
+
+JNIEXPORT jstring JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12GetShaderCacheStats(
+    JNIEnv* env, jclass) {
+    return toJString(env, dx12mc::shaderCacheStats());
+}
+
 }  // extern "C"

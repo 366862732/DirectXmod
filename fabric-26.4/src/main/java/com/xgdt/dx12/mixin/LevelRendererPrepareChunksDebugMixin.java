@@ -1,6 +1,7 @@
 package com.xgdt.dx12.mixin;
 
 import com.xgdt.dx12.dx12.Dx12Device;
+import com.xgdt.dx12.dx12.Dx12Native;
 import net.minecraft.client.renderer.LevelRenderer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -20,6 +21,7 @@ public class LevelRendererPrepareChunksDebugMixin {
     private void dx12_prepareChunkRendersDebug(org.joml.Matrix4fc modelViewMatrix,
             boolean renderOutline,
             CallbackInfoReturnable<net.minecraft.client.renderer.chunk.ChunkSectionsToRender> cir) {
+        if (!Dx12Native.LOG_VERBOSE) return;
         dx12_prepareFrameCount++;
         // P54 fix：原条件逻辑反了，count>5 后每帧都打印（+ 每帧反射）→ 同步 I/O 热点。
         if (dx12_prepareFrameCount > 5 && dx12_prepareFrameCount % 60 != 0) return;

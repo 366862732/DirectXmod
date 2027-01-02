@@ -275,7 +275,7 @@ Dx12Surface* createSurface(uintptr_t hwnd, std::string& err) {
         return nullptr;
     }
     ctx.adapter->GetDesc(&devDesc);
-    std::fprintf(stderr, "[dx12] createSurface: devLuid=%08X%08X desc=%S\n",
+    dbgLogInfo("createSurface: devLuid=%08X%08X desc=%S",
         devDesc.AdapterLuid.LowPart, devDesc.AdapterLuid.HighPart, devDesc.Description);
     std::fflush(stderr);
     // #region debug-point A:hwnd-validation
@@ -290,8 +290,7 @@ Dx12Surface* createSurface(uintptr_t hwnd, std::string& err) {
         wchar_t className[256]{};
         GetClassNameW(win, className, 255);
         classStyle = GetClassLongPtrW(win, GCL_STYLE);
-        std::fprintf(stderr,
-            "[dx12] createSurface: isWindow=%d wndTid=%lu wndPid=%lu curTid=%lu curPid=%lu clientRect=%ld,%ld-%ld,%ld hasRect=%d classStyle=0x%llx CS_OWNDC=%d CS_CLASSDC=%d CS_PARENTDC=%d class=%S\n",
+        dbgLogInfo("createSurface: isWindow=%d wndTid=%lu wndPid=%lu curTid=%lu curPid=%lu clientRect=%ld,%ld-%ld,%ld hasRect=%d classStyle=0x%llx CS_OWNDC=%d CS_CLASSDC=%d CS_PARENTDC=%d class=%S",
             IsWindow(win) ? 1 : 0,
             (unsigned long)wndTid,
             (unsigned long)wndPid,
@@ -311,7 +310,7 @@ Dx12Surface* createSurface(uintptr_t hwnd, std::string& err) {
     // (0x80070005，见 Issue #11)。GLFW 窗口类固定带 CS_OWNDC，此处仅作信息记录；
     // 真正的兜底是 createSwapChainForWindow() 内的多 tier 重试 + Composition 回退。
     if (win != nullptr && (classStyle & CS_OWNDC) != 0) {
-        std::fprintf(stderr, "[dx12] createSurface: window class has CS_OWNDC (GLFW); "
+        dbgLogInfo("createSurface: window class has CS_OWNDC (GLFW); "
             "composition fallback available if HWND tiers are denied\n");
     }
 
@@ -319,10 +318,10 @@ Dx12Surface* createSurface(uintptr_t hwnd, std::string& err) {
     // 诊断：上一次运行在「CS_OWNDC 提示」之后、configureSurface 打印之前静默中断且无任何
     // 错误输出（见 debug.log）。此处按步骤打点并 fflush，以便把中断位置精确定位到
     // 具体调用（CreateDXGIFactory1 / EnumAdapters / ctx.adapter 赋值）。
-    std::fprintf(stderr, "[dx12] createSurface: step=CreateDXGIFactory1 begin\n");
+    dbgLogDebug("createSurface: step=CreateDXGIFactory1 begin");
     std::fflush(stderr);
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
-    std::fprintf(stderr, "[dx12] createSurface: step=CreateDXGIFactory1 done hr=%08X\n",
+    dbgLogDebug("createSurface: step=CreateDXGIFactory1 done hr=%08X",
         (unsigned)hr);
     std::fflush(stderr);
     if (FAILED(hr)) {
@@ -344,16 +343,16 @@ Dx12Surface* createSurface(uintptr_t hwnd, std::string& err) {
             }
         }
     }
-    std::fprintf(stderr, "[dx12] createSurface: step=adapter-scan done adapter=%p\n",
+    dbgLogDebug("createSurface: step=adapter-scan done adapter=%p",
         (void*)ctx.adapter.Get());
     std::fflush(stderr);
 
     // P3.1 诊断：打印 SwapChain 格式，确认不是深度/单通道格式
-    dbgLog("configureSurface: swapchain format=DXGI_FORMAT_R8G8B8A8_UNORM (scFmt=%d)",
+    dbgLogInfo("configureSurface: swapchain format=DXGI_FORMAT_R8G8B8A8_UNORM (scFmt=%d)",
         (int)DXGI_FORMAT_R8G8B8A8_UNORM);
 
     // P33：诊断——打印 HWND 值，帮助排查 E_ACCESSDENIED 问题。
-    std::fprintf(stderr, "[dx12] dx12CreateSurface: hwnd=0x%llx queue=0x%p\n",
+    dbgLogInfo("dx12CreateSurface: hwnd=0x%llx queue=0x%p",
         (unsigned long long)hwnd, (void*)ctx.queue.Get());
     std::fflush(stderr);
 
@@ -468,7 +467,7 @@ bool configureSurface(Dx12Surface* s, int width, int height, int presentMode,
         err = "deviceWaitIdle before ResizeBuffers failed: " + err;
         return false;
     }
-    dbgLog("configureSurface: idle ok, ResizeBuffers %dx%d mode=%d", width, height, presentMode);
+    dbgLogInfo("configureSurface: idle ok, ResizeBuffers %dx%d mode=%d", width, height, presentMode);
     // 防御：vanilla 在 acquire 与 present 之间若被窗口事件触发 configure，
     // 会残留"已 acquire 未 present"的 backbuffer；ResizeBuffers 对其返回
     // DXGI_ERROR_NOT_CURRENTLY_AVAILABLE -> MC surfaceIsInvalid=true -> 之后
@@ -511,7 +510,7 @@ bool configureSurface(Dx12Surface* s, int width, int height, int presentMode,
         hr = s->swapChain->ResizeBuffers(kSurfaceBufferCount, (UINT)width, (UINT)height,
             scFmt, scFlags);
         if (SUCCEEDED(hr)) {
-            dbgLog("configureSurface: ResizeBuffers ok (retry=%d)", retry);
+            dbgLogInfo("configureSurface: ResizeBuffers ok (retry=%d)", retry);
             break;
         }
         dbgLog("configureSurface: ResizeBuffers failed %s (retry=%d)", hrText(hr).c_str(), retry);
@@ -662,7 +661,7 @@ static bool acquireSurfaceImpl(Dx12Surface* s, bool waitPresents, std::string& e
         if (needed > 0 && ctx.queueFence) {
             UINT64 cv = ctx.queueFence->GetCompletedValue();
             if (cv < needed) {
-                dbgLog("acquireSurface: wait fence idx=%d needed=%llu cv=%llu",
+                dbgLogDebug("acquireSurface: wait fence idx=%d needed=%llu cv=%llu",
                     s->currentImageIndex, (unsigned long long)needed, (unsigned long long)cv);
                 std::string w;
                 if (!waitForQueueFenceValue(needed, 5000000000ULL, w)) {

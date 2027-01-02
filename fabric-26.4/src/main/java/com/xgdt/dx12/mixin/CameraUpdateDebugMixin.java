@@ -1,6 +1,7 @@
 package com.xgdt.dx12.mixin;
 
 import com.xgdt.dx12.dx12.Dx12Device;
+import com.xgdt.dx12.dx12.Dx12Native;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import org.spongepowered.asm.mixin.Mixin;
@@ -19,6 +20,7 @@ public class CameraUpdateDebugMixin {
 
     @Inject(method = "update", at = @At("TAIL"), remap = false)
     private void dx12_cameraUpdateDebug(DeltaTracker deltaTracker, CallbackInfo ci) {
+        if (!Dx12Native.LOG_VERBOSE) return;
         dx12_cameraUpdateCount++;
         // P54 fix：原条件 `% 60 != 0 && <= 5` 逻辑反了——count>5 之后恒为 true，
         // 导致每帧都打印（+ 每帧反射），成为 System.err 同步 I/O 热点。

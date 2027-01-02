@@ -189,8 +189,9 @@ final class Dx12IrisPipelineBuilder {
         }
         long handle = Dx12Native.dx12CreateComputePipelineEx(w.direct());
         if (handle == 0L) {
+            String detail = Dx12Native.dx12GetLastComputePipelineError();
             throw new IllegalStateException("dx12CreateComputePipelineEx failed for Iris shader "
-                + name);
+                + name + (detail != null && !detail.isEmpty() ? ": " + detail : ""));
         }
         return handle;
     }

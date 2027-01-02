@@ -78,7 +78,7 @@ JNIEXPORT void JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12EndCommandList(
 
 JNIEXPORT jlong JNICALL Java_com_xgdt_dx12_dx12_Dx12Native_dx12Submit(
     JNIEnv* env, jclass, jlong ctx) {
-    dx12mc::dbgLog("submit: JNI enter ctx=%p", (void*)ctx);
+    dx12mc::dbgLogDebug("submit: JNI enter ctx=%p", (void*)ctx);
     std::string err;
     UINT64 value = dx12mc::submitCommandList(
         reinterpret_cast<dx12mc::CommandContext*>(ctx), err);

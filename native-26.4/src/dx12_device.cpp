@@ -11,6 +11,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
+#include <array>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -1161,7 +1165,7 @@ Dx12Object* createTexture(int usage, int format, int width, int height,
             (void*)obj.get(), width, height, depthOrLayers, mipLevels, format, usage);
     }
     if (usage & 16) {  // CUBEMAP_COMPATIBLE
-        dbgLog("createTexture: CUBE handle=%p w=%d h=%d layers=%d mips=%d fmt=%d usage=0x%x",
+        dbgLogInfo("createTexture: CUBE handle=%p w=%d h=%d layers=%d mips=%d fmt=%d usage=0x%x",
             (void*)obj.get(), width, height, depthOrLayers, mipLevels, format, usage);
     }
     return obj.release();
@@ -1366,7 +1370,7 @@ Dx12Object* createTextureView(Dx12Object* texture, int baseMipLevel,
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
         srv.Texture3D.MipLevels = (UINT)std::max(1, mipLevels);
         srv.Texture3D.MostDetailedMip = (UINT)std::max(0, baseMipLevel);
-        dbgLog("createTextureView: 3D srv slot=%d fmt=%d mip=%d most=%d depth=%d",
+        dbgLogDebug("createTextureView: 3D srv slot=%d fmt=%d mip=%d most=%d depth=%d",
             slot, (int)texture->dxgiFormat, (int)srv.Texture3D.MipLevels,
             (int)srv.Texture3D.MostDetailedMip,
             (int)texture->resource->GetDesc().DepthOrArraySize);
@@ -1374,7 +1378,7 @@ Dx12Object* createTextureView(Dx12Object* texture, int baseMipLevel,
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
         srv.TextureCube.MipLevels = (UINT)std::max(1, mipLevels);
         srv.TextureCube.MostDetailedMip = (UINT)std::max(0, baseMipLevel);
-        dbgLog("createTextureView: CUBE srv slot=%d fmt=%d mip=%d most=%d layers=%d",
+        dbgLogDebug("createTextureView: CUBE srv slot=%d fmt=%d mip=%d most=%d layers=%d",
             slot, (int)texture->dxgiFormat, (int)srv.TextureCube.MipLevels,
             (int)srv.TextureCube.MostDetailedMip,
             (int)texture->resource->GetDesc().DepthOrArraySize);
@@ -2833,7 +2837,7 @@ bool beginRenderPass(CommandContext* ctx, Dx12Object* const* colorViews,
             // P6 诊断：每 60 帧打印一次 clear 颜色（确认画面底色=clear 值）。
             static int rpDbg = 0;
             if ((++rpDbg % 60) == 1) {
-                dbgLog("beginRenderPass clear[%d] = (%.3f, %.3f, %.3f, %.3f) area=%d,%d %dx%d",
+                dbgLogDebug("beginRenderPass clear[%d] = (%.3f, %.3f, %.3f, %.3f) area=%d,%d %dx%d",
                     i, (double)c[0], (double)c[1], (double)c[2], (double)c[3], x, y, w, h);
             }
         }
@@ -3098,6 +3102,276 @@ D3D12_PRIMITIVE_TOPOLOGY toPrimitiveTopology(int t) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// On-disk shader bytecode cache (DXBC/DXIL) shared with the Java HLSL cache.
+// Key = SHA-256(schema + compiler + stage + target + source).  Entry format:
+//   char[8] magic "DX12NBC1"; u32le schema=1; u32le len; u8[32] sha256(payload);
+//   u8[len] payload.
+// Writes go to a temporary file in the cache directory followed by an atomic
+// MoveFileExW replace.  Corrupt/truncated files are deleted and recompiled.
+// ---------------------------------------------------------------------------
+std::mutex gShaderCacheCfgMutex;
+std::string gShaderCacheDir;
+std::atomic<uint64_t> gShaderCacheHits{0};
+std::atomic<uint64_t> gShaderCacheMisses{0};
+std::atomic<uint64_t> gShaderCacheWrites{0};
+std::atomic<uint64_t> gShaderCacheCorrupt{0};
+std::atomic<uint64_t> gShaderCacheErrors{0};
+std::atomic<uint64_t> gShaderCacheDedup{0};
+
+std::string currentShaderCacheDir() {
+    std::lock_guard<std::mutex> lock(gShaderCacheCfgMutex);
+    return gShaderCacheDir;
+}
+
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint8_t buf[64]{};
+    size_t bufLen = 0;
+    uint64_t total = 0;
+
+    static uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+    void transform(const uint8_t* block) {
+        static const uint32_t k[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,
+            0x923f82a4u,0xab1c5ed5u,0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,
+            0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,0xe49b69c1u,0xefbe4786u,
+            0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,
+            0x06ca6351u,0x14292967u,0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,
+            0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,0xa2bfe8a1u,0xa81a664bu,
+            0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,
+            0x5b9cca4fu,0x682e6ff3u,0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,
+            0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u};
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t)block[i * 4] << 24 | (uint32_t)block[i * 4 + 1] << 16
+                 | (uint32_t)block[i * 4 + 2] << 8 | (uint32_t)block[i * 4 + 3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+            uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = s0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+
+    void update(const void* data, size_t len) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        total += len;
+        while (len > 0) {
+            size_t take = std::min(len, sizeof(buf) - bufLen);
+            std::memcpy(buf + bufLen, p, take);
+            bufLen += take;
+            p += take;
+            len -= take;
+            if (bufLen == 64) {
+                transform(buf);
+                bufLen = 0;
+            }
+        }
+    }
+
+    void updateStr(const std::string& s) {
+        uint32_t len = (uint32_t)s.size();
+        uint8_t le[4] = {(uint8_t)(len & 0xFF), (uint8_t)((len >> 8) & 0xFF),
+                         (uint8_t)((len >> 16) & 0xFF), (uint8_t)((len >> 24) & 0xFF)};
+        update(le, 4);
+        update(s.data(), s.size());
+    }
+
+    std::array<uint8_t, 32> finish() {
+        uint64_t bits = total * 8;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (bufLen != 56) update(&zero, 1);
+        uint8_t lenBytes[8];
+        for (int i = 0; i < 8; ++i) lenBytes[i] = (uint8_t)(bits >> (56 - i * 8));
+        update(lenBytes, 8);
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4] = (uint8_t)(h[i] >> 24);
+            out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
+            out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
+            out[i * 4 + 3] = (uint8_t)(h[i]);
+        }
+        return out;
+    }
+};
+
+std::string bytesToHex(const uint8_t* data, size_t len) {
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.resize(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2] = hex[data[i] >> 4];
+        out[i * 2 + 1] = hex[data[i] & 0xF];
+    }
+    return out;
+}
+
+std::wstring utf8ToWidePath(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), n);
+    return out;
+}
+
+std::string makeNativeBytecodeCacheKey(bool useDxc, const char* stageName,
+    const char* target, const std::vector<uint8_t>& src) {
+    Sha256 h;
+    h.updateStr("dx12-native-bytecode-cache-v1");
+    uint8_t flag = useDxc ? 1 : 0;
+    h.update(&flag, 1);
+    h.updateStr(stageName ? stageName : "");
+    h.updateStr(target ? target : "");
+    uint32_t len = (uint32_t)src.size();
+    uint8_t le[4] = {(uint8_t)(len & 0xFF), (uint8_t)((len >> 8) & 0xFF),
+                     (uint8_t)((len >> 16) & 0xFF), (uint8_t)((len >> 24) & 0xFF)};
+    h.update(le, 4);
+    if (!src.empty()) h.update(src.data(), src.size());
+    auto digest = h.finish();
+    return bytesToHex(digest.data(), digest.size());
+}
+
+static const char kNativeCacheMagic[8] = {'D', 'X', '1', '2', 'N', 'B', 'C', '1'};
+static const uint32_t kNativeCacheSchema = 1;
+
+bool readNativeBytecodeCache(const std::string& key, std::vector<uint8_t>& outPayload) {
+    std::string dir = currentShaderCacheDir();
+    if (dir.empty()) return false;
+    namespace fs = std::filesystem;
+    fs::path path = fs::path(utf8ToWidePath(dir)) / (L"n_" + utf8ToWidePath(key) + L".bin");
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || ec) {
+        gShaderCacheMisses.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto failCorrupt = [&](bool removeFile) {
+        gShaderCacheCorrupt.fetch_add(1, std::memory_order_relaxed);
+        gShaderCacheMisses.fetch_add(1, std::memory_order_relaxed);
+        if (removeFile) {
+            std::error_code re;
+            fs::remove(path, re);
+        }
+        return false;
+    };
+    uintmax_t size = fs::file_size(path, ec);
+    if (ec || size < 8 + 4 + 4 + 32 || size > 64ull * 1024 * 1024) {
+        return failCorrupt(!ec);
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        gShaderCacheErrors.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    std::vector<uint8_t> data((size_t)size);
+    in.read(reinterpret_cast<char*>(data.data()), (std::streamsize)data.size());
+    if (!in || (size_t)in.gcount() != data.size()) {
+        gShaderCacheErrors.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (std::memcmp(data.data(), kNativeCacheMagic, 8) != 0) return failCorrupt(true);
+    uint32_t schema = (uint32_t)data[8] | ((uint32_t)data[9] << 8)
+        | ((uint32_t)data[10] << 16) | ((uint32_t)data[11] << 24);
+    uint32_t payloadLen = (uint32_t)data[12] | ((uint32_t)data[13] << 8)
+        | ((uint32_t)data[14] << 16) | ((uint32_t)data[15] << 24);
+    if (schema != kNativeCacheSchema || payloadLen > 64u * 1024u * 1024u
+        || data.size() != (size_t)16 + 32 + (size_t)payloadLen) {
+        return failCorrupt(true);
+    }
+    Sha256 sh;
+    sh.update(data.data() + 48, payloadLen);
+    auto digest = sh.finish();
+    if (std::memcmp(digest.data(), data.data() + 16, 32) != 0) return failCorrupt(true);
+    outPayload.assign(data.begin() + 48, data.end());
+    gShaderCacheHits.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void writeNativeBytecodeCache(const std::string& key, const void* payload, size_t payloadLen) {
+    std::string dir = currentShaderCacheDir();
+    if (dir.empty() || !payload || payloadLen == 0 || payloadLen > 64u * 1024u * 1024u) return;
+    namespace fs = std::filesystem;
+    fs::path dirPath(utf8ToWidePath(dir));
+    std::error_code ec;
+    fs::create_directories(dirPath, ec);
+    if (ec) {
+        gShaderCacheErrors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    Sha256 sh;
+    sh.update(payload, payloadLen);
+    auto digest = sh.finish();
+    std::vector<uint8_t> data;
+    data.reserve(48 + payloadLen);
+    data.insert(data.end(), kNativeCacheMagic, kNativeCacheMagic + 8);
+    auto putU32 = [&](uint32_t v) {
+        data.push_back((uint8_t)(v & 0xFF));
+        data.push_back((uint8_t)((v >> 8) & 0xFF));
+        data.push_back((uint8_t)((v >> 16) & 0xFF));
+        data.push_back((uint8_t)((v >> 24) & 0xFF));
+    };
+    putU32(kNativeCacheSchema);
+    putU32((uint32_t)payloadLen);
+    data.insert(data.end(), digest.begin(), digest.end());
+    const uint8_t* p = static_cast<const uint8_t*>(payload);
+    data.insert(data.end(), p, p + payloadLen);
+
+    std::wstring tempName = L"n_" + utf8ToWidePath(key)
+        + L"." + std::to_wstring((unsigned long)GetCurrentProcessId())
+        + L"." + std::to_wstring((unsigned long)GetCurrentThreadId()) + L".tmp";
+    fs::path tempPath = dirPath / tempName;
+    fs::path targetPath = dirPath / (L"n_" + utf8ToWidePath(key) + L".bin");
+    HANDLE file = CreateFileW(tempPath.wstring().c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool ok = file != INVALID_HANDLE_VALUE;
+    if (ok) {
+        size_t writtenTotal = 0;
+        while (writtenTotal < data.size()) {
+            DWORD chunk = (DWORD)std::min<size_t>(data.size() - writtenTotal, 1u << 20);
+            DWORD written = 0;
+            if (!WriteFile(file, data.data() + writtenTotal, chunk, &written, nullptr)
+                || written == 0) {
+                ok = false;
+                break;
+            }
+            writtenTotal += written;
+        }
+        if (ok) FlushFileBuffers(file);
+        CloseHandle(file);
+    }
+    if (ok) {
+        ok = MoveFileExW(tempPath.wstring().c_str(), targetPath.wstring().c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    }
+    if (!ok) {
+        DeleteFileW(tempPath.wstring().c_str());
+        gShaderCacheErrors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    gShaderCacheWrites.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct ShaderCompileSlot {
     bool done = false;
     bool ok = false;
@@ -3256,7 +3530,7 @@ bool compileWithDxc(const std::vector<uint8_t>& src, const char* stageName,
         return false;
     }
     std::memcpy(d3dBlob->GetBufferPointer(), blob->GetBufferPointer(), blob->GetBufferSize());
-    if (!log.empty()) {
+    if (!log.empty() && gLogLevel >= 2) {
         std::fprintf(stderr, "[dx12] DXC %s warnings:\n%s\n", target, log.c_str());
     }
     out = d3dBlob;
@@ -3296,6 +3570,7 @@ bool compileShaderBytecodeEx(const std::vector<uint8_t>& src, const char* stageN
         }
     }
     if (!leader) {
+        gShaderCacheDedup.fetch_add(1, std::memory_order_relaxed);
         std::unique_lock<std::mutex> lock(cacheMutex);
         cacheCv.wait(lock, [&slot]() { return slot->done; });
         if (!slot->ok) {
@@ -3304,6 +3579,25 @@ bool compileShaderBytecodeEx(const std::vector<uint8_t>& src, const char* stageN
         }
         out = slot->blob;
         return true;
+    }
+
+    std::string diskKey = makeNativeBytecodeCacheKey(useDxc, stageName, target, src);
+    std::vector<uint8_t> diskPayload;
+    if (readNativeBytecodeCache(diskKey, diskPayload)) {
+        ComPtr<ID3DBlob> cachedBlob;
+        if (SUCCEEDED(D3DCreateBlob(diskPayload.size(), &cachedBlob)) && cachedBlob) {
+            std::memcpy(cachedBlob->GetBufferPointer(), diskPayload.data(), diskPayload.size());
+            {
+                std::lock_guard<std::mutex> lock(cacheMutex);
+                slot->ok = true;
+                slot->blob = cachedBlob;
+                slot->done = true;
+            }
+            cacheCv.notify_all();
+            out = cachedBlob;
+            return true;
+        }
+        gShaderCacheErrors.fetch_add(1, std::memory_order_relaxed);
     }
 
     ComPtr<ID3DBlob> resultBlob;
@@ -3327,6 +3621,10 @@ bool compileShaderBytecodeEx(const std::vector<uint8_t>& src, const char* stageN
                 + (msg.empty() ? "" : "\n" + msg);
             std::fprintf(stderr, "[dx12] COMPILE FAIL %s\n%s\n", target, msg.c_str());
         }
+    }
+    if (ok && resultBlob && resultBlob->GetBufferSize() > 0) {
+        writeNativeBytecodeCache(diskKey, resultBlob->GetBufferPointer(),
+            (size_t)resultBlob->GetBufferSize());
     }
     {
         std::lock_guard<std::mutex> lock(cacheMutex);
@@ -3356,6 +3654,25 @@ bool compileShaderBytecodeDxc(const std::vector<uint8_t>& src, const char* stage
 
 }  // namespace
 
+void setShaderCacheDir(const std::string& dir) {
+    std::lock_guard<std::mutex> lock(gShaderCacheCfgMutex);
+    gShaderCacheDir = dir;
+}
+
+std::string shaderCacheStats() {
+    std::string dir = currentShaderCacheDir();
+    std::ostringstream os;
+    os << "enabled=" << (dir.empty() ? "false" : "true")
+       << " dir=" << (dir.empty() ? "<disabled>" : dir)
+       << " hits=" << gShaderCacheHits.load(std::memory_order_relaxed)
+       << " misses=" << gShaderCacheMisses.load(std::memory_order_relaxed)
+       << " writes=" << gShaderCacheWrites.load(std::memory_order_relaxed)
+       << " corrupt=" << gShaderCacheCorrupt.load(std::memory_order_relaxed)
+       << " errors=" << gShaderCacheErrors.load(std::memory_order_relaxed)
+       << " dedup=" << gShaderCacheDedup.load(std::memory_order_relaxed);
+    return os.str();
+}
+
 D3D12_PRIMITIVE_TOPOLOGY_TYPE detectGsInputTopologyType(
     const std::vector<uint8_t>& gsBytes) {
     std::string src(reinterpret_cast<const char*>(gsBytes.data()), gsBytes.size());
@@ -3376,7 +3693,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     std::vector<uint8_t> psBytes = desc.psBytes;
     std::vector<uint8_t> gsBytes = desc.gsBytes;
     // P7 诊断：打印前 2 个真实管线 HLSL（stderr 输出，帮助排查着色器数据流问题）
-    {
+    if (gLogLevel >= 3) {
         static int hlslDump = 0;
         if (hlslDump < 2) {
             ++hlslDump;
@@ -3625,8 +3942,10 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
                 default:                              return "UNKNOWN";
             }
         };
-        std::fprintf(stderr, "[dx12] P26 DIAG: ord=%d -> dxgi_fmt=%u (%s) semantic=%s\n",
-            el.format, (unsigned)ie.Format, dxgiFmtName(ie.Format), ie.SemanticName);
+        if (gLogLevel >= 3) {
+            std::fprintf(stderr, "[dx12] P26 DIAG: ord=%d -> dxgi_fmt=%u (%s) semantic=%s\n",
+                el.format, (unsigned)ie.Format, dxgiFmtName(ie.Format), ie.SemanticName);
+        }
         ie.InputSlot = (UINT)el.binding;
         ie.AlignedByteOffset = (UINT)el.offset;
         if (el.stepRate > 0) {
@@ -3746,8 +4065,10 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
             ie.SemanticIndex = semanticIndex;
             ie.Format = toDxgiVertexFormat(el.format);
             // P26 debug (second loop)
-            std::fprintf(stderr, "[dx12] P26 DIAG2: ord=%d -> dxgi_fmt=%u semantic=%s\n",
-                el.format, (unsigned)ie.Format, ie.SemanticName);
+            if (gLogLevel >= 3) {
+                std::fprintf(stderr, "[dx12] P26 DIAG2: ord=%d -> dxgi_fmt=%u semantic=%s\n",
+                    el.format, (unsigned)ie.Format, ie.SemanticName);
+            }
             ie.InputSlot = (UINT)el.binding;
             ie.AlignedByteOffset = (UINT)el.offset;
             if (el.stepRate > 0) {
@@ -3815,7 +4136,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
     if (!gsBytes.empty()) {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE gsType = detectGsInputTopologyType(gsBytes);
         if (gsType != psoTopologyType) {
-            dbgLog("createGraphicsPipeline: GS input primitive type %d differs from pipeline "
+            dbgLogDebug("createGraphicsPipeline: GS input primitive type %d differs from pipeline "
                 "topology type %d; suppressing draws for this pipeline",
                 (int)gsType, (int)psoTopologyType);
             psoTopologyType = gsType;
@@ -3897,7 +4218,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
         pso.SampleDesc.Quality = 0;
         pso.SampleMask = UINT_MAX;
         // 诊断：打印 PSO 关键字段
-        {
+        if (gLogLevel >= 3) {
             std::string descInfo =
                 "inputElements=" + std::to_string(inputLayout.size()) +
                 " numRT=" + std::to_string(numRT) +
@@ -3911,7 +4232,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
             dbgLog("createGraphicsPipeline: PSO=[%s]\n", descInfo.c_str());
         }
         // 诊断：打印 HLSL 前 400 字符，便于检查语义声明格式
-        {
+        if (gLogLevel >= 3) {
             std::string vsStr((const char*)vsBytes.data(), vsBytes.size());
             std::string psStr((const char*)psBytes.data(), psBytes.size());
             int vsLen = std::min((int)vsStr.size(), 400);
@@ -3920,7 +4241,7 @@ Dx12Pipeline* createGraphicsPipeline(const PipelineDesc& desc, std::string& err)
                 vsBytes.size(), vsLen, vsStr.c_str(), psBytes.size(), psLen, psStr.c_str());
         }
         // 详细 PSO 字段诊断（定位 E_INVALIDARG 根因）
-        {
+        if (gLogLevel >= 3) {
             char buf[512];
             snprintf(buf, sizeof(buf),
                 "  pso_fields: rootSig=%p vsPtr=%p vsSize=%u psPtr=%p psSize=%u "
@@ -5616,7 +5937,7 @@ void initBlitPipeline(std::string& err) {
     bp->pso = pso;
     bp->psoSharpen = psoSharpen;
     gCtx.blitPipeline = std::move(bp);
-    dbgLog("initBlitPipeline: done rootSig=%p pso=%p psoSharpen=%p",
+    dbgLogInfo("initBlitPipeline: done rootSig=%p pso=%p psoSharpen=%p",
         (void*)rootSig.Get(), (void*)pso.Get(), (void*)psoSharpen.Get());
 }
 

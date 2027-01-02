@@ -409,6 +409,14 @@ public record Dx12IntermediaryShaderModule(
      * rebind() 会原地修改 SPIR-V 的 decoration 字段，必须克隆后操作，
      * 否则同一缓存模块被多次 rebind() 后互相污染。
      */
+    /** Read-only view of the original (pre-rebind) SPIR-V bytes for cache keys. */
+    public @Nullable ByteBuffer spirvBytes() {
+        if (this.spirv == null) return null;
+        ByteBuffer dup = this.spirv.duplicate();
+        dup.rewind();
+        return dup.asReadOnlyBuffer();
+    }
+
     public Dx12IntermediaryShaderModule cloneForCompile() {
         if (this.spirv == null) return this;
         ByteBuffer dup = MemoryUtil.memCalloc(this.spirv.remaining());

@@ -30,6 +30,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormatElement;
 import com.mojang.renderpearl.util.ShaderCompileException;
+import com.xgdt.dx12.config.Dx12Config;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -85,10 +86,12 @@ public class Dx12Device implements GpuDeviceBackend {
         if (dx12DebugLightmapTick % LIGHTMAP_DUMP_INTERVAL == 0
             && dx12DebugLightmapDumps < MAX_LIGHTMAP_DUMPS) {
             dx12DebugLightmapDumps++;
-            System.err.println("[dx12-java] P38 dump lightmap at tick="
-                + dx12DebugLightmapTick + " handle=0x"
-                + Long.toHexString(h));
-            System.err.flush();
+            if (Dx12Native.LOG_VERBOSE) {
+                System.err.println("[dx12-java] P38 dump lightmap at tick="
+                    + dx12DebugLightmapTick + " handle=0x"
+                    + Long.toHexString(h));
+                System.err.flush();
+            }
             Dx12Native.dx12DumpTextureToFile(h, "lightmap_tick" + dx12DebugLightmapTick);
         }
     }
@@ -142,7 +145,14 @@ public class Dx12Device implements GpuDeviceBackend {
     public Dx12Device(@Nullable ShaderSource defaultShaderSource) {
         currentInstance = this;
         this.defaultShaderSource = defaultShaderSource;
+        Dx12Config cacheConfig = Dx12Config.getInstance();
+        Dx12ShaderCache.configure(cacheConfig.isShaderCacheEnabled(),
+            cacheConfig.getShaderCacheDir());
         String probe = Dx12Native.dx12CreateDevice();
+        Dx12Native.dx12SetShaderCacheDir(Dx12ShaderCache.isEnabled()
+            ? Dx12ShaderCache.directoryString() : "");
+        LOGGER.info("[dx12] Shader cache java {}", Dx12ShaderCache.summary());
+        LOGGER.info("[dx12] Shader cache native {}", Dx12Native.dx12GetShaderCacheStats());
         LOGGER.info("[dx12] Device probe + resource self-test: {}", probe);
         LOGGER.info("[dx12] Capabilities: {}", Dx12Native.dx12GetCapabilities());
         // P67：DXR 冒烟测试——验证 BLAS/TLAS/RTPSO/DispatchRays/readback 全链路。
@@ -192,9 +202,11 @@ public class Dx12Device implements GpuDeviceBackend {
         if (debugLightmapHandle == 0L && "Lightmap".equals(name)
             && width == 16 && height == 16) {
             debugLightmapHandle = tex.handle();
-            System.err.println("[dx12-java] P38 capture Lightmap texture handle=0x"
-                + Long.toHexString(debugLightmapHandle) + " usage=" + tex.usage());
-            System.err.flush();
+            if (Dx12Native.LOG_VERBOSE) {
+                System.err.println("[dx12-java] P38 capture Lightmap texture handle=0x"
+                    + Long.toHexString(debugLightmapHandle) + " usage=" + tex.usage());
+                System.err.flush();
+            }
         }
         return tex;
     }
@@ -310,7 +322,15 @@ public class Dx12Device implements GpuDeviceBackend {
      * GUI 离屏物品图集/PIP pass 需要独立的 flipY 变体，这里以已编译管线为键
      * 用同一份 SpvModule 重新生成该变体（每帧缓存，不重复编译）。
      */
-    public Dx12CompiledRenderPipeline getOrCompileFlipYVariant(Dx12CompiledRenderPipeline base) {
+    /** Off-thread prewarm entry used by {@link Dx12PipelineWarmup}. */
+    public void warmFlipYVariant(CompiledRenderPipeline base) {
+        if (base instanceof Dx12CompiledRenderPipeline dx12 && dx12.isValid()
+            && !dx12.flipYVariant) {
+            getOrCompileFlipYVariant(dx12);
+        }
+    }
+
+    public synchronized Dx12CompiledRenderPipeline getOrCompileFlipYVariant(Dx12CompiledRenderPipeline base) {
         if (base == null || !base.isValid() || base.flipYVariant) {
             return base;
         }
@@ -416,11 +436,14 @@ public class Dx12Device implements GpuDeviceBackend {
             ByteBuffer desc = buildNativeDesc(compiled, info, entries, flipY);
             long handle = Dx12Native.dx12CreateGraphicsPipeline(desc);
             if (handle == 0) {
-                LOGGER.error("[dx12-java] {} COMPILE FAILED (native): dx12CreateGraphicsPipeline returned 0",
-                    info.name());
+                String detail = Dx12Native.dx12GetLastGraphicsPipelineError();
+                LOGGER.error("[dx12-java] {} COMPILE FAILED (native): dx12CreateGraphicsPipeline returned 0{}",
+                    info.name(), detail == null || detail.isEmpty() ? "" : ": " + detail);
                 return new Dx12CompiledRenderPipeline(info, 0L, vertexShader, fragmentShader, "", "");
             }
-            LOGGER.info("[dx12-java] {} COMPILE OK (handle={})", info.name(), handle);
+            if (Dx12Native.LOG_VERBOSE) {
+                LOGGER.info("[dx12-java] {} COMPILE OK (handle={})", info.name(), handle);
+            }
             return new Dx12CompiledRenderPipeline(info, handle, vertexShader, fragmentShader,
                 compiled.vertexHlsl(), compiled.fragmentHlsl());
         } catch (ShaderCompileException e) {
@@ -541,14 +564,18 @@ public class Dx12Device implements GpuDeviceBackend {
         appendJavaLog("device.close: after asyncContext.shutdown");
         // P33：销毁独立渲染线程。
         Dx12Native.dx12DestroyAsyncRenderer();
+        Dx12ShaderCache.logSummary("shutdown java");
+        LOGGER.info("[dx12] Shader cache native shutdown {}", Dx12Native.dx12GetShaderCacheStats());
         appendJavaLog("device.close: done");
         watchdog.interrupt();
     }
 
     /** P12b：关闭流程日志双写（System.err -> debug.log + 文件 %TEMP%\dx12-java.log）。 */
     private static void appendJavaLog(String msg) {
-        System.err.println("[dx12-java] " + msg);
-        System.err.flush();
+        if (Dx12Native.LOG_VERBOSE) {
+            System.err.println("[dx12-java] " + msg);
+            System.err.flush();
+        }
         try {
             String path = System.getProperty("java.io.tmpdir");
             if (path == null) path = ".";
@@ -600,11 +627,14 @@ public class Dx12Device implements GpuDeviceBackend {
             ByteBuffer desc = buildNativeDesc(compiled, pipeline, flipY);
             long handle = Dx12Native.dx12CreateGraphicsPipeline(desc);
             if (handle == 0) {
-                LOGGER.error("[dx12-java] {} COMPILE FAILED (native): dx12CreateGraphicsPipeline returned 0",
-                    pipeName);
+                String detail = Dx12Native.dx12GetLastGraphicsPipelineError();
+                LOGGER.error("[dx12-java] {} COMPILE FAILED (native): dx12CreateGraphicsPipeline returned 0{}",
+                    pipeName, detail == null || detail.isEmpty() ? "" : ": " + detail);
                 return new Dx12CompiledRenderPipeline(pipeline, 0L, vertexShader, fragmentShader, "", "");
             }
-            LOGGER.info("[dx12-java] {} COMPILE OK (handle={})", pipeName, handle);
+            if (Dx12Native.LOG_VERBOSE) {
+                LOGGER.info("[dx12-java] {} COMPILE OK (handle={})", pipeName, handle);
+            }
             return new Dx12CompiledRenderPipeline(pipeline, handle,
                 vertexShader, fragmentShader, compiled.vertexHlsl(), compiled.fragmentHlsl());
         } catch (ShaderCompileException e) {
@@ -640,7 +670,7 @@ public class Dx12Device implements GpuDeviceBackend {
         }
     }
 
-    private Dx12ShaderCompiler getOrCreateCompiler() {
+    private synchronized Dx12ShaderCompiler getOrCreateCompiler() {
         Dx12ShaderCompiler compiler = this.glslCompiler;
         if (compiler == null) {
             compiler = new Dx12ShaderCompiler();
@@ -687,8 +717,10 @@ public class Dx12Device implements GpuDeviceBackend {
             for (VertexFormatElement element : format.getElements()) {
                 if (!vertexShaderInputs.contains(element.name())) continue;
                 int fmtOrd = element.format().ordinal();
-                System.err.printf("[dx12-java] [DIAG] %s slot[%d] elem: name=%s format=%s ord=%d offset=%d stride=%d%n",
-                    pipeline.getLocation(), i, element.name(), element.format(), fmtOrd, element.offset(), stride);
+                if (Dx12Native.LOG_VERBOSE) {
+                    System.err.printf("[dx12-java] [DIAG] %s slot[%d] elem: name=%s format=%s ord=%d offset=%d stride=%d%n",
+                        pipeline.getLocation(), i, element.name(), element.format(), fmtOrd, element.offset(), stride);
+                }
                 elements.add(new int[] {
                     attribLocation, i, fmtOrd,
                     element.offset(), stride, stepRate
@@ -779,9 +811,11 @@ public class Dx12Device implements GpuDeviceBackend {
             semanticNames.add("TEXCOORD" + semanticNames.size());
         }
         // P21 diagnóstico: validar que semanticNames e inputElements estão alinhados após BUG-01 fix.
-        System.err.println("[dx12-java] [DIAG] " + loc
-            + " inputElems=" + inputElements.size()
-            + " sems=" + java.util.Arrays.toString(semanticNames.toArray()));
+        if (Dx12Native.LOG_VERBOSE) {
+            System.err.println("[dx12-java] [DIAG] " + loc
+                + " inputElems=" + inputElements.size()
+                + " sems=" + java.util.Arrays.toString(semanticNames.toArray()));
+        }
 
         // 计算 semantic names 总字节数
         int semanticCount = semanticNames.size();
@@ -818,8 +852,10 @@ public class Dx12Device implements GpuDeviceBackend {
             if (flipY && (loc.contains("/item_cutout") || loc.contains("/item_translucent"))
                     && dss.depthTest() == CompareOp.NEVER_PASS) {
                 dss = new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL, dss.writeDepth());
-                System.err.println("[dx12-java] [P31] " + loc + " depthTest: NEVER_PASS→GREATER_EQUAL (flipY)");
-                System.err.flush();
+                if (Dx12Native.LOG_VERBOSE) {
+                    System.err.println("[dx12-java] [P31] " + loc + " depthTest: NEVER_PASS->GREATER_EQUAL (flipY)");
+                    System.err.flush();
+                }
             }
             writeDepthState(desc, dss);
         }
@@ -832,8 +868,10 @@ public class Dx12Device implements GpuDeviceBackend {
         boolean needsCullDisable = loc.contains("animate_sprite") || flipY;
         if (needsCullDisable) {
             cull = false;
-            System.err.println("[dx12-java] [P31] cull=false for " + loc + " (flipY=" + flipY + ")");
-            System.err.flush();
+            if (Dx12Native.LOG_VERBOSE) {
+                System.err.println("[dx12-java] [P31] cull=false for " + loc + " (flipY=" + flipY + ")");
+                System.err.flush();
+            }
         }
         desc.putInt(topology.ordinal());
         desc.put((byte) (cull ? 1 : 0));
